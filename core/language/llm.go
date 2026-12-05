@@ -218,6 +218,7 @@ func emitLLMEvent(
 	}
 	if err != nil {
 		event.Error = err.Error()
+		event.Err = err
 	}
 	return cfg.Callbacks.Emit(ctx, event)
 }

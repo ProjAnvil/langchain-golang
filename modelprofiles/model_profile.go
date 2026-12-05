@@ -60,6 +60,10 @@ const (
 	// Other capabilities.
 	FieldAttachment  = "attachment"
 	FieldTemperature = "temperature"
+
+	// Prompt cache policy (Python #42204, models.dev v2). The value is
+	// false when unsupported, or an object with implicit/explicit entries.
+	FieldCache = "cache"
 )
 
 // declaredProfileFields is the set of ModelProfile field names declared by the
@@ -95,6 +99,7 @@ var declaredProfileFields = map[string]struct{}{
 	FieldStructuredOutput:              {},
 	FieldAttachment:                    {},
 	FieldTemperature:                   {},
+	FieldCache:                         {},
 }
 
 // DeclaredProfileFields returns the sorted set of ModelProfile field names

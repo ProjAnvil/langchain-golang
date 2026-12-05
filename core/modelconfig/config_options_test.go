@@ -72,6 +72,26 @@ func TestOptionsApplyInOrder(t *testing.T) {
 	}
 }
 
+type bearerTestCredentials string
+
+func (c bearerTestCredentials) BearerToken() string { return string(c) }
+
+func TestWithAuthTokenAndCredentials(t *testing.T) {
+	cfg := New(WithAuthToken("static"), WithCredentials(bearerTestCredentials("minted")))
+	if cfg.AuthToken != "static" {
+		t.Fatalf("AuthToken = %q, want static", cfg.AuthToken)
+	}
+	if cfg.Credentials == nil || cfg.Credentials.BearerToken() != "minted" {
+		t.Fatalf("Credentials = %v, want minted", cfg.Credentials)
+	}
+
+	cloned := cfg.Clone()
+	if cloned.AuthToken != cfg.AuthToken || cloned.Credentials == nil ||
+		cloned.Credentials.BearerToken() != cfg.Credentials.BearerToken() {
+		t.Fatalf("Clone() dropped auth fields: %+v", cloned)
+	}
+}
+
 func TestCloneOfZeroConfig(t *testing.T) {
 	var cfg Config
 	clone := cfg.Clone()

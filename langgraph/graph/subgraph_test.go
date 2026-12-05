@@ -1716,3 +1716,46 @@ func TestSubgraphChildCheckpointLookupError(t *testing.T) {
 		t.Fatalf("InvokeWithOptions() error = %v, want it to wrap %v naming subgraph %q", err, errSaverBoom, "sub")
 	}
 }
+
+// Mirrors test_get_subgraphs_matches_whole_namespace_segments in
+// libs/langgraph/tests/test_subgraph_persistence.py (#9615).
+func TestGetSubgraphsMatchesWholeNamespaceSegments(t *testing.T) {
+	leaf := compileChild(t, "leaf_step", func(_ runtime.Runtime, _ map[string]any) (any, error) {
+		return nil, nil
+	})
+	research := NewStateGraph()
+	research.AddSubgraph("review", leaf)
+	research.AddNode("research_step", func(_ runtime.Runtime, _ map[string]any) (any, error) { return nil, nil })
+	research.AddEdge(types.START, "research_step")
+	research.AddEdge("research_step", types.END)
+	childCG, err := research.Compile()
+	if err != nil {
+		t.Fatalf("child Compile() error = %v", err)
+	}
+
+	g := NewStateGraph()
+	g.AddSubgraph("research_review", compileChild(t, "flat_step", func(_ runtime.Runtime, _ map[string]any) (any, error) { return nil, nil }))
+	g.AddSubgraph("research", childCG)
+	g.AddNode("root_step", func(_ runtime.Runtime, _ map[string]any) (any, error) { return nil, nil })
+	g.AddEdge(types.START, "root_step")
+	g.AddEdge("root_step", types.END)
+	cg, err := g.Compile()
+	if err != nil {
+		t.Fatalf("Compile() error = %v", err)
+	}
+
+	got := cg.GetSubgraphs("research_review", false)
+	if len(got) != 1 || got["research_review"] == nil {
+		t.Fatalf("namespace research_review = %v, want only the flat subgraph", got)
+	}
+	got = cg.GetSubgraphs("research/review", true)
+	if len(got) != 2 || got["research"] == nil || got["research/review"] == nil {
+		t.Fatalf("namespace research/review = %v, want parent and leaf", got)
+	}
+	if cg.SubgraphAt("research/review") == nil {
+		t.Fatal("SubgraphAt(research/review) not found")
+	}
+	if cg.SubgraphAt("research/reviewer") != nil {
+		t.Fatal("SubgraphAt matched a partial namespace segment")
+	}
+}

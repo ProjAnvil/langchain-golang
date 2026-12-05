@@ -84,6 +84,7 @@ func DecisionEnd(ctx context.Context, cfg runnables.Config, provider, model stri
 	}
 	if err != nil {
 		event.Error = err.Error()
+		event.Err = err
 	}
 	if emitErr := cfg.Callbacks.Emit(ctx, event); emitErr != nil {
 		slog.Debug("decision-run end event rejected", "provider", provider, "error", emitErr)

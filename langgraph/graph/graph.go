@@ -1013,6 +1013,27 @@ func (t task) plannedID(planning checkpoint.Config, step int) string {
 // pregel/_algo.py:624).
 type plannedTaskIDKey struct{}
 
+// edgeStateKey carries the state a node would receive from an edge when the
+// node was dispatched through Send. Python #9728 exposes this as
+// __pregel_read_state so a ToolNode invoked via Send sees the same state as
+// one invoked through a normal edge. Go node input for a Send is t.arg; the
+// pre-write shared state travels alongside it under this key.
+type edgeStateKey struct{}
+
+// contextWithEdgeState publishes state as the edge-derived state of a Send
+// task. Callers must pass a copy; the run loop clones before calling.
+func contextWithEdgeState(ctx context.Context, state map[string]any) context.Context {
+	return context.WithValue(ctx, edgeStateKey{}, state)
+}
+
+// EdgeState returns the edge-derived state published for a Send task. It
+// reports false for nodes invoked through normal edges, where the node's
+// state argument is already the edge state.
+func EdgeState(ctx context.Context) (map[string]any, bool) {
+	state, ok := ctx.Value(edgeStateKey{}).(map[string]any)
+	return state, ok
+}
+
 // Invoke runs the graph from its entry point with input as the initial
 // state, mirroring Python's `graph.invoke(input)`.
 func (g *CompiledGraph) Invoke(ctx context.Context, input map[string]any) (Result, error) {
@@ -1680,6 +1701,13 @@ func (g *CompiledGraph) run(ctx context.Context, input map[string]any, opts Opti
 			// subgraph checkpoint namespacing; see plannedTaskIDKey).
 			taskCtx := context.WithValue(em.nodeContext(runCtx, t.node, rs.step+1),
 				plannedTaskIDKey{}, t.plannedID(*currentCfg, rs.step+1))
+			// #9728: a Send task receives t.arg as its node input, but tools
+			// inside it must see the state an edge would have delivered.
+			// Publish that state on the task context; graph/prebuilt.ToolNode
+			// reads it via EdgeState.
+			if t.arg != nil {
+				taskCtx = contextWithEdgeState(taskCtx, maps.Clone(state))
+			}
 			// #9463: mark the node input's message IDs as seen for messages
 			// mode (Python's on_chain_start input scan) BEFORE the node runs,
 			// so a node echoing its input's messages does not re-emit them

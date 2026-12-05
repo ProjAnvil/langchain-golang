@@ -58,6 +58,7 @@ type Run struct {
 	Inputs      any            `json:"inputs,omitempty"`
 	Outputs     any            `json:"outputs,omitempty"`
 	Error       string         `json:"error,omitempty"`
+	Status      string         `json:"status,omitempty"`
 	StartTime   time.Time      `json:"start_time"`
 	EndTime     *time.Time     `json:"end_time,omitempty"`
 	Extra       map[string]any `json:"extra,omitempty"`

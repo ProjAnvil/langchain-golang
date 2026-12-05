@@ -28,6 +28,7 @@ const (
 	EventLLMEnd            EventKind = "llm_end"
 	EventLLMError          EventKind = "llm_error"
 	EventToolStart         EventKind = "tool_start"
+	EventToolDelta         EventKind = "tool_delta"
 	EventToolEnd           EventKind = "tool_end"
 	EventToolError         EventKind = "tool_error"
 	EventRetrieverStart    EventKind = "retriever_start"
@@ -53,17 +54,23 @@ const (
 // Event is the normalized tracing payload emitted by runnables, models, tools,
 // retrievers, and vector stores.
 type Event struct {
-	Kind      EventKind      `json:"kind"`
-	Name      string         `json:"name,omitempty"`
-	RunID     string         `json:"run_id,omitempty"`
-	ParentID  string         `json:"parent_id,omitempty"`
-	Tags      []string       `json:"tags,omitempty"`
-	Metadata  map[string]any `json:"metadata,omitempty"`
-	Input     any            `json:"input,omitempty"`
-	Output    any            `json:"output,omitempty"`
-	Chunk     any            `json:"chunk,omitempty"`
-	Error     string         `json:"error,omitempty"`
-	Timestamp time.Time      `json:"timestamp"`
+	Kind     EventKind      `json:"kind"`
+	Name     string         `json:"name,omitempty"`
+	RunID    string         `json:"run_id,omitempty"`
+	ParentID string         `json:"parent_id,omitempty"`
+	Tags     []string       `json:"tags,omitempty"`
+	Metadata map[string]any `json:"metadata,omitempty"`
+	Input    any            `json:"input,omitempty"`
+	Output   any            `json:"output,omitempty"`
+	Chunk    any            `json:"chunk,omitempty"`
+	Error    string         `json:"error,omitempty"`
+	// Status carries an explicit run status for error paths: "cancelled" or
+	// "interrupted" (#41785). An empty status means the server derives it.
+	Status string `json:"status,omitempty"`
+	// Err preserves the original error so tracers can derive an explicit
+	// run status (cancelled/interrupted). It is not serialized.
+	Err       error     `json:"-"`
+	Timestamp time.Time `json:"timestamp"`
 }
 
 // Handler receives callback events.

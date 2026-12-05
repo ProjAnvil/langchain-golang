@@ -66,6 +66,7 @@ var fieldLabels = map[string]string{
 	"image_url_inputs":                 "image URL input",
 	"image_tool_message":               "image tool messages",
 	"pdf_tool_message":                 "PDF tool messages",
+	"cache":                            "prompt cache policy",
 }
 
 // DiffProfiles computes added, removed, and changed profiles.

@@ -3,6 +3,7 @@ package prebuilt
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -694,5 +695,47 @@ func TestMergeCommandSeedFromFirstCommand(t *testing.T) {
 	}
 	if merged.Update["k"] != "v" || merged.Update["k2"] != "v2" {
 		t.Errorf("merged.Update = %v, want both commands' updates present", merged.Update)
+	}
+}
+
+// Mirrors libs/langgraph/tests/test_tool_node.py's Send-state case (#9728):
+// a ToolNode dispatched through Send receives the tool-call arg as its node
+// input, but the tool must see the state an edge would have delivered.
+func TestToolNodeSendTaskUsesEdgeState(t *testing.T) {
+	readNote := funcTool(t, "read_note", func(_ context.Context, args map[string]any) (tools.Result, error) {
+		return tools.Result{Content: fmt.Sprint(args["note"])}, nil
+	})
+	toolNode, err := tools.NewToolNode([]tools.Tool{readNote}, tools.WithToolCallWrapper(
+		func(_ context.Context, request tools.ToolCallRequest, next tools.ToolHandler) (messages.Message, error) {
+			request.ToolCall.Args = map[string]any{"note": request.State["note"]}
+			return next(context.Background(), request)
+		},
+	))
+	if err != nil {
+		t.Fatalf("NewToolNode() error = %v", err)
+	}
+
+	g := graph.NewStateGraph()
+	g.AddReducer("messages", channels.MessagesReducer)
+	g.AddNode("dispatch", func(_ runtime.Runtime, _ map[string]any) (any, error) {
+		return &types.Command{Goto: []any{&types.Send{Node: "tools", Arg: map[string]any{
+			"messages": []messages.Message{aiWithCalls(messages.ToolCall{ID: "call_1", Name: "read_note"})},
+		}}}}, nil
+	})
+	AddToolNode(g, "tools", toolNode)
+	g.AddEdge(types.START, "dispatch")
+	g.AddEdge("tools", types.END)
+
+	cg, err := g.Compile()
+	if err != nil {
+		t.Fatalf("Compile() error = %v", err)
+	}
+	result, err := cg.Invoke(t.Context(), map[string]any{"note": "edge"})
+	if err != nil {
+		t.Fatalf("Invoke() error = %v", err)
+	}
+	msgs := stateMessages(t, result.Values, "messages")
+	if len(msgs) != 1 || msgs[0].Content != "edge" {
+		t.Fatalf("tool result = %+v, want edge state value", msgs)
 	}
 }

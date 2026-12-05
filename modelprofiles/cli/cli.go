@@ -29,6 +29,9 @@ import (
 // DefaultAPIURL is the models.dev endpoint used by Refresh unless overridden.
 const DefaultAPIURL = "https://models.dev/api.json"
 
+// DefaultV2APIURL carries experimental fields such as prompt-cache policies.
+const DefaultV2APIURL = "https://models.dev/experimental/v2.0/api.json"
+
 const augmentationsFileName = "profile_augmentations.toml"
 const profilesFileName = "profiles.json"
 
@@ -49,6 +52,9 @@ type RefreshOptions struct {
 	DataDir string
 	// APIURL overrides the models.dev endpoint. Defaults to DefaultAPIURL.
 	APIURL string
+	// V2APIURL overrides the experimental v2 endpoint that carries prompt-cache
+	// policies. Defaults to the v2 sibling of APIURL.
+	V2APIURL string
 	// HTTPClient overrides the HTTP client used to fetch APIURL. Defaults to
 	// http.DefaultClient.
 	HTTPClient *http.Client
@@ -164,6 +170,8 @@ func FetchProfiles(opts RefreshOptions) (Registry, error) {
 	}
 	_, _ = fmt.Fprintf(stdout, "Downloaded %d providers with %d models\n", providerCount, modelCount)
 
+	cacheProfiles := fetchCacheProfiles(opts, client, stdout, stderr)
+
 	providerData, ok := allData[opts.Provider].(map[string]any)
 	if !ok {
 		return nil, fmt.Errorf("provider %q not found in models.dev data", opts.Provider)
@@ -181,7 +189,7 @@ func FetchProfiles(opts RefreshOptions) (Registry, error) {
 	for modelID, rawModelData := range models {
 		modelData, _ := rawModelData.(map[string]any)
 		base := ModelDataToProfile(modelData)
-		profiles[modelID] = ApplyOverrides(base, providerAug, modelAugs[modelID])
+		profiles[modelID] = ApplyOverrides(base, cacheProfiles[modelID], providerAug, modelAugs[modelID])
 	}
 
 	var extraModels []string
@@ -195,7 +203,19 @@ func FetchProfiles(opts RefreshOptions) (Registry, error) {
 		_, _ = fmt.Fprintf(stdout, "Adding %d models from augmentations only...\n", len(extraModels))
 	}
 	for _, modelID := range extraModels {
-		profiles[modelID] = ApplyOverrides(Profile{}, providerAug, modelAugs[modelID])
+		profiles[modelID] = ApplyOverrides(Profile{}, cacheProfiles[modelID], providerAug, modelAugs[modelID])
+	}
+
+	for _, modelID := range slices.Sorted(maps.Keys(profiles)) {
+		profile := profiles[modelID]
+		value, keep := NormalizeCache(profile[modelprofiles.FieldCache], modelID, func(msg string) {
+			_, _ = fmt.Fprintln(stderr, "warning: "+msg)
+		})
+		if !keep {
+			delete(profile, modelprofiles.FieldCache)
+			continue
+		}
+		profile[modelprofiles.FieldCache] = value
 	}
 
 	if unknown := unknownKeysAcross(profiles); len(unknown) > 0 {
@@ -473,4 +493,34 @@ func toStringSet(v any) map[string]bool {
 		}
 	}
 	return set
+}
+
+// fetchCacheProfiles reads prompt-cache policies from models.dev v2, matching
+// Python's `_download_data(v2_url)` cache_profiles step (#42204). A v2 fetch
+// failure is non-fatal: older mirrors can still refresh the main fields.
+func fetchCacheProfiles(opts RefreshOptions, client *http.Client, stdout, stderr io.Writer) map[string]Profile {
+	apiURL := cmp.Or(opts.APIURL, DefaultAPIURL)
+	v2URL := opts.V2APIURL
+	if v2URL == "" {
+		v2URL = strings.TrimSuffix(apiURL, "/api.json") + "/experimental/v2.0/api.json"
+	}
+	_, _ = fmt.Fprintf(stdout, "Downloading cache data from %s...\n", v2URL)
+	data, err := fetchModelsDevData(client, v2URL)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "warning: cache data unavailable: %v\n", err)
+		return map[string]Profile{}
+	}
+	provider, _ := data[opts.Provider].(map[string]any)
+	models, _ := provider["models"].(map[string]any)
+	out := map[string]Profile{}
+	for modelID, raw := range models {
+		model, _ := raw.(map[string]any)
+		capabilities, _ := model["capabilities"].(map[string]any)
+		cache, ok := capabilities["cache"]
+		if !ok || cache == nil {
+			continue
+		}
+		out[modelID] = Profile{modelprofiles.FieldCache: cache}
+	}
+	return out
 }

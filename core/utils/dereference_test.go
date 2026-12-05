@@ -333,3 +333,85 @@ func TestDereferenceRefsExplicitFullSchema(t *testing.T) {
 		t.Fatalf("explicit fullSchema not used: %#v", got)
 	}
 }
+
+func TestDereferenceRefsDecodesURIAndPointerEscapes(t *testing.T) {
+	schema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"a": map[string]any{"$ref": "#/$defs/my%20type"},
+			"b": map[string]any{"$ref": "#/$defs/slash~1name"},
+			"c": map[string]any{"$ref": "#/$defs/tilde~0name"},
+		},
+		"$defs": map[string]any{
+			"my type":    map[string]any{"type": "string"},
+			"slash/name": map[string]any{"type": "integer"},
+			"tilde~name": map[string]any{"type": "boolean"},
+		},
+	}
+
+	got, err := DereferenceRefs(schema, nil, nil)
+	if err != nil {
+		t.Fatalf("DereferenceRefs() error = %v", err)
+	}
+	props := got["properties"].(map[string]any)
+	for key, want := range map[string]string{
+		"a": "string", "b": "integer", "c": "boolean",
+	} {
+		resolved := props[key].(map[string]any)
+		if resolved["type"] != want {
+			t.Errorf("properties[%q].type = %v, want %q", key, resolved["type"], want)
+		}
+	}
+}
+
+func TestDereferenceRefsRootFragment(t *testing.T) {
+	schema := map[string]any{"type": "object"}
+	got, err := DereferenceRefs(map[string]any{"$ref": "#"}, schema, nil)
+	if err != nil {
+		t.Fatalf("DereferenceRefs() error = %v", err)
+	}
+	if got["type"] != "object" {
+		t.Fatalf("root fragment resolved to %v", got)
+	}
+}
+
+// Mirrors test_dereference_refs_escaped_ref in
+// libs/core/tests/unit_tests/utils/test_json_schema.py.
+func TestDereferenceRefsEscapedRefTable(t *testing.T) {
+	for _, tc := range []struct {
+		key string
+		ref string
+	}{
+		{"a/b", "#/$defs/a~1b"},
+		{"~1", "#/$defs/~01"},
+		{"a b", "#/$defs/a%20b"},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			schema := map[string]any{
+				"$defs": map[string]any{tc.key: map[string]any{"type": "string"}},
+				"properties": map[string]any{
+					"first_name": map[string]any{"$ref": tc.ref},
+				},
+			}
+			got, err := DereferenceRefs(schema, nil, nil)
+			if err != nil {
+				t.Fatalf("DereferenceRefs() error = %v", err)
+			}
+			resolved := got["properties"].(map[string]any)["first_name"].(map[string]any)
+			if resolved["type"] != "string" {
+				t.Fatalf("resolved = %v, want type string", resolved)
+			}
+		})
+	}
+}
+
+func TestDereferenceRefsRemoteRefRejected(t *testing.T) {
+	schema := map[string]any{
+		"properties": map[string]any{
+			"name": map[string]any{"$ref": "https://somewhere/else/name"},
+		},
+	}
+	if _, err := DereferenceRefs(schema, nil, nil); err == nil {
+		t.Fatal("remote ref accepted; ref paths must be URI fragments")
+	}
+}

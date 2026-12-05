@@ -2,12 +2,16 @@ package openai
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"strconv"
 	"sync/atomic"
 	"time"
+
+	"github.com/projanvil/langchain-golang/core/lcerrors"
 )
 
 // defaultStreamChunkTimeout mirrors Python's 120s fallback
@@ -126,4 +130,62 @@ func (g *chunkTimeoutGuard) timeoutError(timeout time.Duration, model string, ch
 		Model:          model,
 		ChunksReceived: chunksReceived,
 	}
+}
+
+// doStreamOpen bounds the wait for response headers with stream_chunk_timeout,
+// mirroring Python's _await_stream_open / _aenter_stream_with_open_timeout
+// (#42252). A stream that stalls during SDK retries or before its first byte
+// now fails with StreamChunkTimeoutError(chunks_received=0) instead of an
+// arbitrary transport error. The request context itself is left untouched so
+// the response body keeps the longer request deadline after headers arrive.
+//
+// When the timeout fires the request context is canceled. A late response is
+// closed by the waiter goroutine, so no connection is leaked.
+func doStreamOpen(
+	client *http.Client,
+	req *http.Request,
+	cancel context.CancelFunc,
+	timeout time.Duration,
+	model string,
+) (*http.Response, error) {
+	if timeout <= 0 {
+		return client.Do(req)
+	}
+
+	type openResult struct {
+		resp *http.Response
+		err  error
+	}
+	done := make(chan openResult, 1)
+	go func() {
+		resp, err := client.Do(req)
+		done <- openResult{resp: resp, err: err}
+	}()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case result := <-done:
+		return result.resp, result.err
+	case <-timer.C:
+		cancel()
+		go func() {
+			result := <-done
+			if result.resp != nil {
+				_ = result.resp.Body.Close()
+			}
+		}()
+		var guard chunkTimeoutGuard
+		return nil, guard.timeoutError(timeout, model, 0)
+	}
+}
+
+// wrapStreamOpenError keeps the structured StreamChunkTimeoutError on the wire
+// while still exposing the shared ErrTimeout sentinel. Generic transport
+// wrapping renders it as a string, which hides the model and chunk count.
+func wrapStreamOpenError(err error) error {
+	if _, ok := errors.AsType[*StreamChunkTimeoutError](err); ok {
+		return fmt.Errorf("%w: %w", lcerrors.ErrTimeout, err)
+	}
+	return lcerrors.WrapTransport(err)
 }

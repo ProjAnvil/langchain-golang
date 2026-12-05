@@ -28,8 +28,17 @@ func postJSON[T any](
 func setHeaders(req *http.Request, cfg modelconfig.Config) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("anthropic-version", "2023-06-01")
+	// An unset api_key stays unset: an empty x-api-key would look like an
+	// explicit credential and shadow SDK-side resolution (#40338).
 	if cfg.APIKey != "" {
 		req.Header.Set("x-api-key", cfg.APIKey)
+	}
+	token := cfg.AuthToken
+	if token == "" && cfg.Credentials != nil {
+		token = cfg.Credentials.BearerToken()
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	for name, value := range cfg.Headers {
 		req.Header.Set(name, value)

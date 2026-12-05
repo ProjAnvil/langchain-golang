@@ -2,6 +2,7 @@ package modelprofiles
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -193,5 +194,38 @@ func TestUnknownProfileKeysEmpty(t *testing.T) {
 	}
 	if got := UnknownProfileKeys(nil); got != nil {
 		t.Fatalf("expected nil for nil profile, got %v", got)
+	}
+}
+
+func TestCachePolicyDiffLabel(t *testing.T) {
+	phrase := DescribeFieldChange(FieldCache, false, map[string]any{"implicit": true})
+	if !strings.Contains(phrase, "prompt cache policy") {
+		t.Fatalf("diff phrase = %q, want prompt cache policy label", phrase)
+	}
+}
+
+func TestCachePolicyDataAndField(t *testing.T) {
+	if !IsDeclaredProfileField(FieldCache) {
+		t.Fatal("cache is not a declared profile field")
+	}
+	for _, tc := range []struct {
+		provider  string
+		model     string
+		mechanism string
+	}{
+		{"anthropic", "claude-fable-5", "explicit"},
+		{"openai", "gpt-4.1", "implicit"},
+	} {
+		profile, ok := Lookup(tc.provider, tc.model)
+		if !ok {
+			t.Fatalf("Lookup(%q, %q) not found", tc.provider, tc.model)
+		}
+		cache, ok := profile[FieldCache].(map[string]any)
+		if !ok {
+			t.Fatalf("profile %s/%s has no cache object: %v", tc.provider, tc.model, profile[FieldCache])
+		}
+		if _, ok := cache[tc.mechanism]; !ok {
+			t.Errorf("cache of %s/%s has no %q entry: %v", tc.provider, tc.model, tc.mechanism, cache)
+		}
 	}
 }

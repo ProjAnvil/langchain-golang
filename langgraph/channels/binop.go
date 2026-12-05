@@ -1,18 +1,41 @@
 package channels
 
+import "reflect"
+
 // binaryOperator mirrors Python's `BinaryOperatorAggregate` channel: it
 // folds each superstep's writes into the current value with a `Reducer`
 // (e.g. `AppendSliceReducer` or `MessagesReducer`).
 type binaryOperator struct {
-	op    Reducer
-	value any
-	set   bool
+	op         Reducer
+	value      any
+	set        bool
+	messagesOp bool
 }
 
 // NewBinaryOperator returns a `Channel` equivalent to Python's
 // `BinaryOperatorAggregate`, reducing writes left-to-right with op.
 func NewBinaryOperator(op Reducer) Channel {
-	return &binaryOperator{op: op}
+	return &binaryOperator{op: op, messagesOp: isMessagesReducer(op)}
+}
+
+// isMessagesReducer identifies the canonical messages reducer. Go function
+// values are not comparable, so this compares code pointers — the same
+// approach used for the messages-delta marker in DeltaChannel.
+func isMessagesReducer(op Reducer) bool {
+	if op == nil {
+		return false
+	}
+	a := reflect.ValueOf(op).Pointer()
+	b := reflect.ValueOf(Reducer(MessagesReducer)).Pointer()
+	return a != 0 && a == b
+}
+
+// IsMessagesBinaryOperator reports whether ch is a BinaryOperatorAggregate
+// whose reducer is MessagesReducer (Python's add_messages). It gates the
+// message-ID stamping extended in langgraph 1.2.24 (#9772).
+func IsMessagesBinaryOperator(ch Channel) bool {
+	b, ok := ch.(*binaryOperator)
+	return ok && b.messagesOp
 }
 
 func (c *binaryOperator) Update(values []any) (bool, error) {
@@ -93,9 +116,9 @@ func (c *binaryOperator) FromCheckpoint(value any) Channel {
 		value = inner
 	}
 	if value == nil {
-		return &binaryOperator{op: c.op}
+		return &binaryOperator{op: c.op, messagesOp: c.messagesOp}
 	}
-	return &binaryOperator{op: c.op, value: value, set: true}
+	return &binaryOperator{op: c.op, value: value, set: true, messagesOp: c.messagesOp}
 }
 
 // IsBinaryOperator reports whether ch is a binaryOperator (the channel behind

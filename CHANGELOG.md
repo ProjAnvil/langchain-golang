@@ -2,6 +2,37 @@
 
 All notable changes to this project. Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## [Unreleased]
+
+## [0.15.0] - 2026-12-05
+
+Upstream parity wave: Python langchain-core 1.8.4-1.9.1 / langchain-openai 1.8.5-1.8.7 / langchain-anthropic 1.7.12-1.9.0 and langgraph 1.2.20-1.2.25.
+
+### Added
+
+- core/messages: translator lookup falls back from hyphenated provider names to underscores, matching LangChain.js labels (#42225).
+- modelprofiles: declared `cache` field, prompt-cache policies for 19 Anthropic and 56 OpenAI models, and a "prompt cache policy" diff label (#42204).
+- core/modelconfig: `AuthToken` and `CredentialsProvider` options; partners/anthropic sends a Bearer token and no longer sends an empty `x-api-key` (#40338, #42101).
+- langchain/agents/middleware: `AnthropicPauseTurnMiddleware` continues `pause_turn` responses up to a bound and surfaces every response when the bound is exceeded (#41639).
+- langgraph/graph: message IDs are stamped on writes to `add_messages` channels as well as messages delta channels, so graph input and later removals share one stable ID (#9772).
+- core/messages: constructors mint `lc_<uuid4>` ids; `IsAutoID`, `MessagesEqual`, and `MessagesEqualIgnoringIDs` mirror Python message equality (#42069, #42073).
+- core/language: streamed chunks reuse the first provider message id and fall back to `lc_run--<run id>` (#42050).
+- core/tools, langgraph/graph: `StreamTools` mode with tool start/delta/end/error payloads and `EmitOutputDelta` (#9778, #9779).
+- core/callbacks, core/tracers: explicit run status `cancelled` / `interrupted` with `ExpectedCancellation` and `RunStatusFromError` (#41785).
+- langgraph/graph: `GetSubgraphs` / `SubgraphAt` match whole namespace segments (#9615).
+- modelprofiles/cli: models.dev v2 fetch and defensive cache normalization; Go data matches pinned Python profiles.
+- langgraph/remote: new `RunsClient` for `create`, `wait`, and `stream` with an optional `StrictResume` field sent only when set (#9599).
+- langchain/tools: `ToolCallRequest.Override` with `WithToolCall` / `WithState`, preserving the original request (#9730).
+- langgraph/graph, langgraph/prebuilt: `EdgeState` carries the edge-derived state into Send-dispatched ToolNodes, so tools see the same state as an edge invocation (#9728).
+- tests: Go SDK parity suite now covers every ported surface with package-level Go tests; the test audit found and fixed two behavioral gaps.
+
+### Fixed
+
+- core/utils: `$ref` resolution decodes URI escapes and JSON Pointer `~1` / `~0` escapes before lookup (#42189).
+- partners/openai: stream creation is bounded by `stream_chunk_timeout`; a stall before the first chunk reports `StreamChunkTimeoutError` with `chunks_received=0` and releases the connection (#42252).
+- core/messages: `MessagesEqual` clears auto-generated ids only; a given id still differs from an auto id.
+- partners/openai: stream-open timeouts keep the structured `StreamChunkTimeoutError` through the public `Stream` API and still match `lcerrors.ErrTimeout`.
+
 ## [0.14.4] - 2026-11-22
 
 Upstream parity wave: Python langchain 1.4.10-1.5.2 / langchain-core 1.7.7-1.8.4. Every line of the port was re-audited against the upstream sources by six independent audit passes; findings (invented keys, masked wire shapes, silent drops) are fixed and covered by tests on the real wire shapes.
@@ -360,7 +391,8 @@ Initial public parity line: agents, graphs, checkpoint savers, partners (openai/
 ## [0.5.x] - 2026-08
 Early development line preceding the parity baseline.
 
-[Unreleased]: https://github.com/ProjAnvil/langchain-golang/compare/v0.12.1...HEAD
+[Unreleased]: https://github.com/ProjAnvil/langchain-golang/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/ProjAnvil/langchain-golang/compare/v0.14.4...v0.15.0
 [0.12.1]: https://github.com/ProjAnvil/langchain-golang/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/ProjAnvil/langchain-golang/compare/v0.11.1...v0.12.0
 [0.11.1]: https://github.com/ProjAnvil/langchain-golang/compare/v0.11.0...v0.11.1

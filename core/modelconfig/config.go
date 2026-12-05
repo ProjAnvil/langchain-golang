@@ -6,11 +6,22 @@ import (
 	"time"
 )
 
+// CredentialsProvider mints bearer tokens for providers that authenticate
+// without a static API key, such as workload identity federation. It is the
+// Go analog of Python's anthropic.lib.credentials.AccessTokenProvider. The
+// implementation owns refresh and error handling; an empty token means no
+// credential is available for this request.
+type CredentialsProvider interface {
+	BearerToken() string
+}
+
 // Config is the normalized provider model configuration.
 type Config struct {
 	Model                  string
 	BaseURL                string
 	APIKey                 string
+	AuthToken              string
+	Credentials            CredentialsProvider
 	Headers                map[string]string
 	Temperature            *float64
 	MaxTokens              *int
@@ -60,6 +71,21 @@ func WithBaseURL(baseURL string) Option {
 func WithAPIKey(apiKey string) Option {
 	return func(cfg *Config) {
 		cfg.APIKey = apiKey
+	}
+}
+
+// WithAuthToken sets a bearer token sent in the Authorization header.
+func WithAuthToken(token string) Option {
+	return func(cfg *Config) {
+		cfg.AuthToken = token
+	}
+}
+
+// WithCredentials sets a bearer-token provider. A static AuthToken wins when
+// both are configured, matching Python's static-credential precedence.
+func WithCredentials(provider CredentialsProvider) Option {
+	return func(cfg *Config) {
+		cfg.Credentials = provider
 	}
 }
 

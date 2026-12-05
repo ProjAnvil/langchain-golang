@@ -280,3 +280,64 @@ func filterEvents(events []callbacks.Event, kinds ...callbacks.EventKind) []call
 	}
 	return out
 }
+
+type headerTestCredentials string
+
+func (c headerTestCredentials) BearerToken() string { return string(c) }
+
+func TestSetHeadersAuthTokenAndCredentials(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		opts    []modelconfig.Option
+		want    string
+		wantKey string
+	}{
+		{"auth token", []modelconfig.Option{modelconfig.WithAuthToken("static-token"), modelconfig.WithAPIKey("key")}, "Bearer static-token", "key"},
+		{"credentials provider", []modelconfig.Option{modelconfig.WithCredentials(headerTestCredentials("minted-token"))}, "Bearer minted-token", ""},
+		{"static wins", []modelconfig.Option{modelconfig.WithAuthToken("static-token"), modelconfig.WithCredentials(headerTestCredentials("minted-token"))}, "Bearer static-token", ""},
+		{"no credentials", nil, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "http://example.com/v1/messages", nil)
+			setHeaders(req, modelconfig.New(tc.opts...))
+			if got := req.Header.Get("Authorization"); got != tc.want {
+				t.Errorf("Authorization = %q, want %q", got, tc.want)
+			}
+			if got := req.Header.Get("x-api-key"); got != tc.wantKey {
+				t.Errorf("x-api-key = %q, want %q", got, tc.wantKey)
+			}
+		})
+	}
+}
+
+// Mirrors libs/partners/anthropic/tests/unit_tests/test_chat_models.py's
+// credential-forwarding cases (#40338, #42101): an unset api_key must not
+// reach the wire, and a bearer token must arrive in Authorization.
+func TestChatModelForwardsBearerWithoutAPIKey(t *testing.T) {
+	var gotKey, gotAuth string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotKey = r.Header.Get("x-api-key")
+		gotAuth = r.Header.Get("Authorization")
+		_, _ = fmt.Fprint(w, `{
+			"id":"msg_1","type":"message","role":"assistant","model":"claude-test",
+			"stop_reason":"end_turn","content":[{"type":"text","text":"ok"}],
+			"usage":{"input_tokens":1,"output_tokens":1}
+		}`)
+	}))
+	defer server.Close()
+
+	model := NewChatModel(
+		modelconfig.WithBaseURL(server.URL),
+		modelconfig.WithModel("claude-test"),
+		modelconfig.WithAuthToken("bearer-token"),
+	)
+	if _, err := model.Invoke(t.Context(), []messages.Message{messages.Human("hi")}); err != nil {
+		t.Fatalf("Invoke() error = %v", err)
+	}
+	if gotKey != "" {
+		t.Fatalf("x-api-key = %q, want absent", gotKey)
+	}
+	if gotAuth != "Bearer bearer-token" {
+		t.Fatalf("Authorization = %q", gotAuth)
+	}
+}

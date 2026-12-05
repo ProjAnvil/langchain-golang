@@ -18,6 +18,7 @@ type Event struct {
 	Time      time.Time      `json:"time"`
 	Metadata  map[string]any `json:"metadata,omitempty"`
 	Error     string         `json:"error,omitempty"`
+	Status    string         `json:"status,omitempty"`
 	EventType string         `json:"event_type,omitempty"`
 }
 

@@ -139,3 +139,9 @@ Parked items (per-task review findings, disclosed rather than fixed):
 
 - `tool_choice=any` (openai→required, anthropic→any) and openai multimodal inputs: verified implemented with tests.
 - `BindToolsOptions.ParallelToolCalls` core plumbing (since the bind_tools options batch); provider serialization landed in v0.8.0.
+
+
+## Audited 2026-12-05
+
+- **Anthropic input-side content-block translator (#42205)** — Go has no registered Anthropic input translator in `core/messages`; `file_id` mapping on Anthropic wire blocks was already correct, and hyphenated provider lookup now falls back to underscores. The Python-only normalization of raw `thinking` input blocks into `reasoning` content blocks therefore has no Go call site. Recorded as NO ACTION, not a gap in observable Go behavior.
+- **Go SDK test migration audit** — all ported surfaces have package-level Go tests that call Go APIs. The audit found no remaining Go test gap. It found two behavior defects: mixed auto/given message-id equality and loss of the structured OpenAI stream-open timeout error. Both are fixed and covered.

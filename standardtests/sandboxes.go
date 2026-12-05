@@ -630,7 +630,7 @@ func RunSandboxConformance(t *testing.T, factory SandboxFactory) {
 		backend, root := factory(t)
 		baseDir := sandboxPath(root, "ls_unicode")
 		backend.Execute(ctx, "mkdir -p "+shellQuote(baseDir))
-		requireNoSandboxError(t, "write 测试文件", backend.Write(ctx, baseDir+"/测试文件.txt", "content").Error)
+		requireNoSandboxError(t, "write unicode path", backend.Write(ctx, baseDir+"/测试文件.txt", "content").Error)
 		requireNoSandboxError(t, "write файл", backend.Write(ctx, baseDir+"/файл.txt", "content").Error)
 		result := backend.Ls(ctx, baseDir)
 		requireNoSandboxError(t, "ls", result.Error)

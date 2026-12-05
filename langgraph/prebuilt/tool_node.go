@@ -104,7 +104,15 @@ func ToolNode(node *tools.ToolNode, opts ...ToolNodeOption) graph.NodeFunc {
 			return nil, nil
 		}
 
-		outcomes, err := node.InvokeToolCallsFull(rt, calls, state)
+		// #9728: a ToolNode reached through Send receives the tool-call arg
+		// as its state argument. Tools must still see the state an edge would
+		// have delivered, so use the edge-derived state published by the run
+		// loop when present. Fall back to the node argument otherwise.
+		toolState := state
+		if edgeState, ok := graph.EdgeState(rt); ok {
+			toolState = edgeState
+		}
+		outcomes, err := node.InvokeToolCallsFull(rt, calls, toolState)
 		if err != nil {
 			return nil, err
 		}

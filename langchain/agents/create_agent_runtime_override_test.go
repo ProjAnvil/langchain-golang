@@ -342,10 +342,10 @@ func TestMiddlewareToolChoiceOverrideReachesFakeChatModel(t *testing.T) {
 	}
 }
 
-// TestAutoStrategyDynamicModelRechecksEffectiveStrategyPerCall covers the
-// audit gap "AutoStrategy 按静态 build-time model 检测，DynamicModel 换模型后不重检":
-// with a DynamicModel resolver, an AutoStrategy must be re-resolved against
-// the model of EACH call (factory.py:1331-1341). Call 1 lands on a
+// TestAutoStrategyDynamicModelRechecksEffectiveStrategyPerCall covers an audit gap.
+// AutoStrategy used the static build-time model and did not recheck after DynamicModel changed the model.
+// With a DynamicModel resolver, AutoStrategy must resolve against the model of each call
+// (factory.py:1331-1341). Call 1 lands on a
 // tool-calling model (ToolStrategy: structured tool bound + tool_choice "any");
 // call 2 lands on a structured-output model (ProviderStrategy: structured
 // tool filtered out, response_format kwargs bound, JSON text parsed).

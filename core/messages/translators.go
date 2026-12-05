@@ -1,6 +1,9 @@
 package messages
 
-import "sync"
+import (
+	"strings"
+	"sync"
+)
 
 // ContentBlockTranslator translates provider-specific AIMessage content
 // (stored as raw ContentBlock slices or strings) into normalized
@@ -35,11 +38,21 @@ func RegisterTranslator(provider string, translator ContentBlockTranslator) {
 // indicating whether one was found.  When no translator is registered for a
 // provider, the caller should fall back to best-effort parsing (see
 // ContentBlocks).
+//
+// A hyphenated provider also matches its underscore spelling, mirroring
+// Python's get_translator (#42225): messages labeled "google-genai" by
+// LangChain.js resolve to the "google_genai" translator.
 func GetTranslator(provider string) (ContentBlockTranslator, bool) {
 	registry.mu.RLock()
 	defer registry.mu.RUnlock()
-	t, ok := registry.translators[provider]
-	return t, ok
+	if t, ok := registry.translators[provider]; ok {
+		return t, true
+	}
+	if strings.Contains(provider, "-") {
+		t, ok := registry.translators[strings.ReplaceAll(provider, "-", "_")]
+		return t, ok
+	}
+	return nil, false
 }
 
 // RegisteredProviders returns the sorted list of provider names for which a

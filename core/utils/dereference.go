@@ -3,6 +3,7 @@ package utils
 import (
 	"fmt"
 	"maps"
+	"net/url"
 	"strconv"
 	"strings"
 )
@@ -123,13 +124,24 @@ func derefDictProps(props map[string]any, fullSchema map[string]any, processing 
 }
 
 // retrieveRef resolves a JSON pointer (e.g. "#/$defs/MyType") against schema.
+// URI escapes and JSON Pointer escapes are decoded before lookup, mirroring
+// Python's urllib.parse.unquote + JsonPointer.parts (#42189).
 func retrieveRef(path string, schema map[string]any) (any, error) {
-	components := strings.Split(path, "/")
-	if components[0] != "#" {
+	if !strings.HasPrefix(path, "#") {
 		return nil, fmt.Errorf("utils: ref path must be a URI fragment starting with '#': %q", path)
 	}
+	decoded, err := url.PathUnescape(path[1:])
+	if err != nil {
+		return nil, fmt.Errorf("utils: invalid escape in reference %q: %w", path, err)
+	}
+	var components []string
+	if decoded != "" {
+		components = strings.Split(decoded, "/")[1:]
+	}
 	var out any = schema
-	for _, component := range components[1:] {
+	for _, raw := range components {
+		component := strings.ReplaceAll(raw, "~1", "/")
+		component = strings.ReplaceAll(component, "~0", "~")
 		switch cur := out.(type) {
 		case map[string]any:
 			val, ok := cur[component]

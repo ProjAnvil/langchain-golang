@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/projanvil/langchain-golang/core/lcerrors"
 	"github.com/projanvil/langchain-golang/core/messages"
 	"github.com/projanvil/langchain-golang/core/modelconfig"
 )
@@ -268,4 +269,87 @@ func TestAzureChatModelStreamChunkTimeoutPassThrough(t *testing.T) {
 	if model.chat.streamChunkTimeout != 5*time.Second {
 		t.Fatalf("streamChunkTimeout = %v, want 5s", model.chat.streamChunkTimeout)
 	}
+}
+
+// Mirrors Python test_stream_chunk_timeout.py's open-wait case (#42252):
+// a stalled response header must fail with a chunk timeout carrying
+// chunks_received=0, not with a generic transport error.
+func TestStreamOpenTimeoutReportsChunkTimeout(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(250 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL, bytes.NewReader(nil))
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+
+	resp, err := doStreamOpen(server.Client(), req, cancel, 40*time.Millisecond, "gpt-test")
+	if resp != nil {
+		_ = resp.Body.Close()
+		t.Fatal("expected no response on open timeout")
+	}
+	var timeoutErr *StreamChunkTimeoutError
+	if !errors.As(err, &timeoutErr) {
+		t.Fatalf("error = %T %v, want *StreamChunkTimeoutError", err, err)
+	}
+	if timeoutErr.ChunksReceived != 0 || timeoutErr.Model != "gpt-test" {
+		t.Fatalf("timeout error = %+v, want chunks_received=0 model=gpt-test", timeoutErr)
+	}
+}
+
+func TestChatModelStreamOpenTimeoutKeepsStructuredError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(250 * time.Millisecond):
+			w.WriteHeader(http.StatusOK)
+		case <-r.Context().Done():
+		}
+	}))
+	defer server.Close()
+
+	model := NewChatModel(
+		modelconfig.WithBaseURL(server.URL),
+		modelconfig.WithModel("gpt-test"),
+	).WithStreamChunkTimeout(40 * time.Millisecond)
+	stream, err := model.Stream(t.Context(), []messages.Message{messages.Human("hi")})
+	if err == nil {
+		if stream != nil {
+			_ = stream.Close()
+		}
+		t.Fatal("Stream() succeeded, want open timeout")
+	}
+	var timeoutErr *StreamChunkTimeoutError
+	if !errors.As(err, &timeoutErr) {
+		t.Fatalf("error = %T %v, want *StreamChunkTimeoutError", err, err)
+	}
+	if timeoutErr.ChunksReceived != 0 || timeoutErr.Model != "gpt-test" {
+		t.Fatalf("timeout error = %+v, want chunks_received=0 model=gpt-test", timeoutErr)
+	}
+	if !errors.Is(err, lcerrors.ErrTimeout) {
+		t.Fatalf("error = %v, want lcerrors.ErrTimeout", err)
+	}
+}
+
+func TestStreamOpenTimeoutDisabled(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL, nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	resp, err := doStreamOpen(server.Client(), req, cancel, 0, "gpt-test")
+	if err != nil {
+		t.Fatalf("disabled open timeout returned error: %v", err)
+	}
+	_ = resp.Body.Close()
 }

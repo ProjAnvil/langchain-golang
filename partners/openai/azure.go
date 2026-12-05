@@ -12,7 +12,6 @@ import (
 
 	"github.com/projanvil/langchain-golang/core/httpclient"
 	"github.com/projanvil/langchain-golang/core/language"
-	"github.com/projanvil/langchain-golang/core/lcerrors"
 	"github.com/projanvil/langchain-golang/core/messages"
 	"github.com/projanvil/langchain-golang/core/modelconfig"
 	"github.com/projanvil/langchain-golang/core/runnables"
@@ -176,10 +175,10 @@ func (m AzureChatModel) createStream(ctx context.Context, input []messages.Messa
 	if client == nil {
 		client = http.DefaultClient
 	}
-	resp, err := client.Do(req)
+	resp, err := doStreamOpen(client, req, cancel, m.chat.streamChunkTimeout, m.chat.config.Model)
 	if err != nil {
 		cancel()
-		return nil, lcerrors.WrapTransport(err)
+		return nil, wrapStreamOpenError(err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		cancel()

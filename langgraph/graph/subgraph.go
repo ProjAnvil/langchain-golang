@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"strings"
 	"sync"
 
 	"github.com/projanvil/langchain-golang/langgraph/checkpoint"
@@ -380,4 +381,40 @@ func recordChildPosition(ctx context.Context, sc subgraphCheckpoint, opts Option
 		sc.children.set(opts.checkpointNS, tup.Config.CheckpointID)
 	}
 	return nil
+}
+
+// GetSubgraphs returns the registered subgraphs keyed by namespace. It mirrors
+// Python's Pregel.get_subgraphs(namespace=..., recurse=...) (#9615): the
+// namespace filter matches whole segments, so "research_review" does not
+// resolve to "research/review". An empty namespace returns all subgraphs when
+// recurse is false, and the full tree when it is true.
+func (g *CompiledGraph) GetSubgraphs(namespace string, recurse bool) map[string]*CompiledGraph {
+	out := map[string]*CompiledGraph{}
+	if g == nil {
+		return out
+	}
+	for name, child := range g.subgraphs {
+		if namespace != "" && namespace != name && !strings.HasPrefix(namespace, name+"/") {
+			continue
+		}
+		out[name] = child
+		if !recurse || namespace == "" {
+			continue
+		}
+		childNS := ""
+		if namespace != name {
+			childNS = strings.TrimPrefix(namespace, name+"/")
+		}
+		for ns, sub := range child.GetSubgraphs(childNS, true) {
+			out[joinCheckpointNS(name, ns)] = sub
+		}
+	}
+	return out
+}
+
+// SubgraphAt returns the subgraph at an exact namespace, or nil when no
+// declared subgraph matches. It is the Go analog of Python's
+// _subgraph_for_namespace with for_update=true (#9614).
+func (g *CompiledGraph) SubgraphAt(namespace string) *CompiledGraph {
+	return g.GetSubgraphs(namespace, true)[namespace]
 }

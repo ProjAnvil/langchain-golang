@@ -4,6 +4,21 @@
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "explicit": {
+                    "max_breakpoints": 4,
+                    "min_tokens": 512,
+                    "targets": [
+                        "tools",
+                        "system",
+                        "messages"
+                    ],
+                    "ttl": [
+                        "5m",
+                        "1h"
+                    ]
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -40,6 +55,21 @@
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "explicit": {
+                    "max_breakpoints": 4,
+                    "min_tokens": 512,
+                    "targets": [
+                        "tools",
+                        "system",
+                        "messages"
+                    ],
+                    "ttl": [
+                        "5m",
+                        "1h"
+                    ]
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -72,10 +102,77 @@
             "video_inputs": false,
             "video_outputs": false
         },
+        "claude-fable-5-2": {
+            "attachment": true,
+            "audio_inputs": false,
+            "audio_outputs": false,
+            "cache": {
+                "explicit": {
+                    "max_breakpoints": 4,
+                    "min_tokens": 512,
+                    "targets": [
+                        "tools",
+                        "system",
+                        "messages"
+                    ],
+                    "ttl": [
+                        "5m",
+                        "1h"
+                    ]
+                }
+            },
+            "image_inputs": true,
+            "image_outputs": false,
+            "image_tool_message": true,
+            "image_url_inputs": true,
+            "last_updated": "2026-11-09",
+            "max_input_tokens": 1000000,
+            "max_output_tokens": 128000,
+            "mid_conversation_system_messages": true,
+            "mid_conversation_tools": true,
+            "name": "Claude Fable 5.2",
+            "open_weights": false,
+            "pdf_inputs": true,
+            "pdf_tool_message": true,
+            "reasoning_effort_default": "high",
+            "reasoning_effort_levels": [
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max"
+            ],
+            "reasoning_output": true,
+            "release_date": "2026-11-09",
+            "structured_output": true,
+            "temperature": false,
+            "text_inputs": true,
+            "text_outputs": true,
+            "tool_call_streaming": true,
+            "tool_calling": true,
+            "tool_choice": false,
+            "video_inputs": false,
+            "video_outputs": false
+        },
         "claude-haiku-4-5": {
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "explicit": {
+                    "max_breakpoints": 4,
+                    "min_tokens": 4096,
+                    "targets": [
+                        "tools",
+                        "system",
+                        "messages"
+                    ],
+                    "ttl": [
+                        "5m",
+                        "1h"
+                    ]
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -102,6 +199,21 @@
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "explicit": {
+                    "max_breakpoints": 4,
+                    "min_tokens": 4096,
+                    "targets": [
+                        "tools",
+                        "system",
+                        "messages"
+                    ],
+                    "ttl": [
+                        "5m",
+                        "1h"
+                    ]
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -128,6 +240,21 @@
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "explicit": {
+                    "max_breakpoints": 4,
+                    "min_tokens": 512,
+                    "targets": [
+                        "tools",
+                        "system",
+                        "messages"
+                    ],
+                    "ttl": [
+                        "5m",
+                        "1h"
+                    ]
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -172,10 +299,46 @@
             "structured_output": false,
             "tool_call_streaming": true
         },
+        "claude-mythos-5-2": {
+            "image_tool_message": true,
+            "image_url_inputs": true,
+            "max_input_tokens": 1000000,
+            "max_output_tokens": 128000,
+            "mid_conversation_system_messages": true,
+            "mid_conversation_tools": true,
+            "pdf_inputs": true,
+            "pdf_tool_message": true,
+            "reasoning_effort_default": "high",
+            "reasoning_effort_levels": [
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max"
+            ],
+            "structured_output": true,
+            "tool_call_streaming": true,
+            "tool_choice": false
+        },
         "claude-opus-4-5": {
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "explicit": {
+                    "max_breakpoints": 4,
+                    "min_tokens": 4096,
+                    "targets": [
+                        "tools",
+                        "system",
+                        "messages"
+                    ],
+                    "ttl": [
+                        "5m",
+                        "1h"
+                    ]
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -195,6 +358,7 @@
             ],
             "reasoning_output": true,
             "release_date": "2025-11-24",
+            "status": "deprecated",
             "structured_output": true,
             "temperature": true,
             "text_inputs": true,
@@ -208,11 +372,26 @@
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "explicit": {
+                    "max_breakpoints": 4,
+                    "min_tokens": 4096,
+                    "targets": [
+                        "tools",
+                        "system",
+                        "messages"
+                    ],
+                    "ttl": [
+                        "5m",
+                        "1h"
+                    ]
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
             "image_url_inputs": true,
-            "last_updated": "2025-11-01",
+            "last_updated": "2025-11-24",
             "max_input_tokens": 200000,
             "max_output_tokens": 64000,
             "name": "Claude Opus 4.5",
@@ -227,6 +406,7 @@
             ],
             "reasoning_output": true,
             "release_date": "2025-11-24",
+            "status": "deprecated",
             "structured_output": false,
             "temperature": true,
             "text_inputs": true,
@@ -240,6 +420,21 @@
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "explicit": {
+                    "max_breakpoints": 4,
+                    "min_tokens": 4096,
+                    "targets": [
+                        "tools",
+                        "system",
+                        "messages"
+                    ],
+                    "ttl": [
+                        "5m",
+                        "1h"
+                    ]
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -273,6 +468,21 @@
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "explicit": {
+                    "max_breakpoints": 4,
+                    "min_tokens": 2048,
+                    "targets": [
+                        "tools",
+                        "system",
+                        "messages"
+                    ],
+                    "ttl": [
+                        "5m",
+                        "1h"
+                    ]
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -307,6 +517,21 @@
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "explicit": {
+                    "max_breakpoints": 4,
+                    "min_tokens": 1024,
+                    "targets": [
+                        "tools",
+                        "system",
+                        "messages"
+                    ],
+                    "ttl": [
+                        "5m",
+                        "1h"
+                    ]
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -343,6 +568,21 @@
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "explicit": {
+                    "max_breakpoints": 4,
+                    "min_tokens": 512,
+                    "targets": [
+                        "tools",
+                        "system",
+                        "messages"
+                    ],
+                    "ttl": [
+                        "5m",
+                        "1h"
+                    ]
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -379,6 +619,21 @@
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "explicit": {
+                    "max_breakpoints": 4,
+                    "min_tokens": 512,
+                    "targets": [
+                        "tools",
+                        "system",
+                        "messages"
+                    ],
+                    "ttl": [
+                        "5m",
+                        "1h"
+                    ]
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -411,62 +666,25 @@
             "video_inputs": false,
             "video_outputs": false
         },
-        "claude-sonnet-4-5": {
-            "attachment": true,
-            "audio_inputs": false,
-            "audio_outputs": false,
-            "image_inputs": true,
-            "image_outputs": false,
-            "image_tool_message": true,
-            "image_url_inputs": true,
-            "last_updated": "2025-09-29",
-            "max_input_tokens": 200000,
-            "max_output_tokens": 64000,
-            "name": "Claude Sonnet 4.5 (latest)",
-            "open_weights": false,
-            "pdf_inputs": true,
-            "pdf_tool_message": true,
-            "reasoning_output": true,
-            "release_date": "2025-09-29",
-            "structured_output": true,
-            "temperature": true,
-            "text_inputs": true,
-            "text_outputs": true,
-            "tool_call_streaming": true,
-            "tool_calling": true,
-            "video_inputs": false,
-            "video_outputs": false
-        },
-        "claude-sonnet-4-5-20250929": {
-            "attachment": true,
-            "audio_inputs": false,
-            "audio_outputs": false,
-            "image_inputs": true,
-            "image_outputs": false,
-            "image_tool_message": true,
-            "image_url_inputs": true,
-            "last_updated": "2025-09-29",
-            "max_input_tokens": 200000,
-            "max_output_tokens": 64000,
-            "name": "Claude Sonnet 4.5",
-            "open_weights": false,
-            "pdf_inputs": true,
-            "pdf_tool_message": true,
-            "reasoning_output": true,
-            "release_date": "2025-09-29",
-            "structured_output": false,
-            "temperature": true,
-            "text_inputs": true,
-            "text_outputs": true,
-            "tool_call_streaming": true,
-            "tool_calling": true,
-            "video_inputs": false,
-            "video_outputs": false
-        },
         "claude-sonnet-4-6": {
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "explicit": {
+                    "max_breakpoints": 4,
+                    "min_tokens": 1024,
+                    "targets": [
+                        "tools",
+                        "system",
+                        "messages"
+                    ],
+                    "ttl": [
+                        "5m",
+                        "1h"
+                    ]
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -500,6 +718,21 @@
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "explicit": {
+                    "max_breakpoints": 4,
+                    "min_tokens": 1024,
+                    "targets": [
+                        "tools",
+                        "system",
+                        "messages"
+                    ],
+                    "ttl": [
+                        "5m",
+                        "1h"
+                    ]
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -536,6 +769,21 @@
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "explicit": {
+                    "max_breakpoints": 4,
+                    "min_tokens": 512,
+                    "targets": [
+                        "tools",
+                        "system",
+                        "messages"
+                    ],
+                    "ttl": [
+                        "5m",
+                        "1h"
+                    ]
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -571,121 +819,26 @@
         }
     },
     "openai": {
-        "chatgpt-image-latest": {
-            "attachment": true,
-            "audio_inputs": false,
-            "audio_outputs": false,
-            "image_inputs": true,
-            "image_outputs": true,
-            "image_tool_message": true,
-            "image_url_inputs": true,
-            "last_updated": "2025-12-16",
-            "max_input_tokens": 0,
-            "max_output_tokens": 0,
-            "name": "chatgpt-image-latest",
-            "open_weights": false,
-            "pdf_inputs": true,
-            "pdf_tool_message": true,
-            "reasoning_output": false,
-            "release_date": "2025-12-16",
-            "status": "deprecated",
-            "temperature": false,
-            "text_inputs": true,
-            "text_outputs": true,
-            "tool_call_streaming": true,
-            "tool_calling": false,
-            "tool_choice": true,
-            "video_inputs": false,
-            "video_outputs": false
-        },
         "gpt-3.5-turbo": {
-            "attachment": false,
-            "audio_inputs": false,
-            "audio_outputs": false,
-            "image_inputs": false,
-            "image_outputs": false,
             "image_tool_message": false,
             "image_url_inputs": false,
-            "last_updated": "2023-11-06",
-            "max_input_tokens": 16385,
-            "max_output_tokens": 4096,
-            "name": "GPT-3.5-turbo",
-            "open_weights": false,
             "pdf_inputs": false,
             "pdf_tool_message": false,
-            "reasoning_output": false,
-            "release_date": "2023-03-01",
-            "status": "deprecated",
-            "structured_output": false,
-            "temperature": true,
-            "text_inputs": true,
-            "text_outputs": true,
             "tool_call_streaming": true,
-            "tool_calling": false,
-            "tool_choice": true,
-            "video_inputs": false,
-            "video_outputs": false
-        },
-        "gpt-4": {
-            "attachment": false,
-            "audio_inputs": false,
-            "audio_outputs": false,
-            "image_inputs": false,
-            "image_outputs": false,
-            "image_tool_message": true,
-            "image_url_inputs": true,
-            "last_updated": "2024-04-09",
-            "max_input_tokens": 8192,
-            "max_output_tokens": 8192,
-            "name": "GPT-4",
-            "open_weights": false,
-            "pdf_inputs": true,
-            "pdf_tool_message": true,
-            "reasoning_output": false,
-            "release_date": "2023-11-06",
-            "status": "deprecated",
-            "structured_output": false,
-            "temperature": true,
-            "text_inputs": true,
-            "text_outputs": true,
-            "tool_call_streaming": true,
-            "tool_calling": true,
-            "tool_choice": true,
-            "video_inputs": false,
-            "video_outputs": false
-        },
-        "gpt-4-turbo": {
-            "attachment": true,
-            "audio_inputs": false,
-            "audio_outputs": false,
-            "image_inputs": true,
-            "image_outputs": false,
-            "image_tool_message": true,
-            "image_url_inputs": true,
-            "last_updated": "2024-04-09",
-            "max_input_tokens": 128000,
-            "max_output_tokens": 4096,
-            "name": "GPT-4 Turbo",
-            "open_weights": false,
-            "pdf_inputs": true,
-            "pdf_tool_message": true,
-            "reasoning_output": false,
-            "release_date": "2023-11-06",
-            "status": "deprecated",
-            "structured_output": false,
-            "temperature": true,
-            "text_inputs": true,
-            "text_outputs": true,
-            "tool_call_streaming": true,
-            "tool_calling": true,
-            "tool_choice": true,
-            "video_inputs": false,
-            "video_outputs": false
+            "tool_choice": true
         },
         "gpt-4.1": {
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "implicit": {
+                    "min_tokens": 1024,
+                    "ttl": [
+                        "24h"
+                    ]
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -701,6 +854,7 @@
             "pdf_tool_message": true,
             "reasoning_output": false,
             "release_date": "2025-04-14",
+            "status": "deprecated",
             "structured_output": true,
             "temperature": true,
             "text_inputs": true,
@@ -715,6 +869,11 @@
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "implicit": {
+                    "min_tokens": 1024
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -725,35 +884,6 @@
             "mid_conversation_system_messages": true,
             "mid_conversation_tools": true,
             "name": "GPT-4.1 mini",
-            "open_weights": false,
-            "pdf_inputs": true,
-            "pdf_tool_message": true,
-            "reasoning_output": false,
-            "release_date": "2025-04-14",
-            "structured_output": true,
-            "temperature": true,
-            "text_inputs": true,
-            "text_outputs": true,
-            "tool_call_streaming": true,
-            "tool_calling": true,
-            "tool_choice": true,
-            "video_inputs": false,
-            "video_outputs": false
-        },
-        "gpt-4.1-nano": {
-            "attachment": true,
-            "audio_inputs": false,
-            "audio_outputs": false,
-            "image_inputs": true,
-            "image_outputs": false,
-            "image_tool_message": true,
-            "image_url_inputs": true,
-            "last_updated": "2025-04-14",
-            "max_input_tokens": 1047576,
-            "max_output_tokens": 32768,
-            "mid_conversation_system_messages": true,
-            "mid_conversation_tools": true,
-            "name": "GPT-4.1 nano",
             "open_weights": false,
             "pdf_inputs": true,
             "pdf_tool_message": true,
@@ -770,10 +900,25 @@
             "video_inputs": false,
             "video_outputs": false
         },
+        "gpt-4.1-nano": {
+            "image_tool_message": true,
+            "image_url_inputs": true,
+            "mid_conversation_system_messages": true,
+            "mid_conversation_tools": true,
+            "pdf_inputs": true,
+            "pdf_tool_message": true,
+            "tool_call_streaming": true,
+            "tool_choice": true
+        },
         "gpt-4o": {
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "implicit": {
+                    "min_tokens": 1024
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -782,33 +927,6 @@
             "max_input_tokens": 128000,
             "max_output_tokens": 16384,
             "name": "GPT-4o",
-            "open_weights": false,
-            "pdf_inputs": true,
-            "pdf_tool_message": true,
-            "reasoning_output": false,
-            "release_date": "2024-05-13",
-            "structured_output": true,
-            "temperature": true,
-            "text_inputs": true,
-            "text_outputs": true,
-            "tool_call_streaming": true,
-            "tool_calling": true,
-            "tool_choice": true,
-            "video_inputs": false,
-            "video_outputs": false
-        },
-        "gpt-4o-2024-05-13": {
-            "attachment": true,
-            "audio_inputs": false,
-            "audio_outputs": false,
-            "image_inputs": true,
-            "image_outputs": false,
-            "image_tool_message": true,
-            "image_url_inputs": true,
-            "last_updated": "2024-05-13",
-            "max_input_tokens": 128000,
-            "max_output_tokens": 4096,
-            "name": "GPT-4o (2024-05-13)",
             "open_weights": false,
             "pdf_inputs": true,
             "pdf_tool_message": true,
@@ -829,6 +947,11 @@
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "implicit": {
+                    "min_tokens": 1024
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -842,6 +965,7 @@
             "pdf_tool_message": true,
             "reasoning_output": false,
             "release_date": "2024-08-06",
+            "status": "deprecated",
             "structured_output": true,
             "temperature": true,
             "text_inputs": true,
@@ -856,6 +980,11 @@
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "implicit": {
+                    "min_tokens": 1024
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -869,6 +998,7 @@
             "pdf_tool_message": true,
             "reasoning_output": false,
             "release_date": "2024-11-20",
+            "status": "deprecated",
             "structured_output": true,
             "temperature": true,
             "text_inputs": true,
@@ -883,6 +1013,11 @@
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "implicit": {
+                    "min_tokens": 1024
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -896,6 +1031,7 @@
             "pdf_tool_message": true,
             "reasoning_output": false,
             "release_date": "2024-07-18",
+            "status": "deprecated",
             "structured_output": true,
             "temperature": true,
             "text_inputs": true,
@@ -910,6 +1046,14 @@
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "implicit": {
+                    "min_tokens": 1024,
+                    "ttl": [
+                        "24h"
+                    ]
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -931,6 +1075,7 @@
             ],
             "reasoning_output": true,
             "release_date": "2025-08-07",
+            "status": "deprecated",
             "structured_output": true,
             "temperature": false,
             "text_inputs": true,
@@ -981,6 +1126,11 @@
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "implicit": {
+                    "min_tokens": 1024
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -1002,6 +1152,7 @@
             ],
             "reasoning_output": true,
             "release_date": "2025-08-07",
+            "status": "deprecated",
             "structured_output": true,
             "temperature": false,
             "text_inputs": true,
@@ -1016,6 +1167,11 @@
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "implicit": {
+                    "min_tokens": 1024
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -1037,6 +1193,7 @@
             ],
             "reasoning_output": true,
             "release_date": "2025-08-07",
+            "status": "deprecated",
             "structured_output": true,
             "temperature": false,
             "text_inputs": true,
@@ -1051,6 +1208,7 @@
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": false,
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -1073,6 +1231,7 @@
             ],
             "reasoning_output": true,
             "release_date": "2025-10-06",
+            "status": "deprecated",
             "structured_output": true,
             "temperature": false,
             "text_inputs": true,
@@ -1087,6 +1246,14 @@
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "implicit": {
+                    "min_tokens": 1024,
+                    "ttl": [
+                        "24h"
+                    ]
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -1108,6 +1275,7 @@
             ],
             "reasoning_output": true,
             "release_date": "2025-11-13",
+            "status": "deprecated",
             "structured_output": true,
             "temperature": true,
             "text_inputs": true,
@@ -1194,6 +1362,14 @@
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "implicit": {
+                    "min_tokens": 1024,
+                    "ttl": [
+                        "24h"
+                    ]
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -1265,6 +1441,7 @@
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": false,
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -1311,6 +1488,11 @@
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "implicit": {
+                    "min_tokens": 1024
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -1333,6 +1515,7 @@
             ],
             "reasoning_output": true,
             "release_date": "2026-02-05",
+            "status": "deprecated",
             "structured_output": true,
             "temperature": true,
             "text_inputs": true,
@@ -1344,20 +1527,10 @@
             "video_outputs": false
         },
         "gpt-5.3-codex-spark": {
-            "attachment": true,
-            "audio_inputs": false,
-            "audio_outputs": false,
-            "image_inputs": true,
-            "image_outputs": false,
             "image_tool_message": true,
             "image_url_inputs": true,
-            "last_updated": "2026-02-05",
-            "max_input_tokens": 128000,
-            "max_output_tokens": 32000,
             "mid_conversation_system_messages": true,
             "mid_conversation_tools": true,
-            "name": "GPT-5.3 Codex Spark",
-            "open_weights": false,
             "pdf_inputs": true,
             "pdf_tool_message": true,
             "reasoning_effort_levels": [
@@ -1367,22 +1540,21 @@
                 "high",
                 "xhigh"
             ],
-            "reasoning_output": true,
-            "release_date": "2026-02-05",
-            "structured_output": true,
-            "temperature": false,
-            "text_inputs": true,
-            "text_outputs": true,
             "tool_call_streaming": true,
-            "tool_calling": true,
-            "tool_choice": true,
-            "video_inputs": false,
-            "video_outputs": false
+            "tool_choice": true
         },
         "gpt-5.4": {
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "implicit": {
+                    "min_tokens": 1024,
+                    "ttl": [
+                        "24h"
+                    ]
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -1419,6 +1591,11 @@
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "implicit": {
+                    "min_tokens": 1024
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -1455,6 +1632,11 @@
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "implicit": {
+                    "min_tokens": 1024
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -1477,6 +1659,7 @@
             ],
             "reasoning_output": true,
             "release_date": "2026-03-17",
+            "status": "deprecated",
             "structured_output": true,
             "temperature": true,
             "text_inputs": true,
@@ -1491,6 +1674,7 @@
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": false,
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -1527,6 +1711,14 @@
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "implicit": {
+                    "min_tokens": 1024,
+                    "ttl": [
+                        "24h"
+                    ]
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -1551,7 +1743,7 @@
             "reasoning_output": true,
             "release_date": "2026-04-23",
             "structured_output": true,
-            "temperature": false,
+            "temperature": true,
             "text_inputs": true,
             "text_outputs": true,
             "tool_call_streaming": true,
@@ -1564,6 +1756,7 @@
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": false,
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -1601,6 +1794,19 @@
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "explicit": {
+                    "max_breakpoints": 4,
+                    "min_tokens": 1024,
+                    "ttl": [
+                        "30m",
+                        "12h"
+                    ]
+                },
+                "implicit": {
+                    "min_tokens": 1024
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -1626,7 +1832,7 @@
             "reasoning_output": true,
             "release_date": "2026-07-09",
             "structured_output": true,
-            "temperature": false,
+            "temperature": true,
             "text_inputs": true,
             "text_outputs": true,
             "tool_call_streaming": true,
@@ -1639,6 +1845,19 @@
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "explicit": {
+                    "max_breakpoints": 4,
+                    "min_tokens": 1024,
+                    "ttl": [
+                        "30m",
+                        "12h"
+                    ]
+                },
+                "implicit": {
+                    "min_tokens": 1024
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -1664,7 +1883,7 @@
             "reasoning_output": true,
             "release_date": "2026-07-09",
             "structured_output": true,
-            "temperature": false,
+            "temperature": true,
             "text_inputs": true,
             "text_outputs": true,
             "tool_call_streaming": true,
@@ -1677,6 +1896,19 @@
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "explicit": {
+                    "max_breakpoints": 4,
+                    "min_tokens": 1024,
+                    "ttl": [
+                        "30m",
+                        "12h"
+                    ]
+                },
+                "implicit": {
+                    "min_tokens": 1024
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -1702,7 +1934,7 @@
             "reasoning_output": true,
             "release_date": "2026-07-09",
             "structured_output": true,
-            "temperature": false,
+            "temperature": true,
             "text_inputs": true,
             "text_outputs": true,
             "tool_call_streaming": true,
@@ -1715,6 +1947,19 @@
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "explicit": {
+                    "max_breakpoints": 4,
+                    "min_tokens": 1024,
+                    "ttl": [
+                        "30m",
+                        "12h"
+                    ]
+                },
+                "implicit": {
+                    "min_tokens": 1024
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -1740,7 +1985,7 @@
             "reasoning_output": true,
             "release_date": "2026-07-09",
             "structured_output": true,
-            "temperature": false,
+            "temperature": true,
             "text_inputs": true,
             "text_outputs": true,
             "tool_call_streaming": true,
@@ -1753,6 +1998,19 @@
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "explicit": {
+                    "max_breakpoints": 4,
+                    "min_tokens": 1024,
+                    "ttl": [
+                        "30m",
+                        "12h"
+                    ]
+                },
+                "implicit": {
+                    "min_tokens": 1024
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -1785,10 +2043,63 @@
             "video_inputs": false,
             "video_outputs": false
         },
+        "gpt-6-astra-healthcare": {
+            "attachment": true,
+            "audio_inputs": false,
+            "audio_outputs": false,
+            "cache": {
+                "explicit": {
+                    "max_breakpoints": 4,
+                    "min_tokens": 1024,
+                    "ttl": [
+                        "30m",
+                        "12h"
+                    ]
+                },
+                "implicit": {
+                    "min_tokens": 1024
+                }
+            },
+            "image_inputs": true,
+            "image_outputs": false,
+            "image_tool_message": true,
+            "image_url_inputs": true,
+            "last_updated": "2026-11-24",
+            "max_input_tokens": 1050000,
+            "max_output_tokens": 128000,
+            "name": "GPT-6 Astra Healthcare",
+            "open_weights": false,
+            "pdf_inputs": true,
+            "pdf_tool_message": true,
+            "reasoning_output": true,
+            "release_date": "2026-11-24",
+            "structured_output": true,
+            "temperature": false,
+            "text_inputs": true,
+            "text_outputs": true,
+            "tool_call_streaming": true,
+            "tool_calling": true,
+            "tool_choice": true,
+            "video_inputs": false,
+            "video_outputs": false
+        },
         "gpt-6-luna": {
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "explicit": {
+                    "max_breakpoints": 4,
+                    "min_tokens": 1024,
+                    "ttl": [
+                        "30m",
+                        "12h"
+                    ]
+                },
+                "implicit": {
+                    "min_tokens": 1024
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -1814,7 +2125,7 @@
             "reasoning_output": true,
             "release_date": "2026-09-22",
             "structured_output": true,
-            "temperature": false,
+            "temperature": true,
             "text_inputs": true,
             "text_outputs": true,
             "tool_call_streaming": true,
@@ -1827,6 +2138,19 @@
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "explicit": {
+                    "max_breakpoints": 4,
+                    "min_tokens": 1024,
+                    "ttl": [
+                        "30m",
+                        "12h"
+                    ]
+                },
+                "implicit": {
+                    "min_tokens": 1024
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -1852,7 +2176,7 @@
             "reasoning_output": true,
             "release_date": "2026-09-22",
             "structured_output": true,
-            "temperature": false,
+            "temperature": true,
             "text_inputs": true,
             "text_outputs": true,
             "tool_call_streaming": true,
@@ -1865,6 +2189,19 @@
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "explicit": {
+                    "max_breakpoints": 4,
+                    "min_tokens": 1024,
+                    "ttl": [
+                        "30m",
+                        "12h"
+                    ]
+                },
+                "implicit": {
+                    "min_tokens": 1024
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -1890,10 +2227,63 @@
             "video_inputs": false,
             "video_outputs": false
         },
+        "gpt-6.1-sol-healthcare": {
+            "attachment": true,
+            "audio_inputs": false,
+            "audio_outputs": false,
+            "cache": {
+                "explicit": {
+                    "max_breakpoints": 4,
+                    "min_tokens": 1024,
+                    "ttl": [
+                        "30m",
+                        "12h"
+                    ]
+                },
+                "implicit": {
+                    "min_tokens": 1024
+                }
+            },
+            "image_inputs": true,
+            "image_outputs": false,
+            "image_tool_message": true,
+            "image_url_inputs": true,
+            "last_updated": "2026-11-24",
+            "max_input_tokens": 1050000,
+            "max_output_tokens": 128000,
+            "name": "GPT-6.1 Sol Healthcare",
+            "open_weights": false,
+            "pdf_inputs": true,
+            "pdf_tool_message": true,
+            "reasoning_output": true,
+            "release_date": "2026-11-24",
+            "structured_output": true,
+            "temperature": false,
+            "text_inputs": true,
+            "text_outputs": true,
+            "tool_call_streaming": true,
+            "tool_calling": true,
+            "tool_choice": true,
+            "video_inputs": false,
+            "video_outputs": false
+        },
         "gpt-6.1-terra": {
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "explicit": {
+                    "max_breakpoints": 4,
+                    "min_tokens": 1024,
+                    "ttl": [
+                        "30m",
+                        "12h"
+                    ]
+                },
+                "implicit": {
+                    "min_tokens": 1024
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -1908,6 +2298,184 @@
             "reasoning_output": true,
             "release_date": "2026-10-26",
             "structured_output": true,
+            "temperature": true,
+            "text_inputs": true,
+            "text_outputs": true,
+            "tool_call_streaming": true,
+            "tool_calling": true,
+            "tool_choice": true,
+            "video_inputs": false,
+            "video_outputs": false
+        },
+        "gpt-6.2-astra": {
+            "attachment": true,
+            "audio_inputs": false,
+            "audio_outputs": false,
+            "cache": {
+                "explicit": {
+                    "max_breakpoints": 4,
+                    "min_tokens": 1024,
+                    "ttl": [
+                        "30m",
+                        "12h"
+                    ]
+                },
+                "implicit": {
+                    "min_tokens": 1024
+                }
+            },
+            "image_inputs": true,
+            "image_outputs": false,
+            "image_tool_message": true,
+            "image_url_inputs": true,
+            "last_updated": "2026-11-17",
+            "max_input_tokens": 1050000,
+            "max_output_tokens": 128000,
+            "mid_conversation_system_messages": true,
+            "mid_conversation_tools": true,
+            "name": "GPT-6.2 Astra",
+            "open_weights": false,
+            "pdf_inputs": true,
+            "pdf_tool_message": true,
+            "reasoning_effort_levels": [
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max"
+            ],
+            "reasoning_output": true,
+            "release_date": "2026-11-17",
+            "structured_output": true,
+            "temperature": false,
+            "text_inputs": true,
+            "text_outputs": true,
+            "tool_call_streaming": true,
+            "tool_calling": true,
+            "tool_choice": true,
+            "video_inputs": false,
+            "video_outputs": false
+        },
+        "gpt-6.2-astra-healthcare": {
+            "attachment": true,
+            "audio_inputs": false,
+            "audio_outputs": false,
+            "cache": {
+                "explicit": {
+                    "max_breakpoints": 4,
+                    "min_tokens": 1024,
+                    "ttl": [
+                        "30m",
+                        "12h"
+                    ]
+                },
+                "implicit": {
+                    "min_tokens": 1024
+                }
+            },
+            "image_inputs": true,
+            "image_outputs": false,
+            "image_tool_message": true,
+            "image_url_inputs": true,
+            "last_updated": "2026-11-24",
+            "max_input_tokens": 1050000,
+            "max_output_tokens": 128000,
+            "name": "GPT-6.2 Astra Healthcare",
+            "open_weights": false,
+            "pdf_inputs": true,
+            "pdf_tool_message": true,
+            "reasoning_output": true,
+            "release_date": "2026-11-24",
+            "structured_output": true,
+            "temperature": false,
+            "text_inputs": true,
+            "text_outputs": true,
+            "tool_call_streaming": true,
+            "tool_calling": true,
+            "tool_choice": true,
+            "video_inputs": false,
+            "video_outputs": false
+        },
+        "gpt-6.2-sol": {
+            "attachment": true,
+            "audio_inputs": false,
+            "audio_outputs": false,
+            "cache": {
+                "explicit": {
+                    "max_breakpoints": 4,
+                    "min_tokens": 1024,
+                    "ttl": [
+                        "30m",
+                        "12h"
+                    ]
+                },
+                "implicit": {
+                    "min_tokens": 1024
+                }
+            },
+            "image_inputs": true,
+            "image_outputs": false,
+            "image_tool_message": true,
+            "image_url_inputs": true,
+            "last_updated": "2026-11-17",
+            "max_input_tokens": 1050000,
+            "max_output_tokens": 128000,
+            "mid_conversation_system_messages": true,
+            "mid_conversation_tools": true,
+            "name": "GPT-6.2 Sol",
+            "open_weights": false,
+            "pdf_inputs": true,
+            "pdf_tool_message": true,
+            "reasoning_effort_levels": [
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max"
+            ],
+            "reasoning_output": true,
+            "release_date": "2026-11-17",
+            "structured_output": true,
+            "temperature": false,
+            "text_inputs": true,
+            "text_outputs": true,
+            "tool_call_streaming": true,
+            "tool_calling": true,
+            "tool_choice": true,
+            "video_inputs": false,
+            "video_outputs": false
+        },
+        "gpt-6.2-sol-healthcare": {
+            "attachment": true,
+            "audio_inputs": false,
+            "audio_outputs": false,
+            "cache": {
+                "explicit": {
+                    "max_breakpoints": 4,
+                    "min_tokens": 1024,
+                    "ttl": [
+                        "30m",
+                        "12h"
+                    ]
+                },
+                "implicit": {
+                    "min_tokens": 1024
+                }
+            },
+            "image_inputs": true,
+            "image_outputs": false,
+            "image_tool_message": true,
+            "image_url_inputs": true,
+            "last_updated": "2026-11-24",
+            "max_input_tokens": 1050000,
+            "max_output_tokens": 128000,
+            "name": "GPT-6.2 Sol Healthcare",
+            "open_weights": false,
+            "pdf_inputs": true,
+            "pdf_tool_message": true,
+            "reasoning_output": true,
+            "release_date": "2026-11-24",
+            "structured_output": true,
             "temperature": false,
             "text_inputs": true,
             "text_outputs": true,
@@ -1921,6 +2489,19 @@
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "explicit": {
+                    "max_breakpoints": 4,
+                    "min_tokens": 1024,
+                    "ttl": [
+                        "30m",
+                        "12h"
+                    ]
+                },
+                "implicit": {
+                    "min_tokens": 1024
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -1934,8 +2515,9 @@
             "pdf_tool_message": true,
             "reasoning_output": true,
             "release_date": "2026-08-07",
+            "status": "deprecated",
             "structured_output": true,
-            "temperature": false,
+            "temperature": true,
             "text_inputs": true,
             "text_outputs": true,
             "tool_call_streaming": true,
@@ -1948,6 +2530,19 @@
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "explicit": {
+                    "max_breakpoints": 4,
+                    "min_tokens": 1024,
+                    "ttl": [
+                        "30m",
+                        "12h"
+                    ]
+                },
+                "implicit": {
+                    "min_tokens": 1024
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -1961,66 +2556,13 @@
             "pdf_tool_message": true,
             "reasoning_output": true,
             "release_date": "2026-08-07",
+            "status": "deprecated",
             "structured_output": true,
             "temperature": false,
             "text_inputs": true,
             "text_outputs": true,
             "tool_call_streaming": true,
             "tool_calling": true,
-            "tool_choice": true,
-            "video_inputs": false,
-            "video_outputs": false
-        },
-        "gpt-image-1-mini": {
-            "attachment": true,
-            "audio_inputs": false,
-            "audio_outputs": false,
-            "image_inputs": true,
-            "image_outputs": true,
-            "image_tool_message": true,
-            "image_url_inputs": true,
-            "last_updated": "2025-09-26",
-            "max_input_tokens": 0,
-            "max_output_tokens": 0,
-            "name": "gpt-image-1-mini",
-            "open_weights": false,
-            "pdf_inputs": true,
-            "pdf_tool_message": true,
-            "reasoning_output": false,
-            "release_date": "2025-09-26",
-            "status": "deprecated",
-            "temperature": false,
-            "text_inputs": true,
-            "text_outputs": true,
-            "tool_call_streaming": true,
-            "tool_calling": false,
-            "tool_choice": true,
-            "video_inputs": false,
-            "video_outputs": false
-        },
-        "gpt-image-1.5": {
-            "attachment": true,
-            "audio_inputs": false,
-            "audio_outputs": false,
-            "image_inputs": true,
-            "image_outputs": true,
-            "image_tool_message": true,
-            "image_url_inputs": true,
-            "last_updated": "2025-11-25",
-            "max_input_tokens": 0,
-            "max_output_tokens": 0,
-            "name": "gpt-image-1.5",
-            "open_weights": false,
-            "pdf_inputs": true,
-            "pdf_tool_message": true,
-            "reasoning_output": false,
-            "release_date": "2025-11-25",
-            "status": "deprecated",
-            "temperature": false,
-            "text_inputs": true,
-            "text_outputs": true,
-            "tool_call_streaming": true,
-            "tool_calling": false,
             "tool_choice": true,
             "video_inputs": false,
             "video_outputs": false
@@ -2042,6 +2584,7 @@
             "pdf_tool_message": true,
             "reasoning_output": false,
             "release_date": "2026-04-21",
+            "status": "deprecated",
             "temperature": false,
             "text_inputs": true,
             "text_outputs": false,
@@ -2051,93 +2594,15 @@
             "video_inputs": false,
             "video_outputs": false
         },
-        "gpt-realtime-2.1": {
-            "attachment": true,
-            "audio_inputs": true,
-            "audio_outputs": true,
-            "image_inputs": true,
-            "image_outputs": false,
-            "image_tool_message": true,
-            "image_url_inputs": true,
-            "last_updated": "2026-07-06",
-            "max_input_tokens": 128000,
-            "max_output_tokens": 32000,
-            "name": "GPT-Realtime-2.1",
-            "open_weights": false,
-            "pdf_inputs": true,
-            "pdf_tool_message": true,
-            "reasoning_output": true,
-            "release_date": "2026-07-06",
-            "structured_output": false,
-            "temperature": false,
-            "text_inputs": true,
-            "text_outputs": true,
-            "tool_call_streaming": true,
-            "tool_calling": true,
-            "tool_choice": true,
-            "video_inputs": false,
-            "video_outputs": false
-        },
-        "o1": {
-            "attachment": true,
-            "audio_inputs": false,
-            "audio_outputs": false,
-            "image_inputs": true,
-            "image_outputs": false,
-            "image_tool_message": true,
-            "image_url_inputs": true,
-            "last_updated": "2024-12-05",
-            "max_input_tokens": 200000,
-            "max_output_tokens": 100000,
-            "name": "o1",
-            "open_weights": false,
-            "pdf_inputs": true,
-            "pdf_tool_message": true,
-            "reasoning_output": true,
-            "release_date": "2024-12-05",
-            "status": "deprecated",
-            "structured_output": true,
-            "temperature": false,
-            "text_inputs": true,
-            "text_outputs": true,
-            "tool_call_streaming": true,
-            "tool_calling": true,
-            "tool_choice": true,
-            "video_inputs": false,
-            "video_outputs": false
-        },
-        "o1-pro": {
-            "attachment": true,
-            "audio_inputs": false,
-            "audio_outputs": false,
-            "image_inputs": true,
-            "image_outputs": false,
-            "image_tool_message": true,
-            "image_url_inputs": true,
-            "last_updated": "2025-03-19",
-            "max_input_tokens": 200000,
-            "max_output_tokens": 100000,
-            "name": "o1-pro",
-            "open_weights": false,
-            "pdf_inputs": true,
-            "pdf_tool_message": true,
-            "reasoning_output": true,
-            "release_date": "2025-03-19",
-            "status": "deprecated",
-            "structured_output": true,
-            "temperature": false,
-            "text_inputs": true,
-            "text_outputs": true,
-            "tool_call_streaming": true,
-            "tool_calling": true,
-            "tool_choice": true,
-            "video_inputs": false,
-            "video_outputs": false
-        },
         "o3": {
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": {
+                "implicit": {
+                    "min_tokens": 1024
+                }
+            },
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -2153,35 +2618,6 @@
             "pdf_tool_message": true,
             "reasoning_output": true,
             "release_date": "2025-04-16",
-            "structured_output": true,
-            "temperature": false,
-            "text_inputs": true,
-            "text_outputs": true,
-            "tool_call_streaming": true,
-            "tool_calling": true,
-            "tool_choice": true,
-            "video_inputs": false,
-            "video_outputs": false
-        },
-        "o3-mini": {
-            "attachment": false,
-            "audio_inputs": false,
-            "audio_outputs": false,
-            "image_inputs": false,
-            "image_outputs": false,
-            "image_tool_message": true,
-            "image_url_inputs": true,
-            "last_updated": "2025-01-29",
-            "max_input_tokens": 200000,
-            "max_output_tokens": 100000,
-            "mid_conversation_system_messages": true,
-            "mid_conversation_tools": true,
-            "name": "o3-mini",
-            "open_weights": false,
-            "pdf_inputs": true,
-            "pdf_tool_message": true,
-            "reasoning_output": true,
-            "release_date": "2024-12-20",
             "status": "deprecated",
             "structured_output": true,
             "temperature": false,
@@ -2193,10 +2629,21 @@
             "video_inputs": false,
             "video_outputs": false
         },
+        "o3-mini": {
+            "image_tool_message": true,
+            "image_url_inputs": true,
+            "mid_conversation_system_messages": true,
+            "mid_conversation_tools": true,
+            "pdf_inputs": true,
+            "pdf_tool_message": true,
+            "tool_call_streaming": true,
+            "tool_choice": true
+        },
         "o3-pro": {
             "attachment": true,
             "audio_inputs": false,
             "audio_outputs": false,
+            "cache": false,
             "image_inputs": true,
             "image_outputs": false,
             "image_tool_message": true,
@@ -2212,33 +2659,6 @@
             "pdf_tool_message": true,
             "reasoning_output": true,
             "release_date": "2025-06-10",
-            "structured_output": true,
-            "temperature": false,
-            "text_inputs": true,
-            "text_outputs": true,
-            "tool_call_streaming": true,
-            "tool_calling": true,
-            "tool_choice": true,
-            "video_inputs": false,
-            "video_outputs": false
-        },
-        "o4-mini": {
-            "attachment": true,
-            "audio_inputs": false,
-            "audio_outputs": false,
-            "image_inputs": true,
-            "image_outputs": false,
-            "image_tool_message": true,
-            "image_url_inputs": true,
-            "last_updated": "2025-04-16",
-            "max_input_tokens": 200000,
-            "max_output_tokens": 100000,
-            "name": "o4-mini",
-            "open_weights": false,
-            "pdf_inputs": true,
-            "pdf_tool_message": true,
-            "reasoning_output": true,
-            "release_date": "2025-04-16",
             "status": "deprecated",
             "structured_output": true,
             "temperature": false,

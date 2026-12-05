@@ -14,9 +14,11 @@ var (
 	wantAnthropicSystemMessages = []string{
 		"claude-fable-5",
 		"claude-fable-5-1",
+		"claude-fable-5-2",
 		"claude-haiku-5-5",
 		"claude-mythos-5",
 		"claude-mythos-5-1",
+		"claude-mythos-5-2",
 		"claude-opus-4-8",
 		"claude-opus-5",
 		"claude-opus-5-5",
@@ -26,9 +28,11 @@ var (
 	wantAnthropicToolsTrue = []string{
 		"claude-fable-5",
 		"claude-fable-5-1",
+		"claude-fable-5-2",
 		"claude-haiku-5-5",
 		"claude-mythos-5",
 		"claude-mythos-5-1",
+		"claude-mythos-5-2",
 		"claude-opus-4-8",
 		"claude-opus-5",
 		"claude-opus-5-5",
@@ -70,6 +74,8 @@ var (
 		"gpt-6-luna",
 		"gpt-6-sol",
 		"gpt-6.1-sol",
+		"gpt-6.2-astra",
+		"gpt-6.2-sol",
 		"o3",
 		"o3-mini",
 		"o3-pro",
@@ -162,7 +168,7 @@ func TestLookupMidConversationToolsFalseForClaudeSonnet5(t *testing.T) {
 
 func TestLookupOlderModelsDoNotCarryMidConversationKeys(t *testing.T) {
 	for _, tc := range []struct{ provider, model string }{
-		{"anthropic", "claude-sonnet-4-5"},
+		{"anthropic", "claude-opus-4-5"},
 		{"anthropic", "claude-opus-4-5"},
 		{"openai", "gpt-3.5-turbo"},
 	} {
@@ -236,6 +242,8 @@ func TestLookupMiss(t *testing.T) {
 var wantAnthropicReasoningEffort = []string{
 	"claude-fable-5",
 	"claude-fable-5-1",
+	"claude-fable-5-2",
+	"claude-mythos-5-2",
 	"claude-opus-4-5",
 	"claude-opus-4-5-20251101",
 	"claude-opus-4-6",
@@ -308,7 +316,7 @@ func TestLookupAnthropicReasoningEffortLevels(t *testing.T) {
 }
 
 func TestLookupOlderModelsDoNotCarryReasoningEffortKeys(t *testing.T) {
-	for _, model := range []string{"claude-sonnet-4-5", "claude-haiku-4-5"} {
+	for _, model := range []string{"claude-haiku-4-5", "claude-haiku-5-5"} {
 		profile, ok := Lookup("anthropic", model)
 		if !ok {
 			t.Errorf("Lookup(%q) missed, want hit", model)

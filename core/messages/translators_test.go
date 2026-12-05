@@ -1,6 +1,7 @@
 package messages
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -31,6 +32,31 @@ func TestGetTranslatorMissing(t *testing.T) {
 	_, ok := GetTranslator("no-such-provider")
 	if ok {
 		t.Fatal("expected ok=false for unregistered provider")
+	}
+}
+
+func TestGetTranslatorHyphenatedProvider(t *testing.T) {
+	provider := "test_provider_" + t.Name()
+	RegisterTranslator(provider, func(Message) []ContentBlock {
+		return []ContentBlock{TextBlock{Text: "underscore"}}
+	})
+
+	got, ok := GetTranslator(strings.ReplaceAll(provider, "_", "-"))
+	if !ok {
+		t.Fatalf("GetTranslator returned ok=false for hyphenated %q", provider)
+	}
+	blocks := got(Message{})
+	if len(blocks) != 1 || BlockToMap(blocks[0])["text"] != "underscore" {
+		t.Fatalf("unexpected blocks: %v", blocks)
+	}
+
+	// Exact registration wins over the underscore fallback.
+	RegisterTranslator(strings.ReplaceAll(provider, "_", "-"), func(Message) []ContentBlock {
+		return []ContentBlock{TextBlock{Text: "hyphen"}}
+	})
+	got, ok = GetTranslator(strings.ReplaceAll(provider, "_", "-"))
+	if !ok || BlockToMap(got(Message{})[0])["text"] != "hyphen" {
+		t.Fatalf("exact provider did not win: %v", got(Message{}))
 	}
 }
 
@@ -169,5 +195,50 @@ func TestContentBlocksInvalidProviderMetadataFallsBack(t *testing.T) {
 	blocks = ContentBlocks(empty)
 	if len(blocks) != 1 || BlockToMap(blocks[0])["text"] != "fallback" {
 		t.Fatalf("unexpected blocks for empty provider: %v", blocks)
+	}
+}
+
+// Mirrors libs/core/tests/unit_tests/messages/block_translators/
+// test_registration.py: LangChain.js hyphenated provider labels resolve.
+func TestHyphenatedProvidersFromJS(t *testing.T) {
+	for _, pair := range [][2]string{
+		{"google-genai", "google_genai"},
+		{"google-vertexai", "google_vertexai"},
+		{"bedrock-converse", "bedrock_converse"},
+	} {
+		jsName, pyName := pair[0], pair[1]
+		RegisterTranslator(pyName, func(Message) []ContentBlock {
+			return []ContentBlock{TextBlock{Text: pyName}}
+		})
+		translator, ok := GetTranslator(jsName)
+		if !ok {
+			t.Fatalf("GetTranslator(%q) not found", jsName)
+		}
+		if got := BlockToMap(translator(Message{})[0])["text"]; got != pyName {
+			t.Errorf("translator for %q returned %v", jsName, got)
+		}
+	}
+}
+
+func TestContentBlocksFromJSLabeledMessage(t *testing.T) {
+	RegisterTranslator("js_labeled", func(Message) []ContentBlock {
+		return []ContentBlock{
+			ReasoningBlock{Reasoning: "Let me think"},
+			TextBlock{Text: "42"},
+		}
+	})
+	msg := Message{
+		Role:             RoleAI,
+		ResponseMetadata: map[string]any{"model_provider": "js-labeled"},
+	}
+	blocks := ContentBlocks(msg)
+	if len(blocks) != 2 {
+		t.Fatalf("blocks = %v, want 2", blocks)
+	}
+	if _, ok := blocks[0].(ReasoningBlock); !ok {
+		t.Fatalf("block[0] = %T, want ReasoningBlock", blocks[0])
+	}
+	if BlockToMap(blocks[1])["text"] != "42" {
+		t.Fatalf("block[1] = %v, want text 42", blocks[1])
 	}
 }

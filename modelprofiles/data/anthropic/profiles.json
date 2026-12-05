@@ -1,0 +1,819 @@
+{
+    "claude-fable-5": {
+        "attachment": true,
+        "audio_inputs": false,
+        "audio_outputs": false,
+        "cache": {
+            "explicit": {
+                "max_breakpoints": 4,
+                "min_tokens": 512,
+                "targets": [
+                    "tools",
+                    "system",
+                    "messages"
+                ],
+                "ttl": [
+                    "5m",
+                    "1h"
+                ]
+            }
+        },
+        "image_inputs": true,
+        "image_outputs": false,
+        "image_tool_message": true,
+        "image_url_inputs": true,
+        "last_updated": "2026-06-09",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mid_conversation_system_messages": true,
+        "mid_conversation_tools": true,
+        "name": "Claude Fable 5",
+        "open_weights": false,
+        "pdf_inputs": true,
+        "pdf_tool_message": true,
+        "reasoning_effort_default": "high",
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+        ],
+        "reasoning_output": true,
+        "release_date": "2026-06-07",
+        "structured_output": true,
+        "temperature": false,
+        "text_inputs": true,
+        "text_outputs": true,
+        "tool_call_streaming": true,
+        "tool_calling": true,
+        "video_inputs": false,
+        "video_outputs": false
+    },
+    "claude-fable-5-1": {
+        "attachment": true,
+        "audio_inputs": false,
+        "audio_outputs": false,
+        "cache": {
+            "explicit": {
+                "max_breakpoints": 4,
+                "min_tokens": 512,
+                "targets": [
+                    "tools",
+                    "system",
+                    "messages"
+                ],
+                "ttl": [
+                    "5m",
+                    "1h"
+                ]
+            }
+        },
+        "image_inputs": true,
+        "image_outputs": false,
+        "image_tool_message": true,
+        "image_url_inputs": true,
+        "last_updated": "2026-09-01",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mid_conversation_system_messages": true,
+        "mid_conversation_tools": true,
+        "name": "Claude Fable 5.1",
+        "open_weights": false,
+        "pdf_inputs": true,
+        "pdf_tool_message": true,
+        "reasoning_effort_default": "high",
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+        ],
+        "reasoning_output": true,
+        "release_date": "2026-09-01",
+        "structured_output": true,
+        "temperature": false,
+        "text_inputs": true,
+        "text_outputs": true,
+        "tool_call_streaming": true,
+        "tool_calling": true,
+        "video_inputs": false,
+        "video_outputs": false
+    },
+    "claude-fable-5-2": {
+        "attachment": true,
+        "audio_inputs": false,
+        "audio_outputs": false,
+        "cache": {
+            "explicit": {
+                "max_breakpoints": 4,
+                "min_tokens": 512,
+                "targets": [
+                    "tools",
+                    "system",
+                    "messages"
+                ],
+                "ttl": [
+                    "5m",
+                    "1h"
+                ]
+            }
+        },
+        "image_inputs": true,
+        "image_outputs": false,
+        "image_tool_message": true,
+        "image_url_inputs": true,
+        "last_updated": "2026-11-09",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mid_conversation_system_messages": true,
+        "mid_conversation_tools": true,
+        "name": "Claude Fable 5.2",
+        "open_weights": false,
+        "pdf_inputs": true,
+        "pdf_tool_message": true,
+        "reasoning_effort_default": "high",
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+        ],
+        "reasoning_output": true,
+        "release_date": "2026-11-09",
+        "structured_output": true,
+        "temperature": false,
+        "text_inputs": true,
+        "text_outputs": true,
+        "tool_call_streaming": true,
+        "tool_calling": true,
+        "tool_choice": false,
+        "video_inputs": false,
+        "video_outputs": false
+    },
+    "claude-haiku-4-5": {
+        "attachment": true,
+        "audio_inputs": false,
+        "audio_outputs": false,
+        "cache": {
+            "explicit": {
+                "max_breakpoints": 4,
+                "min_tokens": 4096,
+                "targets": [
+                    "tools",
+                    "system",
+                    "messages"
+                ],
+                "ttl": [
+                    "5m",
+                    "1h"
+                ]
+            }
+        },
+        "image_inputs": true,
+        "image_outputs": false,
+        "image_tool_message": true,
+        "image_url_inputs": true,
+        "last_updated": "2025-10-15",
+        "max_input_tokens": 200000,
+        "max_output_tokens": 64000,
+        "name": "Claude Haiku 4.5 (latest)",
+        "open_weights": false,
+        "pdf_inputs": true,
+        "pdf_tool_message": true,
+        "reasoning_output": true,
+        "release_date": "2025-10-15",
+        "structured_output": true,
+        "temperature": true,
+        "text_inputs": true,
+        "text_outputs": true,
+        "tool_call_streaming": true,
+        "tool_calling": true,
+        "video_inputs": false,
+        "video_outputs": false
+    },
+    "claude-haiku-4-5-20251001": {
+        "attachment": true,
+        "audio_inputs": false,
+        "audio_outputs": false,
+        "cache": {
+            "explicit": {
+                "max_breakpoints": 4,
+                "min_tokens": 4096,
+                "targets": [
+                    "tools",
+                    "system",
+                    "messages"
+                ],
+                "ttl": [
+                    "5m",
+                    "1h"
+                ]
+            }
+        },
+        "image_inputs": true,
+        "image_outputs": false,
+        "image_tool_message": true,
+        "image_url_inputs": true,
+        "last_updated": "2025-10-15",
+        "max_input_tokens": 200000,
+        "max_output_tokens": 64000,
+        "name": "Claude Haiku 4.5",
+        "open_weights": false,
+        "pdf_inputs": true,
+        "pdf_tool_message": true,
+        "reasoning_output": true,
+        "release_date": "2025-10-15",
+        "structured_output": false,
+        "temperature": true,
+        "text_inputs": true,
+        "text_outputs": true,
+        "tool_call_streaming": true,
+        "tool_calling": true,
+        "video_inputs": false,
+        "video_outputs": false
+    },
+    "claude-haiku-5-5": {
+        "attachment": true,
+        "audio_inputs": false,
+        "audio_outputs": false,
+        "cache": {
+            "explicit": {
+                "max_breakpoints": 4,
+                "min_tokens": 512,
+                "targets": [
+                    "tools",
+                    "system",
+                    "messages"
+                ],
+                "ttl": [
+                    "5m",
+                    "1h"
+                ]
+            }
+        },
+        "image_inputs": true,
+        "image_outputs": false,
+        "image_tool_message": true,
+        "image_url_inputs": true,
+        "last_updated": "2026-10-07",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mid_conversation_system_messages": true,
+        "mid_conversation_tools": true,
+        "name": "Claude Haiku 5.5",
+        "open_weights": false,
+        "pdf_inputs": true,
+        "pdf_tool_message": true,
+        "reasoning_output": true,
+        "release_date": "2026-10-07",
+        "structured_output": false,
+        "temperature": false,
+        "text_inputs": true,
+        "text_outputs": true,
+        "tool_call_streaming": true,
+        "tool_calling": true,
+        "video_inputs": false,
+        "video_outputs": false
+    },
+    "claude-mythos-5": {
+        "image_tool_message": true,
+        "image_url_inputs": true,
+        "mid_conversation_system_messages": true,
+        "mid_conversation_tools": true,
+        "pdf_inputs": true,
+        "pdf_tool_message": true,
+        "structured_output": false,
+        "tool_call_streaming": true
+    },
+    "claude-mythos-5-1": {
+        "image_tool_message": true,
+        "image_url_inputs": true,
+        "mid_conversation_system_messages": true,
+        "mid_conversation_tools": true,
+        "pdf_inputs": true,
+        "pdf_tool_message": true,
+        "structured_output": false,
+        "tool_call_streaming": true
+    },
+    "claude-mythos-5-2": {
+        "image_tool_message": true,
+        "image_url_inputs": true,
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mid_conversation_system_messages": true,
+        "mid_conversation_tools": true,
+        "pdf_inputs": true,
+        "pdf_tool_message": true,
+        "reasoning_effort_default": "high",
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+        ],
+        "structured_output": true,
+        "tool_call_streaming": true,
+        "tool_choice": false
+    },
+    "claude-opus-4-5": {
+        "attachment": true,
+        "audio_inputs": false,
+        "audio_outputs": false,
+        "cache": {
+            "explicit": {
+                "max_breakpoints": 4,
+                "min_tokens": 4096,
+                "targets": [
+                    "tools",
+                    "system",
+                    "messages"
+                ],
+                "ttl": [
+                    "5m",
+                    "1h"
+                ]
+            }
+        },
+        "image_inputs": true,
+        "image_outputs": false,
+        "image_tool_message": true,
+        "image_url_inputs": true,
+        "last_updated": "2025-11-24",
+        "max_input_tokens": 200000,
+        "max_output_tokens": 64000,
+        "name": "Claude Opus 4.5 (latest)",
+        "open_weights": false,
+        "pdf_inputs": true,
+        "pdf_tool_message": true,
+        "reasoning_effort_default": "high",
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high"
+        ],
+        "reasoning_output": true,
+        "release_date": "2025-11-24",
+        "status": "deprecated",
+        "structured_output": true,
+        "temperature": true,
+        "text_inputs": true,
+        "text_outputs": true,
+        "tool_call_streaming": true,
+        "tool_calling": true,
+        "video_inputs": false,
+        "video_outputs": false
+    },
+    "claude-opus-4-5-20251101": {
+        "attachment": true,
+        "audio_inputs": false,
+        "audio_outputs": false,
+        "cache": {
+            "explicit": {
+                "max_breakpoints": 4,
+                "min_tokens": 4096,
+                "targets": [
+                    "tools",
+                    "system",
+                    "messages"
+                ],
+                "ttl": [
+                    "5m",
+                    "1h"
+                ]
+            }
+        },
+        "image_inputs": true,
+        "image_outputs": false,
+        "image_tool_message": true,
+        "image_url_inputs": true,
+        "last_updated": "2025-11-24",
+        "max_input_tokens": 200000,
+        "max_output_tokens": 64000,
+        "name": "Claude Opus 4.5",
+        "open_weights": false,
+        "pdf_inputs": true,
+        "pdf_tool_message": true,
+        "reasoning_effort_default": "high",
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high"
+        ],
+        "reasoning_output": true,
+        "release_date": "2025-11-24",
+        "status": "deprecated",
+        "structured_output": false,
+        "temperature": true,
+        "text_inputs": true,
+        "text_outputs": true,
+        "tool_call_streaming": true,
+        "tool_calling": true,
+        "video_inputs": false,
+        "video_outputs": false
+    },
+    "claude-opus-4-6": {
+        "attachment": true,
+        "audio_inputs": false,
+        "audio_outputs": false,
+        "cache": {
+            "explicit": {
+                "max_breakpoints": 4,
+                "min_tokens": 4096,
+                "targets": [
+                    "tools",
+                    "system",
+                    "messages"
+                ],
+                "ttl": [
+                    "5m",
+                    "1h"
+                ]
+            }
+        },
+        "image_inputs": true,
+        "image_outputs": false,
+        "image_tool_message": true,
+        "image_url_inputs": true,
+        "last_updated": "2026-03-13",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "name": "Claude Opus 4.6",
+        "open_weights": false,
+        "pdf_inputs": true,
+        "pdf_tool_message": true,
+        "reasoning_effort_default": "high",
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high",
+            "max"
+        ],
+        "reasoning_output": true,
+        "release_date": "2026-02-04",
+        "structured_output": true,
+        "temperature": true,
+        "text_inputs": true,
+        "text_outputs": true,
+        "tool_call_streaming": true,
+        "tool_calling": true,
+        "video_inputs": false,
+        "video_outputs": false
+    },
+    "claude-opus-4-7": {
+        "attachment": true,
+        "audio_inputs": false,
+        "audio_outputs": false,
+        "cache": {
+            "explicit": {
+                "max_breakpoints": 4,
+                "min_tokens": 2048,
+                "targets": [
+                    "tools",
+                    "system",
+                    "messages"
+                ],
+                "ttl": [
+                    "5m",
+                    "1h"
+                ]
+            }
+        },
+        "image_inputs": true,
+        "image_outputs": false,
+        "image_tool_message": true,
+        "image_url_inputs": true,
+        "last_updated": "2026-04-16",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "name": "Claude Opus 4.7",
+        "open_weights": false,
+        "pdf_inputs": true,
+        "pdf_tool_message": true,
+        "reasoning_effort_default": "high",
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+        ],
+        "reasoning_output": true,
+        "release_date": "2026-04-14",
+        "structured_output": true,
+        "temperature": false,
+        "text_inputs": true,
+        "text_outputs": true,
+        "tool_call_streaming": true,
+        "tool_calling": true,
+        "video_inputs": false,
+        "video_outputs": false
+    },
+    "claude-opus-4-8": {
+        "attachment": true,
+        "audio_inputs": false,
+        "audio_outputs": false,
+        "cache": {
+            "explicit": {
+                "max_breakpoints": 4,
+                "min_tokens": 1024,
+                "targets": [
+                    "tools",
+                    "system",
+                    "messages"
+                ],
+                "ttl": [
+                    "5m",
+                    "1h"
+                ]
+            }
+        },
+        "image_inputs": true,
+        "image_outputs": false,
+        "image_tool_message": true,
+        "image_url_inputs": true,
+        "last_updated": "2026-05-28",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mid_conversation_system_messages": true,
+        "mid_conversation_tools": true,
+        "name": "Claude Opus 4.8",
+        "open_weights": false,
+        "pdf_inputs": true,
+        "pdf_tool_message": true,
+        "reasoning_effort_default": "high",
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+        ],
+        "reasoning_output": true,
+        "release_date": "2026-05-28",
+        "structured_output": true,
+        "temperature": false,
+        "text_inputs": true,
+        "text_outputs": true,
+        "tool_call_streaming": true,
+        "tool_calling": true,
+        "video_inputs": false,
+        "video_outputs": false
+    },
+    "claude-opus-5": {
+        "attachment": true,
+        "audio_inputs": false,
+        "audio_outputs": false,
+        "cache": {
+            "explicit": {
+                "max_breakpoints": 4,
+                "min_tokens": 512,
+                "targets": [
+                    "tools",
+                    "system",
+                    "messages"
+                ],
+                "ttl": [
+                    "5m",
+                    "1h"
+                ]
+            }
+        },
+        "image_inputs": true,
+        "image_outputs": false,
+        "image_tool_message": true,
+        "image_url_inputs": true,
+        "last_updated": "2026-07-24",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mid_conversation_system_messages": true,
+        "mid_conversation_tools": true,
+        "name": "Claude Opus 5",
+        "open_weights": false,
+        "pdf_inputs": true,
+        "pdf_tool_message": true,
+        "reasoning_effort_default": "high",
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+        ],
+        "reasoning_output": true,
+        "release_date": "2026-07-24",
+        "structured_output": true,
+        "temperature": false,
+        "text_inputs": true,
+        "text_outputs": true,
+        "tool_call_streaming": true,
+        "tool_calling": true,
+        "video_inputs": false,
+        "video_outputs": false
+    },
+    "claude-opus-5-5": {
+        "attachment": true,
+        "audio_inputs": false,
+        "audio_outputs": false,
+        "cache": {
+            "explicit": {
+                "max_breakpoints": 4,
+                "min_tokens": 512,
+                "targets": [
+                    "tools",
+                    "system",
+                    "messages"
+                ],
+                "ttl": [
+                    "5m",
+                    "1h"
+                ]
+            }
+        },
+        "image_inputs": true,
+        "image_outputs": false,
+        "image_tool_message": true,
+        "image_url_inputs": true,
+        "last_updated": "2026-09-22",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mid_conversation_system_messages": true,
+        "mid_conversation_tools": true,
+        "name": "Claude Opus 5.5",
+        "open_weights": false,
+        "pdf_inputs": true,
+        "pdf_tool_message": true,
+        "reasoning_effort_default": "medium",
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+        ],
+        "reasoning_output": true,
+        "release_date": "2026-09-22",
+        "structured_output": true,
+        "temperature": false,
+        "text_inputs": true,
+        "text_outputs": true,
+        "tool_call_streaming": true,
+        "tool_calling": true,
+        "video_inputs": false,
+        "video_outputs": false
+    },
+    "claude-sonnet-4-6": {
+        "attachment": true,
+        "audio_inputs": false,
+        "audio_outputs": false,
+        "cache": {
+            "explicit": {
+                "max_breakpoints": 4,
+                "min_tokens": 1024,
+                "targets": [
+                    "tools",
+                    "system",
+                    "messages"
+                ],
+                "ttl": [
+                    "5m",
+                    "1h"
+                ]
+            }
+        },
+        "image_inputs": true,
+        "image_outputs": false,
+        "image_tool_message": true,
+        "image_url_inputs": true,
+        "last_updated": "2026-03-13",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "name": "Claude Sonnet 4.6",
+        "open_weights": false,
+        "pdf_inputs": true,
+        "pdf_tool_message": true,
+        "reasoning_effort_default": "high",
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high",
+            "max"
+        ],
+        "reasoning_output": true,
+        "release_date": "2026-02-17",
+        "structured_output": true,
+        "temperature": true,
+        "text_inputs": true,
+        "text_outputs": true,
+        "tool_call_streaming": true,
+        "tool_calling": true,
+        "video_inputs": false,
+        "video_outputs": false
+    },
+    "claude-sonnet-5": {
+        "attachment": true,
+        "audio_inputs": false,
+        "audio_outputs": false,
+        "cache": {
+            "explicit": {
+                "max_breakpoints": 4,
+                "min_tokens": 1024,
+                "targets": [
+                    "tools",
+                    "system",
+                    "messages"
+                ],
+                "ttl": [
+                    "5m",
+                    "1h"
+                ]
+            }
+        },
+        "image_inputs": true,
+        "image_outputs": false,
+        "image_tool_message": true,
+        "image_url_inputs": true,
+        "last_updated": "2026-06-30",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mid_conversation_system_messages": true,
+        "mid_conversation_tools": false,
+        "name": "Claude Sonnet 5",
+        "open_weights": false,
+        "pdf_inputs": true,
+        "pdf_tool_message": true,
+        "reasoning_effort_default": "high",
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+        ],
+        "reasoning_output": true,
+        "release_date": "2026-06-29",
+        "structured_output": true,
+        "temperature": false,
+        "text_inputs": true,
+        "text_outputs": true,
+        "tool_call_streaming": true,
+        "tool_calling": true,
+        "video_inputs": false,
+        "video_outputs": false
+    },
+    "claude-sonnet-5-5": {
+        "attachment": true,
+        "audio_inputs": false,
+        "audio_outputs": false,
+        "cache": {
+            "explicit": {
+                "max_breakpoints": 4,
+                "min_tokens": 512,
+                "targets": [
+                    "tools",
+                    "system",
+                    "messages"
+                ],
+                "ttl": [
+                    "5m",
+                    "1h"
+                ]
+            }
+        },
+        "image_inputs": true,
+        "image_outputs": false,
+        "image_tool_message": true,
+        "image_url_inputs": true,
+        "last_updated": "2026-09-28",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mid_conversation_system_messages": true,
+        "mid_conversation_tools": true,
+        "name": "Claude Sonnet 5.5",
+        "open_weights": false,
+        "pdf_inputs": true,
+        "pdf_tool_message": true,
+        "reasoning_effort_default": "high",
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+        ],
+        "reasoning_output": true,
+        "release_date": "2026-09-28",
+        "structured_output": true,
+        "temperature": false,
+        "text_inputs": true,
+        "text_outputs": true,
+        "tool_call_streaming": true,
+        "tool_calling": true,
+        "tool_choice": false,
+        "video_inputs": false,
+        "video_outputs": false
+    }
+}

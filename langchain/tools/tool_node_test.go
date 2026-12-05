@@ -700,3 +700,70 @@ func TestCommandFromArtifactToolOutputGate(t *testing.T) {
 		t.Errorf("commandFromArtifact(nil) = %v, want nil", got)
 	}
 }
+
+// Mirrors libs/prebuilt/tests/test_on_tool_call.py's override cases (#9730):
+// a wrapper builds a new request; the original stays unchanged and the
+// overridden state reaches the tool through the wrapper.
+func TestToolCallRequestOverrideCopiesRequest(t *testing.T) {
+	original := ToolCallRequest{
+		ToolCall: messages.ToolCall{ID: "call_1", Name: "add", Args: map[string]any{"a": 1}},
+		State:    map[string]any{"note": "old"},
+	}
+	updated := original.Override(
+		WithToolCall(messages.ToolCall{ID: "call_2", Name: "multiply", Args: map[string]any{"a": 2}}),
+		WithState(map[string]any{"note": "new"}),
+	)
+	if updated.ToolCall.ID != "call_2" || updated.ToolCall.Name != "multiply" {
+		t.Fatalf("overridden call = %+v", updated.ToolCall)
+	}
+	if updated.State["note"] != "new" {
+		t.Fatalf("overridden state = %v", updated.State)
+	}
+	if original.ToolCall.ID != "call_1" || original.State["note"] != "old" {
+		t.Fatalf("original mutated: %+v", original)
+	}
+	updated.ToolCall.Args["a"] = 99
+	updated.State["note"] = "changed"
+	if original.ToolCall.Args["a"] != 1 || original.State["note"] != "old" {
+		t.Fatal("override shares maps with the original")
+	}
+}
+
+func TestToolCallRequestOverrideClonesMapsByDefault(t *testing.T) {
+	original := ToolCallRequest{
+		ToolCall: messages.ToolCall{ID: "call_1", Name: "add", Args: map[string]any{"a": 1}},
+		State:    map[string]any{"note": "old"},
+	}
+	updated := original.Override()
+	updated.ToolCall.Args["a"] = 2
+	updated.State["note"] = "new"
+	if original.ToolCall.Args["a"] != 1 || original.State["note"] != "old" {
+		t.Fatalf("override shares nested maps with original: %+v", original)
+	}
+}
+
+func TestWrapperStateOverrideReachesTool(t *testing.T) {
+	readNote := echoTool(t, "read_note", func(_ context.Context, args map[string]any) (Result, error) {
+		return Result{Content: fmt.Sprint(args["note"])}, nil
+	})
+	node, err := NewToolNode([]Tool{readNote}, WithToolCallWrapper(
+		func(_ context.Context, request ToolCallRequest, next ToolHandler) (messages.Message, error) {
+			note := request.State["note"]
+			modified := request.Override(WithState(map[string]any{"note": "new"}))
+			modified.ToolCall.Args = map[string]any{"note": note}
+			return next(context.Background(), modified)
+		},
+	))
+	if err != nil {
+		t.Fatalf("NewToolNode() error = %v", err)
+	}
+	state := map[string]any{"note": "old"}
+	out, err := node.InvokeToolCalls(t.Context(),
+		[]messages.ToolCall{{ID: "call_1", Name: "read_note", Args: map[string]any{}}}, state)
+	if err != nil {
+		t.Fatalf("InvokeToolCalls() error = %v", err)
+	}
+	if len(out) != 1 || out[0].Content != "old" {
+		t.Fatalf("tool output = %+v, want old state value", out)
+	}
+}

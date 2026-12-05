@@ -6,6 +6,7 @@ package tracers
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -152,5 +153,46 @@ func TestRunJSONShape(t *testing.T) {
 	}
 	if decoded["parent_run_id"] != nil {
 		t.Fatalf("empty parent_run_id must be omitted: %s", raw)
+	}
+}
+
+// Mirrors libs/core/tests/unit_tests/tracers/test_run_status.py (#41785).
+func TestRunStatusFromError(t *testing.T) {
+	if got := RunStatusFromError(&ExpectedCancellation{Reason: "user interrupt"}); got != "cancelled" {
+		t.Fatalf("ExpectedCancellation status = %q, want cancelled", got)
+	}
+	if got := RunStatusFromError(errors.New("plain error")); got != "" {
+		t.Fatalf("plain error status = %q, want empty", got)
+	}
+	if got := RunStatusFromError(interruptedError{}); got != "interrupted" {
+		t.Fatalf("carrier status = %q, want interrupted", got)
+	}
+	if got := RunStatusFromError(weirdError{}); got != "" {
+		t.Fatalf("unsupported carrier status = %q, want empty", got)
+	}
+}
+
+type interruptedError struct{}
+
+func (interruptedError) Error() string     { return "interrupted" }
+func (interruptedError) RunStatus() string { return "interrupted" }
+
+type weirdError struct{}
+
+func (weirdError) Error() string     { return "weird" }
+func (weirdError) RunStatus() string { return "weird" }
+
+func TestRunJSONIncludesExplicitStatus(t *testing.T) {
+	run := Run{ID: "r1", Name: "chain", Status: "cancelled", Error: "stopped"}
+	data, err := json.Marshal(run)
+	if err != nil {
+		t.Fatalf("Marshal() error = %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatalf("Unmarshal() error = %v", err)
+	}
+	if decoded["status"] != "cancelled" {
+		t.Fatalf("status = %v, want cancelled", decoded["status"])
 	}
 }

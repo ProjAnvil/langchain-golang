@@ -3,6 +3,7 @@ package language
 import (
 	"context"
 	"errors"
+	"reflect"
 	"testing"
 
 	"github.com/projanvil/langchain-golang/core/callbacks"
@@ -11,6 +12,7 @@ import (
 	"github.com/projanvil/langchain-golang/core/schema"
 	"github.com/projanvil/langchain-golang/core/streamevents"
 	"github.com/projanvil/langchain-golang/core/tools"
+	"github.com/projanvil/langchain-golang/modelprofiles"
 )
 
 func TestFakeChatModelInvokeEchoesLastMessage(t *testing.T) {
@@ -1376,5 +1378,99 @@ func TestStreamEventsBridgeFinishFieldVariants(t *testing.T) {
 	}
 	if output3.ResponseMetadata["normalized_finish_reason"] != "refusal" {
 		t.Fatalf("refusal override: %#v", output3.ResponseMetadata)
+	}
+}
+
+// Mirrors test_cache_policy_survives_model_validation in
+// libs/core/tests/unit_tests/language_models/test_model_profile.py (#42204).
+// Go profiles are open maps, so any declared shape is preserved verbatim;
+// Python additionally rejects a top-level `true`, which Go does not validate.
+func TestCachePolicySurvivesModelProfile(t *testing.T) {
+	policies := []any{
+		false,
+		map[string]any{"implicit": true},
+		map[string]any{"implicit": false, "explicit": false},
+		map[string]any{"explicit": map[string]any{"targets": []any{"tool_results"}, "future_option": "kept"}},
+		map[string]any{"future_mechanism": map[string]any{"enabled": true}},
+		map[string]any{"implicit": map[string]any{"ttl": []any{"30m"}, "min_tokens": 1024}},
+		map[string]any{"explicit": map[string]any{
+			"ttl": []any{"5m", "1h"}, "min_tokens": 4096,
+			"max_breakpoints": 4, "targets": []any{"tools", "system", "messages"},
+		}},
+	}
+	for _, policy := range policies {
+		model := NewFakeChatModel(WithModelProfile(modelprofiles.Profile{"cache": policy}))
+		got := model.ModelProfile()
+		if !reflect.DeepEqual(got["cache"], policy) {
+			t.Errorf("cache = %#v, want %#v", got["cache"], policy)
+		}
+	}
+}
+
+// Mirrors test_stream_reuses_provider_id and test_non_auto_reply_id_kept in
+// libs/core/tests/unit_tests/language_models/chat_models/test_base.py.
+func TestStreamReusesProviderIDAcrossChunks(t *testing.T) {
+	first := messages.Message{Role: messages.RoleAI, Content: "a", ID: "resp_1"}
+	first.ID = "resp_1"
+	second := messages.Message{Role: messages.RoleAI, Content: "b"}
+	third := messages.Message{Role: messages.RoleAI, Content: "c", ID: messages.NewAutoID()}
+	model := NewFakeChatModel(WithStreamChunks(first, second, third))
+	stream, err := model.Stream(t.Context(), []messages.Message{messages.Human("hi")})
+	if err != nil {
+		t.Fatalf("Stream() error = %v", err)
+	}
+	defer stream.Close()
+	for {
+		chunk, ok, err := stream.Next(t.Context())
+		if err != nil {
+			t.Fatalf("Next() error = %v", err)
+		}
+		if !ok {
+			break
+		}
+		if chunk.ID != "resp_1" {
+			t.Fatalf("chunk id = %q, want resp_1", chunk.ID)
+		}
+	}
+}
+
+func TestStreamKeepsLaterNonAutoID(t *testing.T) {
+	model := NewFakeChatModel(WithStreamChunks(
+		messages.Message{Role: messages.RoleAI, Content: "a", ID: "resp_1"},
+		messages.Message{Role: messages.RoleAI, Content: "b", ID: "resp_2"},
+		messages.Message{Role: messages.RoleAI, Content: "c"},
+	))
+	stream, err := model.Stream(t.Context(), []messages.Message{messages.Human("hi")})
+	if err != nil {
+		t.Fatalf("Stream() error = %v", err)
+	}
+	defer stream.Close()
+	want := []string{"resp_1", "resp_2", "resp_1"}
+	for i, expected := range want {
+		chunk, ok, err := stream.Next(t.Context())
+		if err != nil || !ok {
+			t.Fatalf("Next(%d) = (%v, %v, %v)", i, chunk, ok, err)
+		}
+		if chunk.ID != expected {
+			t.Fatalf("chunk[%d].ID = %q, want %q", i, chunk.ID, expected)
+		}
+	}
+}
+
+func TestStreamFallsBackToRunID(t *testing.T) {
+	model := NewFakeChatModel(WithStreamChunks(
+		messages.Message{Role: messages.RoleAI, Content: "a"},
+	))
+	stream, err := model.Stream(t.Context(), nil, runnables.WithRunID("run-1"))
+	if err != nil {
+		t.Fatalf("Stream() error = %v", err)
+	}
+	defer stream.Close()
+	chunk, ok, err := stream.Next(t.Context())
+	if err != nil || !ok {
+		t.Fatalf("Next() = (%v, %v, %v)", chunk, ok, err)
+	}
+	if chunk.ID != messages.RunIDPrefix+"-run-1" {
+		t.Fatalf("chunk id = %q, want %q", chunk.ID, messages.RunIDPrefix+"-run-1")
 	}
 }

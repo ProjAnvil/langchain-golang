@@ -713,3 +713,58 @@ func TestLangSmithAddressFromEnv(t *testing.T) {
 		t.Fatalf("project = %q", options.Project)
 	}
 }
+
+// Mirrors test_ls_run_status_attribute_cancelled_is_honored and
+// test_expected_cancellation_is_cancelled in test_run_status.py (#41785).
+func TestLangSmithCancelledStatusFromError(t *testing.T) {
+	server := newLSServer("ok")
+	defer server.Close()
+	tracer := lsTracer(t, server.URL(), nil)
+	ctx := t.Context()
+	runID := "cccccccc-0000-0000-0000-000000000001"
+	err := &ExpectedCancellation{Reason: "user interrupt"}
+	for _, event := range []callbacks.Event{
+		lsEvent(callbacks.EventChainStart, "chain", runID, "", lsTS(40)),
+		lsEvent(callbacks.EventChainError, "chain", runID, "", lsTS(41), func(e *callbacks.Event) {
+			e.Error = err.Error()
+			e.Err = err
+		}),
+	} {
+		if handleErr := tracer.HandleEvent(ctx, event); handleErr != nil {
+			t.Fatalf("HandleEvent returned %v", handleErr)
+		}
+	}
+	_ = tracer.Flush(ctx)
+	_ = tracer.Close()
+	patches := lsRuns(t, server.lastBody(t), "patch")
+	if len(patches) != 1 || patches[0]["status"] != "cancelled" {
+		t.Fatalf("patches = %#v, want cancelled status", patches)
+	}
+}
+
+func TestLangSmithExplicitStatusWinsOverDerivedStatus(t *testing.T) {
+	server := newLSServer("ok")
+	defer server.Close()
+	tracer := lsTracer(t, server.URL(), nil)
+	ctx := t.Context()
+	runID := "cccccccc-0000-0000-0000-000000000002"
+	cancelled := &ExpectedCancellation{Reason: "user interrupt"}
+	for _, event := range []callbacks.Event{
+		lsEvent(callbacks.EventChainStart, "chain", runID, "", lsTS(42)),
+		lsEvent(callbacks.EventChainError, "chain", runID, "", lsTS(43), func(e *callbacks.Event) {
+			e.Error = cancelled.Error()
+			e.Err = cancelled
+			e.Status = "interrupted"
+		}),
+	} {
+		if handleErr := tracer.HandleEvent(ctx, event); handleErr != nil {
+			t.Fatalf("HandleEvent returned %v", handleErr)
+		}
+	}
+	_ = tracer.Flush(ctx)
+	_ = tracer.Close()
+	patches := lsRuns(t, server.lastBody(t), "patch")
+	if len(patches) != 1 || patches[0]["status"] != "interrupted" {
+		t.Fatalf("patches = %#v, want explicit interrupted status", patches)
+	}
+}

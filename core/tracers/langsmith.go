@@ -413,6 +413,10 @@ func (t *LangChainTracer) handleEnd(event callbacks.Event) {
 			run.Outputs = outputs
 		}
 		run.Error = event.Error
+		run.Status = event.Status
+		if run.Status == "" {
+			run.Status = RunStatusFromError(event.Err)
+		}
 		endTime := event.Timestamp.UTC()
 		run.EndTime = &endTime
 		delete(t.runMap, event.RunID)

@@ -54,6 +54,9 @@ const (
 	// StreamCustom yields node-emitted custom payloads: whatever the node
 	// passes to the StreamWriter it obtained via StreamWriterFromContext.
 	StreamCustom StreamMode = "custom"
+	// StreamTools yields tool-call lifecycle events: started, output-delta,
+	// finished, and error, mirroring Python's stream_mode="tools" (#9778).
+	StreamTools StreamMode = "tools"
 	// StreamDelta yields the incremental state diff after the input batch and
 	// after each superstep commit that changed at least one channel — a
 	// map[string]any of just the keys whose values changed since the last
@@ -168,7 +171,7 @@ func (g *CompiledGraph) Stream(ctx context.Context, input map[string]any, opts S
 		}
 		for _, mode := range opts.Modes {
 			switch mode {
-			case StreamValues, StreamUpdates, StreamCheckpoints, StreamTasks, StreamDebug, StreamMessages, StreamCustom, StreamDelta:
+			case StreamValues, StreamUpdates, StreamCheckpoints, StreamTasks, StreamDebug, StreamMessages, StreamCustom, StreamTools, StreamDelta:
 			default:
 				yield(StreamChunk{}, fmt.Errorf("graph: unknown StreamMode %q", mode))
 				return
@@ -315,8 +318,15 @@ func (e *streamEmitter) nodeContext(ctx context.Context, node string, step int) 
 	if e == nil {
 		return ctx
 	}
+	var handlers []callbacks.Handler
 	if e.modes[StreamMessages] {
-		ctx = callbacks.ContextWithManager(ctx, callbacks.NewManager(newMessagesBridge(e, node, step)))
+		handlers = append(handlers, newMessagesBridge(e, node, step))
+	}
+	if e.modes[StreamTools] {
+		handlers = append(handlers, &toolsBridge{emitter: e})
+	}
+	if len(handlers) > 0 {
+		ctx = callbacks.ContextWithManager(ctx, callbacks.NewManager(handlers...))
 	}
 	if e.modes[StreamCustom] {
 		ctx = contextWithStreamWriter(ctx, func(payload any) {

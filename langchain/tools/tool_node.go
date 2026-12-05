@@ -28,6 +28,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/projanvil/langchain-golang/core/callbacks"
 	"github.com/projanvil/langchain-golang/core/messages"
 	"github.com/projanvil/langchain-golang/core/runnables"
 	"github.com/projanvil/langchain-golang/langgraph/store"
@@ -53,6 +54,33 @@ type ToolCallRequest struct {
 	// WithAgentStore). nil when no store is configured. Go has no
 	// annotation-based InjectedStore, so tools read it explicitly.
 	Store store.Store
+}
+
+// ToolCallRequestOption changes one field of a ToolCallRequest copy.
+type ToolCallRequestOption func(*ToolCallRequest)
+
+// WithToolCall replaces the tool call in a ToolCallRequest override.
+func WithToolCall(call messages.ToolCall) ToolCallRequestOption {
+	return func(r *ToolCallRequest) { r.ToolCall = call }
+}
+
+// WithState replaces the state in a ToolCallRequest override. The copy handed
+// to tools carries this state, matching Python's override(state=...) which
+// updates both request.state and runtime.state (#9730).
+func WithState(state map[string]any) ToolCallRequestOption {
+	return func(r *ToolCallRequest) { r.State = state }
+}
+
+// Override returns a copy of the request with the given fields replaced.
+// The receiver never changes. Python's immutable dataclasses.replace pattern.
+func (r ToolCallRequest) Override(opts ...ToolCallRequestOption) ToolCallRequest {
+	out := r
+	out.State = maps.Clone(r.State)
+	out.ToolCall.Args = maps.Clone(r.ToolCall.Args)
+	for _, opt := range opts {
+		opt(&out)
+	}
+	return out
 }
 
 // ToolHandler executes a single tool call and returns the resulting message.
@@ -336,6 +364,7 @@ func (n *ToolNode) runOne(ctx context.Context, call messages.ToolCall, state map
 	if n.store != nil {
 		request.Store = n.store
 	}
+	emitToolEvent(ctx, callbacks.EventToolStart, request, nil, nil)
 	if n.wrap != nil {
 		// The wrapper contract is message-only, so the Command is captured
 		// from the innermost execute call(s) the wrapper delegates to.
@@ -389,14 +418,19 @@ func (n *ToolNode) runOne(ctx context.Context, call messages.ToolCall, state map
 			// Error handling mirrors the except block of Python's _run_one
 			// (langgraph/prebuilt/tool_node.py:1031+): the wrap chain saw the
 			// raw error, and conversion happens here — outside it.
+			emitToolEvent(ctx, callbacks.EventToolError, request, err, nil)
 			return n.convertToolError(call, err)
 		}
-		return ToolCallOutcome{Message: msg, Command: cmd}, nil
+		outcome := ToolCallOutcome{Message: msg, Command: cmd}
+		emitToolEvent(ctx, callbacks.EventToolEnd, request, nil, outcome.Message)
+		return outcome, nil
 	}
 	outcome, err := n.execute(ctx, request)
 	if err != nil {
+		emitToolEvent(ctx, callbacks.EventToolError, request, err, nil)
 		return n.convertToolError(call, err)
 	}
+	emitToolEvent(ctx, callbacks.EventToolEnd, request, nil, outcome.Message)
 	return outcome, nil
 }
 

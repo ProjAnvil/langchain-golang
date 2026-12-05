@@ -375,15 +375,18 @@ func emitChatEvent(
 	}
 	if err != nil {
 		event.Error = err.Error()
+		event.Err = err
 	}
 	return cfg.Callbacks.Emit(ctx, event)
 }
 
 type callbackStream struct {
-	ctx    context.Context
-	cfg    runnables.Config
-	stream runnables.Stream[messages.Message]
-	ended  bool
+	ctx        context.Context
+	cfg        runnables.Config
+	stream     runnables.Stream[messages.Message]
+	ended      bool
+	providerID string
+	runID      string
 }
 
 func newCallbackStream(
@@ -395,6 +398,9 @@ func newCallbackStream(
 		ctx:    ctx,
 		cfg:    cfg,
 		stream: stream,
+		// Python's BaseChatModel sets lc_run--<run id> when a reply has no
+		// provider id (#42050/#42069).
+		runID: messages.RunIDPrefix + "-" + cfg.RunID,
 	}
 }
 
@@ -412,6 +418,17 @@ func (s *callbackStream) Next(ctx context.Context) (messages.Message, bool, erro
 			}
 		}
 		return messages.Message{}, false, nil
+	}
+	// Reuse the provider id across chunks. Auto ids count as missing, so a
+	// reply built with messages.AI() still gets the provider's id (#42050).
+	if chunk.ID != "" && !messages.IsAutoID(chunk.ID) && s.providerID == "" {
+		s.providerID = chunk.ID
+	}
+	if chunk.ID == "" || messages.IsAutoID(chunk.ID) {
+		chunk.ID = s.providerID
+		if chunk.ID == "" {
+			chunk.ID = s.runID
+		}
 	}
 	if eventErr := emitStreamEvent(ctx, s.cfg, chunk); eventErr != nil {
 		return messages.Message{}, false, eventErr

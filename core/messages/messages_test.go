@@ -382,3 +382,75 @@ func TestMessagesDictErrorPaths(t *testing.T) {
 		t.Fatal("expected error for invalid JSON")
 	}
 }
+
+// Mirrors libs/core/tests/unit_tests/messages/test_utils.py's id cases
+// (#42069 / #42073) and BaseMessage.__eq__ in messages/base.py.
+func TestConstructorsMintAutoIDs(t *testing.T) {
+	for _, msg := range []Message{System("s"), Human("h"), AI("a"), Tool("t", "o")} {
+		if !IsAutoID(msg.ID) || msg.ID == RunIDPrefix {
+			t.Fatalf("id = %q, want lc_<uuid4>", msg.ID)
+		}
+	}
+	if IsAutoID(RunIDPrefix + "abc") {
+		t.Fatal("run id classified as auto id")
+	}
+	if IsAutoID("provider-id") {
+		t.Fatal("provider id classified as auto id")
+	}
+}
+
+func TestMessagesEqualIgnoresAutoIDsButKeepsGivenIDs(t *testing.T) {
+	if !MessagesEqual(Human("hi"), Human("hi")) {
+		t.Fatal("two independently constructed equal messages differ")
+	}
+	if MessagesEqual(Message{Role: RoleHuman, Content: "hi", ID: "a"},
+		Message{Role: RoleHuman, Content: "hi", ID: "b"}) {
+		t.Fatal("distinct given ids compared equal")
+	}
+	if MessagesEqual(Human("hi"), Message{Role: RoleHuman, Content: "hi", ID: "given"}) {
+		t.Fatal("auto id and given id compared equal")
+	}
+	if MessagesEqual(Message{Role: RoleHuman, Content: "hi", ID: "given"}, Human("hi")) {
+		t.Fatal("given id and auto id compared equal")
+	}
+}
+
+func TestMessagesEqualIgnoringIDsCases(t *testing.T) {
+	if !MessagesEqualIgnoringIDs([]Message{Human("hi")}, []Message{{Role: RoleHuman, Content: "hi", ID: "a"}}) {
+		t.Fatal("equal messages with different ids reported unequal")
+	}
+	if !MessagesEqualIgnoringIDs(nil, nil) {
+		t.Fatal("empty slices reported unequal")
+	}
+	for _, tc := range []struct {
+		left, right []Message
+	}{
+		{[]Message{Human("hi")}, []Message{Human("bye")}},
+		{[]Message{Human("hi")}, []Message{AI("hi")}},
+		{[]Message{Human("hi")}, []Message{Human("hi"), Human("hi")}},
+	} {
+		if MessagesEqualIgnoringIDs(tc.left, tc.right) {
+			t.Fatalf("different messages reported equal: %+v / %+v", tc.left, tc.right)
+		}
+	}
+}
+
+func TestConvertToMessagesMissingIDStaysEmpty(t *testing.T) {
+	got, err := ConvertToMessages([]any{
+		map[string]any{"role": "user", "content": "hi"},
+		map[string]any{"role": "user", "content": "hi", "id": "1"},
+		"shorthand",
+	})
+	if err != nil {
+		t.Fatalf("ConvertToMessages() error = %v", err)
+	}
+	if got[0].ID != "" {
+		t.Fatalf("missing id got %q, want empty", got[0].ID)
+	}
+	if got[1].ID != "1" {
+		t.Fatalf("kept id = %q, want 1", got[1].ID)
+	}
+	if !IsAutoID(got[2].ID) {
+		t.Fatalf("string shorthand id = %q, want auto id", got[2].ID)
+	}
+}

@@ -3,7 +3,6 @@ package chathistory
 import (
 	"context"
 	"errors"
-	"reflect"
 	"testing"
 
 	"github.com/projanvil/langchain-golang/core/messages"
@@ -39,7 +38,7 @@ func TestAddMessageImplementationOnlySupportsBulkAdd(t *testing.T) {
 		messages.Human("Hello"),
 		messages.Human("World"),
 	}
-	if !reflect.DeepEqual(store, want) {
+	if !messages.MessagesEqualIgnoringIDs(store, want) {
 		t.Fatalf("store mismatch:\n got %#v\nwant %#v", store, want)
 	}
 }
@@ -74,7 +73,7 @@ func TestBulkMessageImplementationOnlySupportsSingleAdd(t *testing.T) {
 		messages.Human("Hello"),
 		messages.Human("World"),
 	}
-	if !reflect.DeepEqual(store, want) {
+	if !messages.MessagesEqualIgnoringIDs(store, want) {
 		t.Fatalf("store mismatch:\n got %#v\nwant %#v", store, want)
 	}
 }
@@ -102,7 +101,7 @@ func TestInMemoryChatMessageHistory(t *testing.T) {
 		messages.Human("World"),
 		messages.Human("!"),
 	}
-	if !reflect.DeepEqual(got, want) {
+	if !messages.MessagesEqualIgnoringIDs(got, want) {
 		t.Fatalf("messages mismatch:\n got %#v\nwant %#v", got, want)
 	}
 
@@ -140,7 +139,7 @@ func TestBaseChatMessageHistoryMessages(t *testing.T) {
 	if err != nil {
 		t.Fatalf("messages: %v", err)
 	}
-	if !reflect.DeepEqual(got, want) {
+	if !messages.MessagesEqualIgnoringIDs(got, want) {
 		t.Fatalf("messages mismatch:\n got %#v\nwant %#v", got, want)
 	}
 
@@ -220,7 +219,7 @@ func TestBaseChatMessageHistoryAddUserAndAIMessage(t *testing.T) {
 		messages.Human("hello"),
 		messages.AI("hi there"),
 	}
-	if !reflect.DeepEqual(store, want) {
+	if !messages.MessagesEqualIgnoringIDs(store, want) {
 		t.Fatalf("store mismatch:\n got %#v\nwant %#v", store, want)
 	}
 }
@@ -273,7 +272,7 @@ func TestInMemoryChatMessageHistoryConvenienceMethods(t *testing.T) {
 		messages.Human("hello"),
 		messages.AI("hi there"),
 	}
-	if !reflect.DeepEqual(got, want) {
+	if !messages.MessagesEqualIgnoringIDs(got, want) {
 		t.Fatalf("messages mismatch:\n got %#v\nwant %#v", got, want)
 	}
 

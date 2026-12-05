@@ -12,6 +12,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/projanvil/langchain-golang/modelprofiles"
 )
 
 func TestModelDataToProfile(t *testing.T) {
@@ -648,8 +650,8 @@ func TestRefreshDefaultsCwdAndAPIURL(t *testing.T) {
 	// A custom transport intercepts the request, so the default APIURL branch
 	// is exercised without any network access.
 	client := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
-		if r.URL.String() != DefaultAPIURL {
-			t.Errorf("expected request to default URL %q, got %q", DefaultAPIURL, r.URL.String())
+		if r.URL.String() != DefaultAPIURL && r.URL.String() != DefaultV2APIURL {
+			t.Errorf("expected request to %q or %q, got %q", DefaultAPIURL, DefaultV2APIURL, r.URL.String())
 		}
 		body := `{"anthropic": {"models": {}}}`
 		return &http.Response{
@@ -885,5 +887,100 @@ func TestBuildRegistriesJSON(t *testing.T) {
 `
 	if string(got) != want {
 		t.Errorf("BuildRegistriesJSON() =\n%s\nwant\n%s", got, want)
+	}
+}
+
+func TestFetchProfilesMergesAndNormalizesV2Cache(t *testing.T) {
+	mainServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"anthropic": map[string]any{
+				"models": map[string]any{
+					"claude-test": map[string]any{"name": "Claude Test"},
+				},
+			},
+		})
+	}))
+	defer mainServer.Close()
+	v2Server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"anthropic": map[string]any{
+				"models": map[string]any{
+					"claude-test": map[string]any{
+						"capabilities": map[string]any{
+							"cache": map[string]any{
+								"implicit": map[string]any{"ttl": []string{"30m"}, "min_tokens": 1024},
+							},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer v2Server.Close()
+
+	var stdout, stderr bytes.Buffer
+	registry, err := FetchProfiles(RefreshOptions{
+		Provider: "anthropic",
+		DataDir:  t.TempDir(),
+		APIURL:   mainServer.URL,
+		V2APIURL: v2Server.URL,
+		Stdout:   &stdout,
+		Stderr:   &stderr,
+	})
+	if err != nil {
+		t.Fatalf("FetchProfiles() error = %v, stderr = %s", err, stderr.String())
+	}
+	cache, ok := registry["claude-test"][modelprofiles.FieldCache].(map[string]any)
+	if !ok {
+		t.Fatalf("cache = %v, want normalized cache object", registry["claude-test"][modelprofiles.FieldCache])
+	}
+	implicit, ok := cache["implicit"].(map[string]any)
+	if !ok {
+		t.Fatalf("cache.implicit = %v, want object", cache["implicit"])
+	}
+	ttl, ok := implicit["ttl"].([]any)
+	if !ok || len(ttl) != 1 || ttl[0] != "30m" {
+		t.Fatalf("cache.implicit.ttl = %v, want [30m]", implicit["ttl"])
+	}
+	if implicit["min_tokens"] != 1024 {
+		t.Fatalf("cache.implicit.min_tokens = %#v, want int 1024", implicit["min_tokens"])
+	}
+}
+
+func TestFetchProfilesV2FailureIsNonFatal(t *testing.T) {
+	mainServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"anthropic": map[string]any{
+				"models": map[string]any{
+					"claude-test": map[string]any{"name": "Claude Test"},
+				},
+			},
+		})
+	}))
+	defer mainServer.Close()
+	v2Server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer v2Server.Close()
+
+	var stderr bytes.Buffer
+	registry, err := FetchProfiles(RefreshOptions{
+		Provider: "anthropic",
+		DataDir:  t.TempDir(),
+		APIURL:   mainServer.URL,
+		V2APIURL: v2Server.URL,
+		Stderr:   &stderr,
+	})
+	if err != nil {
+		t.Fatalf("FetchProfiles() error = %v, want v2 failure to be non-fatal", err)
+	}
+	if _, ok := registry["claude-test"]; !ok {
+		t.Fatalf("registry = %v, want base profile", registry)
+	}
+	if _, ok := registry["claude-test"][modelprofiles.FieldCache]; ok {
+		t.Fatalf("cache present after v2 failure: %v", registry["claude-test"])
+	}
+	if !strings.Contains(stderr.String(), "cache data unavailable") {
+		t.Fatalf("stderr = %q, want cache data warning", stderr.String())
 	}
 }
