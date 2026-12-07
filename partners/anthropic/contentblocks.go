@@ -85,7 +85,13 @@ func formatContentBlock(block messages.ContentBlock) (contentBlock, error) {
 		}, nil
 	case "text":
 		text, _ := m["text"].(string)
-		return contentBlock{Type: "text", Text: text, CacheControl: cacheControl}, nil
+		out := contentBlock{Type: "text", Text: text, CacheControl: cacheControl}
+		// Python round-trips a text block's citations (chat_models.py:537-557);
+		// toMessage stores them in Extras, send them back on the wire.
+		if citations, ok := m["citations"].([]any); ok && len(citations) > 0 {
+			out.Raw = map[string]any{"citations": citations}
+		}
+		return out, nil
 	case "refusal":
 		// The Messages API has no refusal input block (#41582, _compat.py:125-127).
 		return contentBlock{}, errSkipBlock

@@ -466,12 +466,25 @@ func (m ChatModel) buildRequest(input []messages.Message) (requestPayload, error
 	if m.config.MaxTokens != nil {
 		payload.MaxOutputTokens = m.config.MaxTokens
 	}
-	// top_p is forwarded to the Responses API (chat_models/base.py:1343).
-	// stop and the other Chat Completions sampling knobs are deliberately
-	// absent: Python drops stop before the Responses call (base.py:4284-4286)
-	// and never sets the CC-only knobs on this path.
+	// top_p is forwarded to the Responses API (chat_models/base.py:1343); so
+	// are the CC-only sampling knobs when set (base.py:4860-4973 pops only
+	// stop). gpt-5* models drop temperature unless they are gpt-5-chat or
+	// reasoning.effort is "none" (base.py:4873-4882).
 	if m.topP != nil {
 		payload.TopP = m.topP
+	}
+	payload.Seed = m.seed
+	payload.PresencePenalty = m.presencePenalty
+	payload.FrequencyPenalty = m.frequencyPenalty
+	payload.LogitBias = m.logitBias
+	payload.N = m.n
+	payload.Logprobs = m.logprobs
+	payload.TopLogprobs = m.topLogprobs
+	if payload.Temperature != nil &&
+		strings.HasPrefix(payload.Model, "gpt-5") &&
+		!strings.Contains(payload.Model, "chat") &&
+		m.reasoningEffort != "none" {
+		payload.Temperature = nil
 	}
 	if m.reasoningEffort != "" {
 		payload.Reasoning = &reasoningConfig{Effort: m.reasoningEffort}
@@ -678,6 +691,16 @@ type requestPayload struct {
 	Text              *textConfig      `json:"text,omitempty"`
 	Stream            bool             `json:"stream,omitzero"`
 	Reasoning         *reasoningConfig `json:"reasoning,omitempty"`
+	// The CC-only sampling knobs still forward on the Responses path when set
+	// (base.py:4860-4973 never pops them); stop alone is dropped
+	// (base.py:4869-4871).
+	Seed             *int        `json:"seed,omitempty"`
+	PresencePenalty  *float64    `json:"presence_penalty,omitempty"`
+	FrequencyPenalty *float64    `json:"frequency_penalty,omitempty"`
+	LogitBias        map[int]int `json:"logit_bias,omitempty"`
+	N                *int        `json:"n,omitempty"`
+	Logprobs         *bool       `json:"logprobs,omitempty"`
+	TopLogprobs      *int        `json:"top_logprobs,omitempty"`
 }
 
 // reasoningConfig carries the Responses API reasoning controls. Effort maps

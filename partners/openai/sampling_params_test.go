@@ -105,10 +105,9 @@ func TestChatCompletionsSamplingParamsOmittedByDefault(t *testing.T) {
 	}
 }
 
-// Responses API: top_p is forwarded (chat_models/base.py:1343), but Python
-// drops stop before the Responses call ("Responses API has no `stop`
-// parameter", chat_models/base.py:4284-4286), and the remaining Chat
-// Completions-only sampling knobs must not leak into the Responses payload.
+// Responses API: top_p forwards (chat_models/base.py:1343) and so do the
+// CC-only sampling knobs when set (base.py:4860-4973 pops only stop —
+// "Responses API has no `stop` parameter", base.py:4869-4871).
 func TestResponsesSamplingParams(t *testing.T) {
 	var gotBody map[string]any
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -136,9 +135,57 @@ func TestResponsesSamplingParams(t *testing.T) {
 	if gotBody["top_p"] != 0.8 {
 		t.Fatalf("top_p = %v, want 0.8", gotBody["top_p"])
 	}
-	for _, key := range []string{"stop", "seed", "presence_penalty"} {
-		if _, ok := gotBody[key]; ok {
-			t.Fatalf("Responses payload unexpectedly carries %q: %#v", key, gotBody[key])
+	if _, ok := gotBody["stop"]; ok {
+		t.Fatalf("Responses payload unexpectedly carries stop: %#v", gotBody["stop"])
+	}
+	if gotBody["seed"] != float64(7) {
+		t.Fatalf("seed = %v, want forwarded 7", gotBody["seed"])
+	}
+	if gotBody["presence_penalty"] != 0.1 {
+		t.Fatalf("presence_penalty = %v, want forwarded 0.1", gotBody["presence_penalty"])
+	}
+}
+
+// TestResponsesGPT5TemperatureDrop locks base.py:4873-4882: gpt-5* models
+// drop temperature unless the name contains "chat" or reasoning.effort is
+// "none".
+func TestResponsesGPT5TemperatureDrop(t *testing.T) {
+	cases := []struct {
+		model    string
+		effort   string
+		keptName string
+	}{
+		{"gpt-5", "", "dropped"},
+		{"gpt-5-mini", "high", "dropped"},
+		{"gpt-5-chat", "", "kept"},
+		{"gpt-5", "none", "kept"},
+		{"gpt-4.1", "", "kept"},
+	}
+	for _, tc := range cases {
+		var gotBody map[string]any
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewDecoder(r.Body).Decode(&gotBody)
+			_, _ = w.Write([]byte(`{"id":"r","model":"m","output":[],"usage":{}}`))
+		}))
+		model := NewChatModel(
+			modelconfig.WithBaseURL(server.URL),
+			modelconfig.WithModel(tc.model),
+			modelconfig.WithTemperature(0.3),
+		)
+		if tc.effort != "" {
+			model = model.WithReasoningEffort(tc.effort)
+		}
+		if _, err := model.Invoke(t.Context(), []messages.Message{messages.Human("hi")}); err != nil {
+			server.Close()
+			t.Fatalf("%s invoke: %v", tc.model, err)
+		}
+		server.Close()
+		_, has := gotBody["temperature"]
+		if tc.keptName == "kept" && (!has || gotBody["temperature"] != 0.3) {
+			t.Fatalf("%s effort=%q: temperature must stay: %#v", tc.model, tc.effort, gotBody["temperature"])
+		}
+		if tc.keptName == "dropped" && has {
+			t.Fatalf("%s effort=%q: temperature must drop: %#v", tc.model, tc.effort, gotBody["temperature"])
 		}
 	}
 }

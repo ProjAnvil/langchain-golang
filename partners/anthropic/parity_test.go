@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/projanvil/langchain-golang/core/callbacks"
@@ -663,5 +664,94 @@ func TestForeignReasoningBlocksDropped(t *testing.T) {
 	}
 	if thinking != 1 {
 		t.Fatalf("thinking blocks = %d, want only the anthropic-native one", thinking)
+	}
+}
+
+// TestHumanToolRunsMergeIntoOneUserTurn ports _merge_messages
+// (chat_models.py:347-408): consecutive human/tool messages fold into a
+// single user turn — tool results ride as tool_result blocks inside it —
+// instead of one turn per message.
+func TestHumanToolRunsMergeIntoOneUserTurn(t *testing.T) {
+	var request map[string]any
+	server := newTestServer(t, &request)
+	defer server.Close()
+
+	model := NewChatModel(modelconfig.WithBaseURL(server.URL), modelconfig.WithModel("m"))
+	if _, err := model.Invoke(t.Context(), []messages.Message{
+		messages.Human("run this"),
+		messages.Tool("call_1", "result one"),
+		messages.Tool("call_2", "result two"),
+		messages.Human("and this"),
+	}); err != nil {
+		t.Fatalf("invoke: %v", err)
+	}
+	msgs, _ := request["messages"].([]any)
+	if len(msgs) != 1 {
+		t.Fatalf("messages = %d turns, want a single merged user turn: %+v", len(msgs), msgs)
+	}
+	turn, _ := msgs[0].(map[string]any)
+	if turn["role"] != "user" {
+		t.Fatalf("merged turn role = %v", turn["role"])
+	}
+	blocks, _ := turn["content"].([]any)
+	if len(blocks) != 4 {
+		t.Fatalf("merged turn blocks = %d, want 4 (text + 2 tool_result + text): %+v", len(blocks), blocks)
+	}
+	first, _ := blocks[0].(map[string]any)
+	if first["type"] != "text" || first["text"] != "run this" {
+		t.Fatalf("first block = %#v", first)
+	}
+	for i, wantID := range []string{"call_1", "call_2"} {
+		tr, _ := blocks[i+1].(map[string]any)
+		if tr["type"] != "tool_result" || tr["tool_use_id"] != wantID {
+			t.Fatalf("tool_result[%d] = %#v", i, tr)
+		}
+		isErr, has := tr["is_error"]
+		if !has || isErr != false {
+			t.Fatalf("tool_result must always carry is_error: %#v", tr)
+		}
+	}
+}
+
+// TestToolCallIDNormalization ports _normalize_tool_call_id
+// (chat_models.py:306-320): ids with invalid characters (., :) hash to a
+// deterministic toolu_<sha24> form on BOTH the tool_use block and its paired
+// tool_result, so cross-provider threads replay without a 400; valid ids
+// pass through unchanged.
+func TestToolCallIDNormalization(t *testing.T) {
+	var request map[string]any
+	server := newTestServer(t, &request)
+	defer server.Close()
+
+	ai := messages.AI("")
+	ai.ToolCalls = []messages.ToolCall{{ID: "functions.write_todos:0", Name: "write", Args: map[string]any{}}}
+	model := NewChatModel(modelconfig.WithBaseURL(server.URL), modelconfig.WithModel("m"))
+	if _, err := model.Invoke(t.Context(), []messages.Message{
+		messages.Human("go"),
+		ai,
+		messages.Tool("functions.write_todos:0", "ok"),
+	}); err != nil {
+		t.Fatalf("invoke: %v", err)
+	}
+	msgs, _ := request["messages"].([]any)
+	var toolUseID, toolResultID string
+	for _, raw := range msgs {
+		m, _ := raw.(map[string]any)
+		blocks, _ := m["content"].([]any)
+		for _, b := range blocks {
+			block, _ := b.(map[string]any)
+			if block["type"] == "tool_use" {
+				toolUseID, _ = block["id"].(string)
+			}
+			if block["type"] == "tool_result" {
+				toolResultID, _ = block["tool_use_id"].(string)
+			}
+		}
+	}
+	if !strings.HasPrefix(toolUseID, "toolu_") || len(toolUseID) != len("toolu_")+24 {
+		t.Fatalf("normalized tool_use id = %q", toolUseID)
+	}
+	if toolUseID != toolResultID {
+		t.Fatalf("paired ids diverge: tool_use=%q tool_result=%q", toolUseID, toolResultID)
 	}
 }

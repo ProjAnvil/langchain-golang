@@ -2,10 +2,13 @@ package anthropic
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"maps"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -568,6 +571,10 @@ func (m ChatModel) buildRequest(input []messages.Message) (requestPayload, error
 	if err := m.assertValidModelConfiguration(); err != nil {
 		return requestPayload{}, err
 	}
+	// userRun tracks the index of the user turn the current human/tool run
+	// is merging into (-1 = no open run); Python's _merge_messages folds
+	// each such run into one HumanMessage (chat_models.py:347-408).
+	userRun := -1
 	payload := requestPayload{
 		Model:     m.config.Model,
 		MaxTokens: 4096,
@@ -659,15 +666,27 @@ func (m ChatModel) buildRequest(input []messages.Message) (requestPayload, error
 				pending = nil
 			}
 			switch message.Role {
-			case messages.RoleHuman:
-				content, err := formatHumanContent(message)
+			case messages.RoleHuman, messages.RoleTool:
+				// Python merges runs of human/tool messages into a single
+				// user turn (_merge_messages, chat_models.py:347-408): tool
+				// results ride as tool_result blocks inside the user turn,
+				// changing the role sequence and cache-breakpoint placement
+				// versus one turn per message.
+				var content []contentBlock
+				var err error
+				if message.Role == messages.RoleHuman {
+					content, err = formatHumanContent(message)
+				} else {
+					content, err = toolResultContent(message)
+				}
 				if err != nil {
 					return requestPayload{}, err
 				}
-				payload.Messages = append(payload.Messages, requestMessage{
-					Role:    "user",
-					Content: content,
-				})
+				if userRun < 0 {
+					payload.Messages = append(payload.Messages, requestMessage{Role: "user"})
+					userRun = len(payload.Messages) - 1
+				}
+				payload.Messages[userRun].Content = append(payload.Messages[userRun].Content, content...)
 			case messages.RoleAI:
 				content, err := messageToAnthropicContent(message)
 				if err != nil {
@@ -677,19 +696,13 @@ func (m ChatModel) buildRequest(input []messages.Message) (requestPayload, error
 					Role:    "assistant",
 					Content: content,
 				})
-			case messages.RoleTool:
-				content, err := toolResultContent(message)
-				if err != nil {
-					return requestPayload{}, err
-				}
-				payload.Messages = append(payload.Messages, requestMessage{
-					Role:    "user",
-					Content: content,
-				})
+				userRun = -1
 			}
 			i++
 			continue
 		}
+		// A system run breaks any open user run.
+		userRun = -1
 		// Gather the run of consecutive system messages (Python's
 		// _merge_messages coalesces them into one message, so placement
 		// decisions are per run).
@@ -1132,15 +1145,18 @@ func (m requestMessage) MarshalJSON() ([]byte, error) {
 }
 
 type contentBlock struct {
-	Type         string         `json:"type"`
-	Text         string         `json:"text,omitempty"`
-	ID           string         `json:"id,omitempty"`
-	Name         string         `json:"name,omitempty"`
-	Input        map[string]any `json:"input,omitempty"`
-	Tool         map[string]any `json:"tool,omitempty"`
-	ToolUseID    string         `json:"tool_use_id,omitempty"`
-	Content      any            `json:"content,omitempty"`
-	IsError      bool           `json:"is_error,omitzero"`
+	Type      string         `json:"type"`
+	Text      string         `json:"text,omitempty"`
+	ID        string         `json:"id,omitempty"`
+	Name      string         `json:"name,omitempty"`
+	Input     map[string]any `json:"input,omitempty"`
+	Tool      map[string]any `json:"tool,omitempty"`
+	ToolUseID string         `json:"tool_use_id,omitempty"`
+	Content   any            `json:"content,omitempty"`
+	// IsError is a pointer so a tool_result always carries is_error (Python
+	// sets it on every tool_result dict, chat_models.py:379-384) while other
+	// block types stay free of the key.
+	IsError      *bool          `json:"is_error,omitzero"`
 	Source       map[string]any `json:"source,omitempty"`
 	CacheControl map[string]any `json:"cache_control,omitempty"`
 	Caller       map[string]any `json:"caller,omitempty"`
@@ -1151,6 +1167,8 @@ type contentBlock struct {
 	// the typed fields do not model (server_tool_use, advisor_tool_result,
 	// document, ...) forward whole, mirroring Python's model_dump forwarding
 	// (chat_models.py:2661-2706).
+	// Raw carries provider keys the typed fields do not model (citations on
+	// text blocks); MarshalJSON folds them into the wire object.
 	Raw map[string]any `json:"-"`
 }
 
@@ -1162,6 +1180,25 @@ func (b *contentBlock) UnmarshalJSON(data []byte) error {
 	}
 	type contentBlockAlias contentBlock
 	return json.Unmarshal(data, (*contentBlockAlias)(b))
+}
+
+// MarshalJSON encodes the typed fields and folds Raw's provider keys in
+// (Python forwards raw SDK block dicts, so keys like citations survive).
+func (b contentBlock) MarshalJSON() ([]byte, error) {
+	type alias contentBlock
+	encoded, err := json.Marshal(alias(b))
+	if err != nil {
+		return nil, err
+	}
+	if len(b.Raw) == 0 {
+		return encoded, nil
+	}
+	var base map[string]any
+	if err := json.Unmarshal(encoded, &base); err != nil {
+		return nil, err
+	}
+	maps.Copy(base, b.Raw)
+	return json.Marshal(base)
 }
 
 type toolSpec struct {
@@ -1399,16 +1436,18 @@ func messageToAnthropicContent(message messages.Message) ([]contentBlock, error)
 	carried := map[string]bool{}
 	for _, block := range content {
 		if block.Type == "tool_use" && block.ID != "" {
+			block.ID = normalizeToolCallID(block.ID)
 			carried[block.ID] = true
 		}
 	}
 	for _, call := range message.ToolCalls {
-		if carried[call.ID] {
+		id := normalizeToolCallID(call.ID)
+		if carried[id] {
 			continue
 		}
 		content = append(content, contentBlock{
 			Type:  "tool_use",
-			ID:    call.ID,
+			ID:    id,
 			Name:  call.Name,
 			Input: call.Args,
 		})
@@ -1419,10 +1458,30 @@ func messageToAnthropicContent(message messages.Message) ([]contentBlock, error)
 	return content, nil
 }
 
+// toolCallIDPattern matches Anthropic-compatible tool-call ids
+// (_normalize_tool_call_id, chat_models.py:312).
+var toolCallIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+
+// normalizeToolCallID maps a tool-call id to an Anthropic-compatible form
+// (chat_models.py:306-320): ids minted by other providers can carry invalid
+// characters (. or :), which are hashed deterministically so a rewritten
+// tool_use.id and its paired tool_use_id resolve to the same value within a
+// request and across turns. Empty ids pass through unchanged so a malformed
+// request surfaces as a clear API error.
+func normalizeToolCallID(id string) string {
+	if id == "" || toolCallIDPattern.MatchString(id) {
+		return id
+	}
+	digest := sha256.Sum256([]byte(id))
+	return "toolu_" + hex.EncodeToString(digest[:])[:24]
+}
+
 func toolResultContent(message messages.Message) ([]contentBlock, error) {
+	isError := message.ResponseMetadata["status"] == "error"
 	result := contentBlock{
 		Type:      "tool_result",
-		ToolUseID: message.ToolCallID,
+		ToolUseID: normalizeToolCallID(message.ToolCallID),
+		IsError:   &isError,
 	}
 	if len(message.ContentBlocks) == 0 {
 		result.Content = message.Content
