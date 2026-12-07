@@ -216,6 +216,16 @@ func argsAsMap(value any) map[string]any {
 func ConvertToOpenAIMessages(messages []Message) ([]map[string]any, error) {
 	out := make([]map[string]any, 0, len(messages))
 	for i, message := range messages {
+		// Anthropic-style tool_result blocks expand into OpenAI ToolMessages
+		// inserted before the carrying message (utils.py:565-600); the
+		// carrying human message keeps its remaining blocks.
+		toolResults, remaining, err := extractToolResultBlocks(message)
+		if err != nil {
+			return nil, fmt.Errorf("messages[%d]: %w", i, err)
+		}
+		out = append(out, toolResults...)
+		message.ContentBlocks = remaining
+
 		role, err := openAIRole(message.Role)
 		if err != nil {
 			return nil, fmt.Errorf("messages[%d]: %w", i, err)
@@ -227,13 +237,116 @@ func ConvertToOpenAIMessages(messages []Message) ([]map[string]any, error) {
 		if message.ToolCallID != "" {
 			oai["tool_call_id"] = message.ToolCallID
 		}
-		if message.Role == RoleAI && len(message.ToolCalls) > 0 {
-			oai["tool_calls"] = openAIToolCalls(message.ToolCalls)
+		toolCalls := message.ToolCalls
+		// tool_use content blocks synthesize into tool_calls when the message
+		// carries none (utils.py:590-597: blocks and tool_calls merge by id).
+		if message.Role == RoleAI {
+			synthesized, remainingBlocks, err := synthesizeToolUseBlocks(message)
+			if err != nil {
+				return nil, fmt.Errorf("messages[%d]: %w", i, err)
+			}
+			toolCalls = mergeToolCallsByID(toolCalls, synthesized)
+			message.ContentBlocks = remainingBlocks
+		}
+		if message.Role == RoleAI && len(toolCalls) > 0 {
+			oai["tool_calls"] = openAIToolCalls(toolCalls)
+			if message.Content == "" && len(message.ContentBlocks) == 0 {
+				// Python forces content: null alongside tool_calls
+				// (utils.py:525-526).
+				oai["content"] = nil
+				out = append(out, oai)
+				continue
+			}
 		}
 		oai["content"] = openAIContent(message)
 		out = append(out, oai)
 	}
 	return out, nil
+}
+
+// extractToolResultBlocks pulls tool_result blocks out of a message's content
+// and renders each as an OpenAI ToolMessage dict (utils.py:565-600). Human
+// messages carrying tool_result blocks are the Anthropic multi-turn shape.
+func extractToolResultBlocks(message Message) ([]map[string]any, []ContentBlock, error) {
+	var toolMessages []map[string]any
+	remaining := make([]ContentBlock, 0, len(message.ContentBlocks))
+	for _, block := range message.ContentBlocks {
+		m := BlockToMap(block)
+		blockType, _ := m["type"].(string)
+		if blockType != "tool_result" {
+			remaining = append(remaining, block)
+			continue
+		}
+		toolUseID, _ := m["tool_use_id"].(string)
+		content := m["content"]
+		toolMessages = append(toolMessages, map[string]any{
+			"role":         "tool",
+			"tool_call_id": toolUseID,
+			"content":      toolResultContentJSON(content),
+		})
+	}
+	return toolMessages, remaining, nil
+}
+
+// toolResultContentJSON renders a tool_result block's content (string or
+// block list) as the ToolMessage content.
+func toolResultContentJSON(content any) any {
+	switch typed := content.(type) {
+	case string:
+		if typed == "" {
+			return nil
+		}
+		return typed
+	case []any:
+		out := make([]map[string]any, 0, len(typed))
+		for _, entry := range typed {
+			if m, ok := entry.(map[string]any); ok {
+				out = append(out, m)
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	return nil
+}
+
+// synthesizeToolUseBlocks converts tool_use content blocks into ToolCalls
+// (utils.py:590-597), returning the calls and the non-tool_use blocks.
+func synthesizeToolUseBlocks(message Message) ([]ToolCall, []ContentBlock, error) {
+	var calls []ToolCall
+	remaining := make([]ContentBlock, 0, len(message.ContentBlocks))
+	for _, block := range message.ContentBlocks {
+		m := BlockToMap(block)
+		blockType, _ := m["type"].(string)
+		if blockType != "tool_use" {
+			remaining = append(remaining, block)
+			continue
+		}
+		id, _ := m["id"].(string)
+		name, _ := m["name"].(string)
+		args, _ := m["input"].(map[string]any)
+		if args == nil {
+			args = map[string]any{}
+		}
+		calls = append(calls, ToolCall{ID: id, Name: name, Args: args})
+	}
+	return calls, remaining, nil
+}
+
+// mergeToolCallsByID unions explicit ToolCalls with block-synthesized ones,
+// first occurrence winning (Python dedupes by id, utils.py:590-597).
+func mergeToolCallsByID(explicit, synthesized []ToolCall) []ToolCall {
+	seen := map[string]bool{}
+	merged := make([]ToolCall, 0, len(explicit)+len(synthesized))
+	for _, call := range append(append([]ToolCall(nil), explicit...), synthesized...) {
+		if seen[call.ID] {
+			continue
+		}
+		seen[call.ID] = true
+		merged = append(merged, call)
+	}
+	return merged
 }
 
 // openAIRole maps a Role to its OpenAI wire string. It mirrors Python's

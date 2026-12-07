@@ -39,6 +39,13 @@ type ChatModel struct {
 	// verbosity mirrors Python ChatOpenAI(verbosity=...) (base.py:1036):
 	// it rides on text.verbosity for the Responses API.
 	verbosity string
+	// store mirrors Python's store field: nil = provider default; false =
+	// stateless replay (item ids drop, only encrypted reasoning replays).
+	store *bool
+	// usePreviousResponseID mirrors Python's flag (base.py:2119-2127): the
+	// input truncates after the last AI message carrying a resp_ id, and that
+	// id rides as previous_response_id.
+	usePreviousResponseID bool
 	// streamUsage mirrors Python's stream_usage (base.py:936): nil defers to
 	// the default resolution in shouldStreamUsage; WithStreamUsage pins it.
 	streamUsage *bool
@@ -339,6 +346,25 @@ func (m ChatModel) WithStreamChunkTimeout(d time.Duration) ChatModel {
 	return next
 }
 
+// WithStore returns a copy of the model with the Responses API store flag
+// pinned: false makes every request stateless — item ids never forward and
+// only encrypted reasoning replays into the next request.
+func (m ChatModel) WithStore(enabled bool) ChatModel {
+	next := m
+	next.store = &enabled
+	return next
+}
+
+// WithPreviousResponseID returns a copy of the model that references the
+// previous response by id instead of replaying the whole history: the input
+// truncates to the messages after the last AI message carrying a resp_ id
+// (base.py:2119-2127, _get_last_messages 4230-4260).
+func (m ChatModel) WithPreviousResponseID() ChatModel {
+	next := m
+	next.usePreviousResponseID = true
+	return next
+}
+
 // WithVerbosity returns a copy of the model with the verbosity field set,
 // mirroring Python ChatOpenAI(verbosity=...): the value rides on
 // text.verbosity for the Responses API (base.py:4966-4971).
@@ -471,6 +497,22 @@ func (m ChatModel) buildRequest(input []messages.Message) (requestPayload, error
 		Model: m.config.Model,
 		Input: make([]inputItem, 0, len(input)),
 		Tools: make([]toolSpec, 0, len(m.boundTools)),
+		Store: m.store,
+	}
+	// use_previous_response_id truncates the input after the last AI message
+	// carrying a resp_-prefixed response_metadata id and references it
+	// instead (base.py:2119-2127, _get_last_messages).
+	if m.usePreviousResponseID {
+		for i := len(input) - 1; i >= 0; i-- {
+			if input[i].Role != messages.RoleAI {
+				continue
+			}
+			if id, _ := input[i].ResponseMetadata["id"].(string); strings.HasPrefix(id, "resp_") {
+				payload.PreviousResponseID = id
+				input = input[i+1:]
+				break
+			}
+		}
 	}
 	if m.config.Temperature != nil {
 		payload.Temperature = m.config.Temperature
@@ -610,10 +652,49 @@ func (m ChatModel) buildRequest(input []messages.Message) (requestPayload, error
 						"annotations": []any{},
 					}},
 				}
-				if message.ID != "" && !strings.HasPrefix(message.ID, messages.AutoIDPrefix) {
+				// store=false never forwards provider ids (base.py:5241-5249:
+				// `store is not False` gates the id).
+				if message.ID != "" && !strings.HasPrefix(message.ID, messages.AutoIDPrefix) &&
+					(m.store == nil || *m.store) {
 					item.ID = message.ID
 				}
 				payload.Input = append(payload.Input, item)
+			}
+			// Replay provider-native blocks (base.py:5250-5267): with the
+			// store default the block forwards as-is; with store=false only
+			// reasoning blocks carrying encrypted_content replay (stateless
+			// requests reference no server state).
+			storeOn := m.store == nil || *m.store
+			for _, block := range message.ContentBlocks {
+				if ns, ok := block.(messages.NonStandardContentBlock); ok {
+					switch ns.Type {
+					case "reasoning":
+						if storeOn || stringFrom(ns.Value, "encrypted_content") != "" {
+							m := maps.Clone(ns.Value)
+							if m == nil {
+								m = map[string]any{"type": "reasoning"}
+							} else {
+								m["type"] = "reasoning"
+							}
+							delete(m, "index")
+							payload.Input = append(payload.Input, inputItem{
+								Type: "reasoning",
+								ID:   stringFrom(ns.Value, "id"),
+								Raw:  m,
+							})
+						}
+					case "web_search_call", "file_search_call", "computer_call",
+						"code_interpreter_call", "mcp_call", "mcp_list_tools",
+						"mcp_approval_request", "tool_search_call", "tool_search_output",
+						"apply_patch_call", "apply_patch_call_output", "compaction":
+						if storeOn {
+							payload.Input = append(payload.Input, inputItem{
+								Type: ns.Type,
+								ID:   stringFrom(ns.Value, "id"),
+							})
+						}
+					}
+				}
 			}
 			// Replay custom_tool_call blocks as Responses input items
 			// (chat_models/base.py:4661-4677).
@@ -622,13 +703,16 @@ func (m ChatModel) buildRequest(input []messages.Message) (requestPayload, error
 				if ns, ok := block.(messages.NonStandardContentBlock); ok && ns.Type == "custom_tool_call" {
 					callID := stringFrom(ns.Value, "call_id")
 					replayedCallIDs[callID] = true
-					payload.Input = append(payload.Input, inputItem{
+					item := inputItem{
 						Type:   "custom_tool_call",
-						ID:     stringFrom(ns.Value, "id"),
 						CallID: callID,
 						Name:   stringFrom(ns.Value, "name"),
 						Input:  stringFrom(ns.Value, "input"),
-					})
+					}
+					if m.store == nil || *m.store {
+						item.ID = stringFrom(ns.Value, "id")
+					}
+					payload.Input = append(payload.Input, item)
 				}
 			}
 			// Replay the message's tool calls as function_call items, skipping
@@ -721,6 +805,10 @@ type requestPayload struct {
 	N                *int        `json:"n,omitempty"`
 	Logprobs         *bool       `json:"logprobs,omitempty"`
 	TopLogprobs      *int        `json:"top_logprobs,omitempty"`
+	// Store/PreviousResponseID mirror the Responses API state controls
+	// (base.py:1632-1643, 2119-2127).
+	Store              *bool  `json:"store,omitempty"`
+	PreviousResponseID string `json:"previous_response_id,omitempty"`
 }
 
 // reasoningConfig carries the Responses API reasoning controls. Effort maps
@@ -744,6 +832,27 @@ type inputItem struct {
 	Input     string `json:"input,omitempty"`
 	Output    string `json:"output,omitempty"`
 	Arguments string `json:"arguments,omitempty"`
+	// Raw carries a provider-native item dump (reasoning replay); MarshalJSON
+	// folds it into the wire object.
+	Raw map[string]any `json:"-"`
+}
+
+// MarshalJSON encodes the typed fields and folds Raw's provider keys in.
+func (i inputItem) MarshalJSON() ([]byte, error) {
+	type alias inputItem
+	encoded, err := json.Marshal(alias(i))
+	if err != nil {
+		return nil, err
+	}
+	if len(i.Raw) == 0 {
+		return encoded, nil
+	}
+	var base map[string]any
+	if err := json.Unmarshal(encoded, &base); err != nil {
+		return nil, err
+	}
+	maps.Copy(base, i.Raw)
+	return json.Marshal(base)
 }
 
 type toolSpec struct {

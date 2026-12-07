@@ -377,3 +377,59 @@ func TestConvertToOpenAIMessagesEdgeCases(t *testing.T) {
 		t.Fatalf("name = %v, want alice", out[0]["name"])
 	}
 }
+
+// TestConvertToOpenAIMessagesToolUseSynthesis ports Python's merge rules
+// (utils.py:565-600, 590-597): tool_use content blocks synthesize into
+// tool_calls deduped by id against explicit ToolCalls, tool_result blocks
+// expand into ToolMessages ahead of the carrying message, and an AI message
+// reduced to tool_calls carries content:null.
+func TestConvertToOpenAIMessagesToolUseSynthesis(t *testing.T) {
+	human := Human("results")
+	human.ContentBlocks = []ContentBlock{
+		NonStandardContentBlock{Type: "tool_result", Value: map[string]any{
+			"tool_use_id": "toolu_1",
+			"content":     "lookup done",
+		}},
+		TextBlock{Text: "then this"},
+	}
+	ai := AI("")
+	ai.ToolCalls = []ToolCall{{ID: "call_1", Name: "explicit", Args: map[string]any{}}}
+	ai.ContentBlocks = []ContentBlock{
+		NonStandardContentBlock{Type: "tool_use", Value: map[string]any{
+			"id": "call_1", "name": "from_block", "input": map[string]any{"k": 1},
+		}},
+		NonStandardContentBlock{Type: "tool_use", Value: map[string]any{
+			"id": "call_2", "name": "block_only", "input": map[string]any{},
+		}},
+	}
+	got, err := ConvertToOpenAIMessages([]Message{Human("go"), ai, human})
+	if err != nil {
+		t.Fatalf("convert: %v", err)
+	}
+	if len(got) != 4 {
+		t.Fatalf("messages = %d, want 4 (human, ai, expanded tool, remaining human): %+v", len(got), got)
+	}
+	aiOut := got[1]
+	calls, _ := aiOut["tool_calls"].([]map[string]any)
+	if len(calls) != 2 {
+		t.Fatalf("tool_calls = %+v, want explicit + block_only (deduped by id)", aiOut["tool_calls"])
+	}
+	if calls[0]["id"] != "call_1" {
+		t.Fatalf("first call = %+v (explicit wins on id clash)", calls[0])
+	}
+	if aiOut["content"] != nil {
+		t.Fatalf("tool_calls-only AI content = %#v, want null", aiOut["content"])
+	}
+	tool := got[2]
+	if tool["role"] != "tool" || tool["tool_call_id"] != "toolu_1" || tool["content"] != "lookup done" {
+		t.Fatalf("expanded tool message = %#v", tool)
+	}
+	rest := got[3]
+	if rest["role"] != "user" {
+		t.Fatalf("remaining human = %#v", rest)
+	}
+	blocks, _ := rest["content"].([]map[string]any)
+	if len(blocks) != 1 || blocks[0]["text"] != "then this" {
+		t.Fatalf("remaining blocks = %#v", rest["content"])
+	}
+}

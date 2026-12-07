@@ -240,3 +240,81 @@ func TestCountTokensApproximatelyUsageMetadataScalingNotApplied(t *testing.T) {
 		t.Fatalf("single message: got %d, want 6", got)
 	}
 }
+
+// TestTrimMessagesAllowPartialBlocks ports Python's block-pruning stage
+// (utils.py:2078-2093): when the boundary message would overflow, partial
+// keeps a prefix of its content blocks that fits instead of dropping it
+// whole.
+func TestTrimMessagesAllowPartialBlocks(t *testing.T) {
+	msgs := []Message{
+		Human("short"),
+		AI("").WithContentBlocks([]ContentBlock{
+			TextBlock{Text: strings.Repeat("block one ", 30)},
+			TextBlock{Text: strings.Repeat("block two ", 30)},
+		}),
+	}
+	short := CountTokensApproximately([]Message{msgs[0]})
+	full := CountTokensApproximately(msgs)
+	oneBlock := Clone(msgs[1])
+	oneBlock.ContentBlocks = oneBlock.ContentBlocks[:1]
+	out, err := TrimMessages(msgs, TrimMessagesOptions{
+		// Budgeted to fit the first message plus exactly one block of the
+		// boundary message (short=6, one block=81).
+		MaxTokens:    short + CountTokensApproximately([]Message{oneBlock}),
+		Strategy:     TrimStrategyFirst,
+		AllowPartial: true,
+	})
+	if err != nil {
+		t.Fatalf("TrimMessages: %v", err)
+	}
+	if len(out) != 2 {
+		t.Fatalf("partial keep = %d messages, want the boundary message kept partially: %+v", len(out), out)
+	}
+	if len(out[1].ContentBlocks) != 1 {
+		t.Fatalf("boundary blocks = %d, want pruned to 1: %+v", len(out[1].ContentBlocks), out[1].ContentBlocks)
+	}
+	if CountTokensApproximately(out) > full {
+		t.Fatalf("partial must not exceed the original")
+	}
+	// Without AllowPartial the boundary message drops whole.
+	whole, _ := TrimMessages(msgs, TrimMessagesOptions{
+		MaxTokens: short + CountTokensApproximately([]Message{msgs[1]})/2,
+		Strategy:  TrimStrategyFirst,
+	})
+	if len(whole) != 1 {
+		t.Fatalf("whole trim = %d messages, want boundary dropped: %+v", len(whole), whole)
+	}
+}
+
+// TestTrimMessagesAllowPartialTextSplitter ports the splitter stage
+// (utils.py:2096-2130): a boundary message with plain text splits by the
+// supplied splitter and keeps the largest fitting prefix.
+func TestTrimMessagesAllowPartialTextSplitter(t *testing.T) {
+	long := strings.Repeat("sentence ", 40)
+	msgs := []Message{Human(long)}
+	out, err := TrimMessages(msgs, TrimMessagesOptions{
+		MaxTokens:    CountTokensApproximately([]Message{Human("sentence sentence sentence")}),
+		Strategy:     TrimStrategyFirst,
+		AllowPartial: true,
+		TextSplitter: func(s string) []string {
+			words := strings.Fields(s)
+			splits := make([]string, 0, len(words))
+			for _, w := range words {
+				splits = append(splits, w+" ")
+			}
+			return splits
+		},
+	})
+	if err != nil {
+		t.Fatalf("TrimMessages: %v", err)
+	}
+	if len(out) != 1 {
+		t.Fatalf("out = %d messages, want the split partial: %+v", len(out), out)
+	}
+	if out[0].Content == "" || out[0].Content == long {
+		t.Fatalf("partial content = %q, want a proper split prefix", out[0].Content)
+	}
+	if CountTokensApproximately(out) > CountTokensApproximately(msgs) {
+		t.Fatalf("split partial must not exceed the original")
+	}
+}

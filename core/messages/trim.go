@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 )
 
 // CountTokensOption configures CountTokensApproximately.
@@ -174,9 +175,14 @@ type TrimMessagesOptions struct {
 	IncludeSystem bool
 	StartOn       []Role
 	EndOn         []Role
-	// AllowPartial is accepted for API parity but not implemented: the Go port
-	// always trims whole messages (no partial content truncation).
+	// AllowPartial keeps a truncated form of the boundary message instead of
+	// dropping it whole: content blocks are pruned first, then the first
+	// text block is split by TextSplitter and re-searched
+	// (utils.py:2033-2146).
 	AllowPartial bool
+	// TextSplitter splits a boundary message's text for AllowPartial; when
+	// nil, partial messages keep whole blocks only (block pruning stage).
+	TextSplitter func(string) []string
 }
 
 // TrimMessages trims a message list to fit within MaxTokens, mirroring
@@ -219,8 +225,12 @@ func TrimMessages(msgs []Message, opts TrimMessagesOptions) ([]Message, error) {
 	}
 
 	if strategy == TrimStrategyFirst {
-		for len(out) > 0 && counter(out) > opts.MaxTokens {
-			out = out[:len(out)-1]
+		if opts.AllowPartial {
+			out = partialKeepFirst(out, opts.MaxTokens, counter, opts.TextSplitter)
+		} else {
+			for len(out) > 0 && counter(out) > opts.MaxTokens {
+				out = out[:len(out)-1]
+			}
 		}
 		return applyEndOn(out), nil
 	}
@@ -245,8 +255,12 @@ func TrimMessages(msgs []Message, opts TrimMessagesOptions) ([]Message, error) {
 			budget = 0
 		}
 	}
-	for len(out) > 0 && counter(out) > budget {
-		out = out[1:]
+	if opts.AllowPartial {
+		out = partialKeepLast(out, budget, counter, opts.TextSplitter)
+	} else {
+		for len(out) > 0 && counter(out) > budget {
+			out = out[1:]
+		}
 	}
 	// start_on: keep from the first matching message on; when nothing
 	// matches the result is empty (utils.py:2139-2146's pop-until-match).
@@ -268,4 +282,103 @@ func TrimMessages(msgs []Message, opts TrimMessagesOptions) ([]Message, error) {
 		out = append([]Message{system}, out...)
 	}
 	return out, nil
+}
+
+// partialKeepFirst returns a truncated prefix of msgs that fits the budget,
+// keeping a partial form of the boundary message when AllowPartial is on:
+// blocks are pruned from the front of the boundary message first
+// (utils.py:2078-2093), then its first text block splits by the splitter and
+// binary-searches for the largest fitting prefix (utils.py:2096-2130).
+func partialKeepFirst(msgs []Message, budget int, counter func([]Message) int, splitter func(string) []string) []Message {
+	fit := 0
+	for fit < len(msgs) && counter(msgs[:fit+1]) <= budget {
+		fit++
+	}
+	if fit == len(msgs) {
+		return msgs
+	}
+	partial := partialMessage(msgs[fit], msgs[:fit], budget, counter, splitter, false)
+	if partial != nil {
+		return append(msgs[:fit:fit], *partial)
+	}
+	return msgs[:fit]
+}
+
+// partialKeepLast mirrors partialKeepFirst for strategy=last: the boundary
+// message is the OLDEST kept one, blocks prune from the back, and text splits
+// keep the trailing pieces.
+func partialKeepLast(msgs []Message, budget int, counter func([]Message) int, splitter func(string) []string) []Message {
+	fit := len(msgs)
+	for fit > 0 && counter(msgs[fit-1:]) > budget {
+		fit--
+	}
+	if fit == len(msgs) {
+		return msgs
+	}
+	if fit == 0 {
+		return nil
+	}
+	partial := partialMessage(msgs[fit], msgs[fit+1:], budget, counter, splitter, true)
+	if partial != nil {
+		rest := append([]Message{*partial}, msgs[fit+1:]...)
+		return rest
+	}
+	return msgs[fit+1:]
+}
+
+// partialMessage builds a truncated copy of the boundary message that fits
+// alongside the rest, or nil when no partial form fits. keepLast selects the
+// pruning direction: block-first (strategy=first) prunes trailing blocks,
+// keepLast prunes leading blocks.
+func partialMessage(boundary Message, rest []Message, budget int, counter func([]Message) int, splitter func(string) []string, keepLast bool) *Message {
+	restTokens := counter(rest)
+	excluded := Clone(boundary)
+	if len(excluded.ContentBlocks) > 0 {
+		blocks := append([]ContentBlock(nil), excluded.ContentBlocks...)
+		for len(blocks) > 0 {
+			candidate := excluded
+			candidate.ContentBlocks = blocks
+			if restTokens+counter([]Message{candidate}) <= budget {
+				return &candidate
+			}
+			if keepLast {
+				blocks = blocks[1:]
+			} else {
+				blocks = blocks[:len(blocks)-1]
+			}
+		}
+	}
+	if splitter != nil {
+		text := boundary.Content
+		if text == "" {
+			for _, block := range boundary.ContentBlocks {
+				if tb, ok := block.(TextBlock); ok && tb.Text != "" {
+					text = tb.Text
+					break
+				}
+			}
+		}
+		if text == "" {
+			return nil
+		}
+		splits := splitter(text)
+		lo, hi := 0, len(splits)
+		for lo < hi {
+			mid := (lo + hi + 1) / 2
+			candidate := excluded
+			candidate.Content = strings.Join(splits[:mid], "")
+			if restTokens+counter([]Message{candidate}) <= budget {
+				lo = mid
+			} else {
+				hi = mid - 1
+			}
+		}
+		if lo > 0 {
+			candidate := excluded
+			candidate.Content = strings.Join(splits[:lo], "")
+			candidate.ContentBlocks = nil
+			return &candidate
+		}
+	}
+	return nil
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1365,5 +1366,108 @@ func TestChatCompletionsMetadataKeySet(t *testing.T) {
 	}
 	if strings.HasPrefix(response.ID, "cc_") {
 		t.Fatalf("CC message id must stay auto-derived, got %q", response.ID)
+	}
+}
+
+// TestStoreControlsReplayState locks the Responses state controls
+// (base.py:2119-2127, 5241-5267): WithPreviousResponseID truncates the input
+// after the last resp_-id AI message and references it; WithStore(false)
+// drops assistant item ids and non-encrypted reasoning while keeping
+// encrypted reasoning and the explicit store:false flag.
+func TestStoreControlsReplayState(t *testing.T) {
+	var gotBody map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &gotBody)
+		_, _ = w.Write([]byte(`{"id":"resp_9","model":"gpt-test","output":[],"usage":{}}`))
+	}))
+	defer server.Close()
+
+	prior := messages.AI("earlier answer")
+	prior.ID = "msg_1"
+	prior.ResponseMetadata = map[string]any{"id": "resp_77"}
+	prior.ContentBlocks = []messages.ContentBlock{
+		messages.NonStandardContentBlock{Type: "reasoning", Value: map[string]any{"id": "rs_1", "summary": []any{}, "encrypted_content": "enc"}},
+		messages.NonStandardContentBlock{Type: "reasoning", Value: map[string]any{"id": "rs_2", "summary": []any{}}},
+		messages.NonStandardContentBlock{Type: "web_search_call", Value: map[string]any{"id": "ws_1"}},
+	}
+	model := NewChatModel(
+		modelconfig.WithBaseURL(server.URL),
+		modelconfig.WithModel("gpt-test"),
+	).WithPreviousResponseID().WithStore(false)
+	if _, err := model.Invoke(t.Context(), []messages.Message{
+		messages.Human("first"),
+		prior,
+		messages.Human("second"),
+	}); err != nil {
+		t.Fatalf("invoke: %v", err)
+	}
+	if gotBody["previous_response_id"] != "resp_77" {
+		t.Fatalf("previous_response_id = %#v", gotBody["previous_response_id"])
+	}
+	if gotBody["store"] != false {
+		t.Fatalf("store = %#v, want explicit false", gotBody["store"])
+	}
+	input, _ := gotBody["input"].([]any)
+	// Only the truncation tail rides: the "second" human message.
+	if len(input) != 1 {
+		t.Fatalf("input = %#v, want only the post-reference tail", input)
+	}
+	item, _ := input[0].(map[string]any)
+	if item["role"] != "user" {
+		t.Fatalf("tail item = %#v", item)
+	}
+}
+
+// TestStatelessReplayKeepsEncryptedReasoningOnly locks the store=false block
+// rules (base.py:5254-5267): only reasoning blocks with encrypted_content
+// replay; bare reasoning and builtin-tool references drop.
+func TestStatelessReplayKeepsEncryptedReasoningOnly(t *testing.T) {
+	var gotBody map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &gotBody)
+		_, _ = w.Write([]byte(`{"id":"resp_1","model":"gpt-test","output":[],"usage":{}}`))
+	}))
+	defer server.Close()
+
+	prior := messages.AI("answer")
+	prior.ID = "msg_1"
+	prior.ContentBlocks = []messages.ContentBlock{
+		messages.NonStandardContentBlock{Type: "reasoning", Value: map[string]any{"id": "rs_1", "summary": []any{}, "encrypted_content": "enc"}},
+		messages.NonStandardContentBlock{Type: "reasoning", Value: map[string]any{"id": "rs_2", "summary": []any{}}},
+		messages.NonStandardContentBlock{Type: "web_search_call", Value: map[string]any{"id": "ws_1"}},
+	}
+	model := NewChatModel(
+		modelconfig.WithBaseURL(server.URL),
+		modelconfig.WithModel("gpt-test"),
+	).WithStore(false)
+	if _, err := model.Invoke(t.Context(), []messages.Message{messages.Human("q"), prior}); err != nil {
+		t.Fatalf("invoke: %v", err)
+	}
+	input, _ := gotBody["input"].([]any)
+	var reasoningItems, searchItems, assistantIDs int
+	for _, raw := range input {
+		item, _ := raw.(map[string]any)
+		switch item["type"] {
+		case "reasoning":
+			reasoningItems++
+			if item["id"] != "rs_1" || item["encrypted_content"] != "enc" {
+				t.Fatalf("reasoning item = %#v", item)
+			}
+		case "web_search_call":
+			searchItems++
+		}
+		if item["role"] == "assistant" {
+			if _, has := item["id"]; has {
+				assistantIDs++
+			}
+		}
+	}
+	if reasoningItems != 1 || searchItems != 0 {
+		t.Fatalf("reasoning=%d search=%d, want only encrypted reasoning", reasoningItems, searchItems)
+	}
+	if assistantIDs != 0 {
+		t.Fatalf("store=false must not forward assistant item ids")
 	}
 }
