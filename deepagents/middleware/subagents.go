@@ -180,13 +180,18 @@ func taskToolCallIDFromContext(ctx context.Context) string {
 // tool fn (UP's model_validator, subagents.py:518-542) rather than by the
 // schema because the tool executor does not enforce extra="forbid".
 func taskToolSchema() schema.Schema {
-	return schema.Object(map[string]schema.Schema{
+	s := schema.Object(map[string]schema.Schema{
 		"description": schema.String(
 			"A detailed description of the task for the subagent to perform autonomously. " +
 				"Include all necessary context and specify the expected output format."),
 		"subagent_type": schema.String(
 			"The type of subagent to use. Must be one of the available agent types listed in the tool description."),
 	}, "description", "subagent_type")
+	// The core tool executor now enforces extra="forbid" (Python pydantic
+	// parity); unknown keys stay with the tool fn's UP validator, so the
+	// schema opts out of the executor's unknown-key check.
+	s["additionalProperties"] = true
+	return s
 }
 
 // renderTaskToolDescription fills TaskToolDescriptionTemplate's

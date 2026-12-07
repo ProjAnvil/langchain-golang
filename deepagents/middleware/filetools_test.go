@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -65,7 +66,10 @@ func invokeFileTool(t *testing.T, ctx context.Context, m *FilesystemMiddleware, 
 	tool := fileToolByName(t, m, name)
 	res, err := tool.Invoke(ctx, args)
 	if err != nil {
-		t.Fatalf("tool %s returned error %v; want (Result, nil) with error text in Content", name, err)
+		// The core schema validation layer rejects malformed calls before the
+		// tool body runs (Python pydantic parity); surface the error text the
+		// way the tool node's default conversion would.
+		return coretools.Result{Content: "Error: " + err.Error()}
 	}
 	return res
 }
@@ -875,6 +879,47 @@ func TestNewFilesystemMiddlewareValidatesPermissionRules(t *testing.T) {
 			rule:    backends.PermissionRule{Operations: []string{"read"}, Paths: []string{"/a\\..\\b"}},
 			wantErr: "Permission path must not contain '..': '/a\\..\\b'",
 		},
+		// Mode, operations and path checks added in 0.7.44 (#8078).
+		{
+			name:    "invalid mode is rejected",
+			rule:    backends.PermissionRule{Operations: []string{"read"}, Paths: []string{"/docs/**"}, Mode: "Deny"},
+			wantErr: "Permission mode must be 'allow', 'deny', or 'interrupt': 'Deny'",
+		},
+		{
+			name:    "unknown mode is rejected",
+			rule:    backends.PermissionRule{Operations: []string{"read"}, Paths: []string{"/docs/**"}, Mode: "block"},
+			wantErr: "Permission mode must be 'allow', 'deny', or 'interrupt': 'block'",
+		},
+		{
+			name:    "empty operations is rejected",
+			rule:    backends.PermissionRule{Operations: []string{}, Paths: []string{"/docs/**"}, Mode: backends.PermissionDeny},
+			wantErr: "Permission operations must not be empty",
+		},
+		{
+			name:    "nil operations is rejected",
+			rule:    backends.PermissionRule{Paths: []string{"/docs/**"}, Mode: backends.PermissionDeny},
+			wantErr: "Permission operations must not be empty",
+		},
+		{
+			name:    "unknown operation is rejected",
+			rule:    backends.PermissionRule{Operations: []string{"ls"}, Paths: []string{"/docs/**"}, Mode: backends.PermissionDeny},
+			wantErr: "Permission operation must be 'read' or 'write': 'ls'",
+		},
+		{
+			name:    "mixed valid and invalid operations is rejected",
+			rule:    backends.PermissionRule{Operations: []string{"read", "ls"}, Paths: []string{"/docs/**"}, Mode: backends.PermissionDeny},
+			wantErr: "Permission operation must be 'read' or 'write': 'ls'",
+		},
+		{
+			name:    "empty operation string is rejected",
+			rule:    backends.PermissionRule{Operations: []string{"write", ""}, Paths: []string{"/docs/**"}, Mode: backends.PermissionDeny},
+			wantErr: "Permission operation must be 'read' or 'write': ''",
+		},
+		{
+			name:    "zero-value mode means the upstream default allow",
+			rule:    backends.PermissionRule{Operations: []string{"read", "write"}, Paths: []string{"/docs/**"}},
+			wantErr: "",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1089,12 +1134,15 @@ func TestRequiredPathArgs(t *testing.T) {
 		args map[string]any
 		want string
 	}{
-		{"ls missing path", "ls", nil, "Error: path is required"},
+		// Missing-required calls are rejected by the core schema validation
+		// layer before the tool body runs (Python pydantic parity); empty
+		// strings still reach the tool's own guard.
+		{"ls missing path", "ls", nil, `Error: invalid tool arguments: missing required field "path"`},
 		{"ls empty path", "ls", map[string]any{"path": ""}, "Error: path is required"},
-		{"read_file missing file_path", "read_file", nil, "Error: file_path is required"},
+		{"read_file missing file_path", "read_file", nil, `Error: invalid tool arguments: missing required field "file_path"`},
 		{"read_file empty file_path", "read_file", map[string]any{"file_path": ""}, "Error: file_path is required"},
-		{"write_file missing file_path", "write_file", map[string]any{"content": "x"}, "Error: file_path is required"},
-		{"edit_file missing file_path", "edit_file", map[string]any{"old_string": "a", "new_string": "b"}, "Error: file_path is required"},
+		{"write_file missing file_path", "write_file", map[string]any{"content": "x"}, `Error: invalid tool arguments: missing required field "file_path"`},
+		{"edit_file missing file_path", "edit_file", map[string]any{"old_string": "a", "new_string": "b"}, `Error: invalid tool arguments: missing required field "file_path"`},
 		{"delete empty file_path", "delete", map[string]any{"file_path": ""}, "Error: file_path is required"},
 	}
 	for _, tt := range tests {
@@ -1166,4 +1214,138 @@ func TestGrepToolMaxCountValidation(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestReadFileToolDefaultLimit1000 mirrors the 0.7.44 change that raised
+// DEFAULT_READ_LIMIT from 100 to 1000 lines (#8081). A 1200-line file read
+// without an explicit limit returns exactly the first 1000 lines.
+func TestReadFileToolDefaultLimit1000(t *testing.T) {
+	seed := map[string]backends.FileMeta{"/big.txt": meta(strings.Repeat("x\n", 1200))}
+	m := mustNewFilesystemMiddleware(t, backends.NewStateBackend())
+
+	t.Run("omitted limit reads 1000 lines", func(t *testing.T) {
+		res := invokeFileTool(t, stateCtx(seed), m, "read_file", map[string]any{"file_path": "/big.txt"})
+		const header = "@@ lines 1-1000 of 1200 | next offset 1000 @@\n"
+		if !strings.HasPrefix(res.Content, header) {
+			t.Fatalf("header = %q; want %q", strings.SplitN(res.Content, "\n", 2)[0], strings.TrimSuffix(header, "\n"))
+		}
+		body := strings.TrimPrefix(res.Content, header)
+		if got := len(strings.Split(body, "\n")); got != 1000 {
+			t.Errorf("returned %d lines, want 1000", got)
+		}
+	})
+
+	t.Run("explicit limit still paginates", func(t *testing.T) {
+		res := invokeFileTool(t, stateCtx(seed), m, "read_file", map[string]any{"file_path": "/big.txt", "limit": 7})
+		if !strings.HasPrefix(res.Content, "@@ lines 1-7 of 1200 | next offset 7 @@\n") {
+			t.Fatalf("header = %q; want the 7-line window header", strings.SplitN(res.Content, "\n", 2)[0])
+		}
+	})
+}
+
+// TestToolDescriptionsUpstreamParity pins the two description edits from
+// 0.7.41/0.7.44: the read_file default window is 1000 lines (#8081) and
+// edit_file no longer claims that unread files cause an error (#7823).
+func TestToolDescriptionsUpstreamParity(t *testing.T) {
+	if fsDefaultReadLimit != 1000 {
+		t.Errorf("fsDefaultReadLimit = %d, want 1000", fsDefaultReadLimit)
+	}
+	if !strings.Contains(readFileToolDescription, "up to 1000 lines") {
+		t.Errorf("readFileToolDescription does not state the 1000-line default")
+	}
+	if strings.Contains(readFileToolDescription, "up to 100 lines") {
+		t.Errorf("readFileToolDescription still states the old 100-line default")
+	}
+	if !strings.Contains(editFileToolDescription, "- You must read the file before editing.\n") {
+		t.Errorf("editFileToolDescription lost the read-before-edit instruction")
+	}
+	if strings.Contains(editFileToolDescription, "this tool errors otherwise") {
+		t.Errorf("editFileToolDescription still makes the incorrect error claim")
+	}
+}
+
+// TestHiddenPathPermissionTools mirrors TestHiddenPathPermissions in
+// deepagents/tests/unit_tests/test_permissions.py (#8066) at the tool layer.
+// With DOTGLOB permission matching, a wildcard deny rule gates hidden paths
+// for writes, reads, edits, deletes and search-result post-filters.
+func TestHiddenPathPermissionTools(t *testing.T) {
+	denyAll := backends.PermissionRule{
+		Operations: []string{"read", "write"},
+		Paths:      []string{"/**"},
+		Mode:       backends.PermissionDeny,
+	}
+	seed := map[string]backends.FileMeta{
+		"/.env":       meta("TOKEN=secret"),
+		"/normal.txt": meta("TOKEN=public"),
+		"/.config":    meta("old"),
+	}
+
+	t.Run("write_file denied for hidden path", func(t *testing.T) {
+		m := mustNewFilesystemMiddleware(t, backends.NewStateBackend(), denyAll)
+		res := invokeFileTool(t, stateCtx(seed), m, "write_file",
+			map[string]any{"file_path": "/.hidden.txt", "content": "x"})
+		if want := "Error: permission denied for write on /.hidden.txt"; res.Content != want {
+			t.Fatalf("Content = %q, want %q", res.Content, want)
+		}
+	})
+
+	t.Run("read_file denied for hidden path", func(t *testing.T) {
+		m := mustNewFilesystemMiddleware(t, backends.NewStateBackend(), denyAll)
+		res := invokeFileTool(t, stateCtx(seed), m, "read_file",
+			map[string]any{"file_path": "/.env"})
+		if want := "Error: permission denied for read on /.env"; res.Content != want {
+			t.Fatalf("Content = %q, want %q", res.Content, want)
+		}
+		if strings.Contains(res.Content, "TOKEN=secret") {
+			t.Fatal("denied read leaked file content")
+		}
+	})
+
+	t.Run("edit_file denied for hidden path", func(t *testing.T) {
+		m := mustNewFilesystemMiddleware(t, backends.NewStateBackend(), denyAll)
+		res := invokeFileTool(t, stateCtx(seed), m, "edit_file",
+			map[string]any{"file_path": "/.config", "old_string": "old", "new_string": "new"})
+		if want := "Error: permission denied for write on /.config"; res.Content != want {
+			t.Fatalf("Content = %q, want %q", res.Content, want)
+		}
+	})
+
+	t.Run("delete denied for hidden path", func(t *testing.T) {
+		m := mustNewFilesystemMiddleware(t, backends.NewStateBackend(), denyAll)
+		res := invokeFileTool(t, stateCtx(seed), m, "delete",
+			map[string]any{"file_path": "/.env"})
+		if want := "Error: permission denied for write on /.env (matches deny rule(s): /**)"; res.Content != want {
+			t.Fatalf("Content = %q, want %q", res.Content, want)
+		}
+	})
+
+	t.Run("grep results drop hidden files under a denied directory", func(t *testing.T) {
+		denySecrets := backends.PermissionRule{
+			Operations: []string{"read"},
+			Paths:      []string{"/secrets/**"},
+			Mode:       backends.PermissionDeny,
+		}
+		files := map[string]backends.FileMeta{
+			"/secrets/.env":        meta("TOKEN=abc"),
+			"/workspace/notes.txt": meta("TOKEN=public"),
+		}
+		m := mustNewFilesystemMiddleware(t, backends.NewStateBackend(), denySecrets)
+		res := invokeFileTool(t, stateCtx(files), m, "grep",
+			map[string]any{"pattern": "TOKEN", "path": "/", "output_mode": "content"})
+		if want := "/workspace/notes.txt:\n  1: TOKEN=public"; res.Content != want {
+			t.Fatalf("Content = %q, want %q", res.Content, want)
+		}
+	})
+
+	t.Run("delete deny pattern matches hidden sibling", func(t *testing.T) {
+		denyData := backends.PermissionRule{
+			Operations: []string{"write"},
+			Paths:      []string{"/data/*"},
+			Mode:       backends.PermissionDeny,
+		}
+		m := mustNewFilesystemMiddleware(t, backends.NewStateBackend(), denyData)
+		if patterns := m.deleteDenyPatterns("/data/.hidden"); len(patterns) != 1 || patterns[0] != "/data/*" {
+			t.Fatalf("deleteDenyPatterns(/data/.hidden) = %v, want [/data/*]", patterns)
+		}
+	})
 }
