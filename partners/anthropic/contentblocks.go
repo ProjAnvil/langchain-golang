@@ -47,6 +47,20 @@ func formatContentBlock(block messages.ContentBlock) (contentBlock, error) {
 	m := messages.BlockToMap(block)
 	cacheControl, _ := m["cache_control"].(map[string]any)
 	switch blockType, _ := m["type"].(string); blockType {
+	case "tool_call":
+		// A replayed ToolCallBlock is the same call as a ToolCalls entry;
+		// convert it to the wire tool_use shape here (with its input) so the
+		// pair-up in messageToAnthropicContent can dedupe instead of the old
+		// double-send: a passthrough type:"tool_call" without input plus a
+		// synthesized tool_use.
+		id, _ := m["id"].(string)
+		name, _ := m["name"].(string)
+		input, _ := m["args"].(map[string]any)
+		out := contentBlock{Type: "tool_use", ID: id, Name: name, Input: input}
+		if caller, ok := m["caller"].(map[string]any); ok {
+			out.Caller = caller
+		}
+		return out, nil
 	case "image":
 		source, err := imageSource(m)
 		if err != nil {

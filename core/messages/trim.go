@@ -200,7 +200,8 @@ func TrimMessages(msgs []Message, opts TrimMessagesOptions) ([]Message, error) {
 
 	out := append([]Message(nil), msgs...)
 
-	// end_on: drop everything after the last occurrence of an end_on role.
+	// end_on: pop until the last matching message; when nothing matches the
+	// result is empty (utils.py:2164-2170 pops through the whole list).
 	if len(opts.EndOn) > 0 {
 		last := -1
 		for i, m := range out {
@@ -208,9 +209,7 @@ func TrimMessages(msgs []Message, opts TrimMessagesOptions) ([]Message, error) {
 				last = i
 			}
 		}
-		if last >= 0 {
-			out = out[:last+1]
-		}
+		out = out[:last+1]
 	}
 
 	if strategy == TrimStrategyFirst {
@@ -228,9 +227,22 @@ func TrimMessages(msgs []Message, opts TrimMessagesOptions) ([]Message, error) {
 		hasSystem = true
 		out = out[1:]
 	}
-	for len(out) > 0 && counter(out) > opts.MaxTokens {
+	// The system message's tokens come out of the budget first
+	// (utils.py:2181-2185: remaining = max(0, max_tokens - system_tokens)),
+	// then the newest messages are kept within what is left.
+	budget := opts.MaxTokens
+	if hasSystem {
+		systemTokens := counter([]Message{system})
+		budget -= systemTokens
+		if budget < 0 {
+			budget = 0
+		}
+	}
+	for len(out) > 0 && counter(out) > budget {
 		out = out[1:]
 	}
+	// start_on: keep from the first matching message on; when nothing
+	// matches the result is empty (utils.py:2139-2146's pop-until-match).
 	if len(opts.StartOn) > 0 {
 		first := -1
 		for i, m := range out {
@@ -239,7 +251,9 @@ func TrimMessages(msgs []Message, opts TrimMessagesOptions) ([]Message, error) {
 				break
 			}
 		}
-		if first >= 0 {
+		if first < 0 {
+			out = nil
+		} else {
 			out = out[first:]
 		}
 	}

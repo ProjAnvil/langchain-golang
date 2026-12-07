@@ -85,6 +85,38 @@ func GetNotificationMetadata(message Message) *NotificationMetadata {
 // first value is replaced by the incoming one; for lc_data leaves, the
 // first value wins. Both arguments are clones owned by the caller, so
 // values may be moved between them.
+// notificationKwargsOnly projects a kwargs map down to its notification keys.
+func notificationKwargsOnly(kwargs map[string]any) map[string]any {
+	if kwargs == nil {
+		return nil
+	}
+	out := map[string]any{}
+	if v, ok := kwargs["lc_source"]; ok {
+		out["lc_source"] = v
+	}
+	if v, ok := kwargs["lc_data"]; ok {
+		out["lc_data"] = v
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// stripNotificationKwargs removes the notification keys from a kwargs map.
+func stripNotificationKwargs(kwargs map[string]any) map[string]any {
+	if kwargs == nil {
+		return nil
+	}
+	out := maps.Clone(kwargs)
+	delete(out, "lc_source")
+	delete(out, "lc_data")
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func mergeNotificationKwargs(last *Message, current Message) {
 	if len(current.AdditionalKwargs) == 0 {
 		return

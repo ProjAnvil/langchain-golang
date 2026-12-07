@@ -219,6 +219,7 @@ var validEffortLevels = []string{"max", "xhigh", "high", "medium", "low"}
 const (
 	opus5Prefix    = "claude-opus-5"
 	fable5Prefix   = "claude-fable-5"
+	mythos52Prefix = "claude-mythos-5-2"
 	sonnet55Prefix = "claude-sonnet-5-5"
 )
 
@@ -286,6 +287,7 @@ func (m ChatModel) assertValidModelConfiguration() error {
 		resolvedEffort = m.reasoningEffort
 	}
 	fableOrSonnet55 := strings.HasPrefix(m.config.Model, fable5Prefix) ||
+		strings.HasPrefix(m.config.Model, mythos52Prefix) ||
 		strings.HasPrefix(m.config.Model, sonnet55Prefix)
 	if fableOrSonnet55 {
 		// Python resolves per-request kwargs over the constructor fields
@@ -768,8 +770,21 @@ func (m ChatModel) buildRequest(input []messages.Message) (requestPayload, error
 	if len(outputConfig) > 0 {
 		payload.OutputConfig = outputConfig
 	}
-	if payload.Thinking != nil {
-		applyThinkingConstraints(&payload)
+	// Python pops temperature/top_k/top_p for fable/mythos models
+	// regardless of thinking (ANT chat_models.py:2254-2259); thinking itself
+	// never rewrites sampling values.
+	if strings.HasPrefix(m.config.Model, fable5Prefix) ||
+		strings.HasPrefix(m.config.Model, mythos52Prefix) {
+		payload.Temperature = nil
+		payload.TopP = nil
+		payload.TopK = nil
+	}
+	if payload.Thinking != nil && m.toolChoice != nil {
+		// Python drops a forced tool_choice (any/tool) when thinking is
+		// enabled (ANT chat_models.py:3166-3184); "auto" stays.
+		if t, _ := m.toolChoice["type"].(string); t == "any" || t == "tool" {
+			m.toolChoice = nil
+		}
 	}
 	if m.toolChoice != nil {
 		payload.ToolChoice = m.toolChoice
@@ -1358,13 +1373,39 @@ func messageToAnthropicContent(message messages.Message) ([]contentBlock, error)
 		content = append(content, contentBlock{Type: "text", Text: message.Content})
 	}
 	if len(message.ContentBlocks) > 0 {
+		// Python drops reasoning blocks from foreign providers
+		// (chat_models.py:801-806): replaying another provider's thinking
+		// block to the Anthropic API is a guaranteed 400.
+		provider, _ := message.ResponseMetadata["model_provider"].(string)
+		if provider != "" && provider != "anthropic" {
+			filtered := make([]messages.ContentBlock, 0, len(message.ContentBlocks))
+			for _, block := range message.ContentBlocks {
+				if _, isReasoning := block.(messages.ReasoningBlock); isReasoning {
+					continue
+				}
+				filtered = append(filtered, block)
+			}
+			message.ContentBlocks = filtered
+		}
 		blocks, err := formatContentBlocks(message.ContentBlocks)
 		if err != nil {
 			return nil, err
 		}
 		content = append(content, blocks...)
 	}
+	// ToolCalls only fill calls no content block already carries (Python
+	// dedupes tool_use blocks against tool_calls, chat_models.py:816-856,
+	// 1010-1038) — otherwise a message holding both sends every call twice.
+	carried := map[string]bool{}
+	for _, block := range content {
+		if block.Type == "tool_use" && block.ID != "" {
+			carried[block.ID] = true
+		}
+	}
 	for _, call := range message.ToolCalls {
+		if carried[call.ID] {
+			continue
+		}
 		content = append(content, contentBlock{
 			Type:  "tool_use",
 			ID:    call.ID,
@@ -1403,13 +1444,6 @@ func toolResultContent(message messages.Message) ([]contentBlock, error) {
 	}
 	result.Content = blocks
 	return []contentBlock{result}, nil
-}
-
-func applyThinkingConstraints(payload *requestPayload) {
-	temperature := 1.0
-	payload.Temperature = &temperature
-	payload.TopP = nil
-	payload.TopK = nil
 }
 
 func emit(

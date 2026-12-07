@@ -107,10 +107,10 @@ func TestEffortDefaultsAdaptiveThinking(t *testing.T) {
 	}
 }
 
-func TestEffortAdaptiveThinkingEnforcesSamplingConstraints(t *testing.T) {
-	// Thinking present — including the effort-injected default — forces
-	// temperature 1 and drops top_p/top_k, matching the explicit WithThinking
-	// behavior (Anthropic rejects sampling params alongside thinking).
+func TestEffortAdaptiveThinkingKeepsSamplingValues(t *testing.T) {
+	// Python parity: thinking never rewrites sampling values — the payload
+	// carries the constructor values verbatim (ANT _get_request_payload has
+	// no forcing; only fable/mythos models pop sampling params).
 	var request map[string]any
 	model := NewChatModel(
 		modelconfig.WithBaseURL(newTestServer(t, &request).URL),
@@ -123,14 +123,36 @@ func TestEffortAdaptiveThinkingEnforcesSamplingConstraints(t *testing.T) {
 		t.Fatalf("invoke: %v", err)
 	}
 
-	if request["temperature"] != float64(1) {
-		t.Fatalf("temperature = %v, want 1", request["temperature"])
+	if request["temperature"] != 0.2 {
+		t.Fatalf("temperature = %v, want the constructor 0.2 (thinking never rewrites it)", request["temperature"])
 	}
-	if _, ok := request["top_p"]; ok {
-		t.Fatalf("top_p should be omitted with thinking: %+v", request)
+	if request["top_p"] != 0.75 || request["top_k"] != float64(64) {
+		t.Fatalf("sampling values must pass through with thinking: %+v", request)
 	}
-	if _, ok := request["top_k"]; ok {
-		t.Fatalf("top_k should be omitted with thinking: %+v", request)
+}
+
+// TestFableMythosPopSamplingParams locks Python's fable/mythos pop
+// (chat_models.py:2254-2259): temperature/top_k/top_p are dropped from the
+// payload for those models regardless of thinking.
+func TestFableMythosPopSamplingParams(t *testing.T) {
+	for _, model := range []string{"claude-fable-5-2", "claude-mythos-5-2-x"} {
+		// Non-default values are rejected by validation before the pop
+		// (Python raises at 2116-2118 and pops at 2254-2259); the default 1
+		// passes validation and then gets popped from the payload.
+		var request map[string]any
+		m := NewChatModel(
+			modelconfig.WithBaseURL(newTestServer(t, &request).URL),
+			modelconfig.WithModel(model),
+			modelconfig.WithTemperature(1),
+		)
+		if _, err := m.Invoke(t.Context(), []messages.Message{messages.Human("hi")}); err != nil {
+			t.Fatalf("%s invoke: %v", model, err)
+		}
+		for _, key := range []string{"temperature", "top_p", "top_k"} {
+			if _, ok := request[key]; ok {
+				t.Fatalf("%s: %s must be popped: %+v", model, key, request)
+			}
+		}
 	}
 }
 

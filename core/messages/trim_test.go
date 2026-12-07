@@ -45,20 +45,33 @@ func TestTrimMessagesFirstDropsNewest(t *testing.T) {
 }
 
 func TestTrimMessagesIncludeSystem(t *testing.T) {
+	// Python parity (utils.py:2181-2185, locked by test_trim_messages_
+	// last_30_include_system): the system message's tokens come out of the
+	// budget first, and the newest messages are kept within what is left.
 	msgs := []Message{
 		System("you are helpful"),
 		Human(strings.Repeat("a", 40)),
 		Human("recent"),
 	}
-	out, err := TrimMessages(msgs, TrimMessagesOptions{MaxTokens: 10, Strategy: TrimStrategyLast, IncludeSystem: true})
+	systemTokens := CountTokensApproximately([]Message{msgs[0]})
+	out, err := TrimMessages(msgs, TrimMessagesOptions{
+		MaxTokens: systemTokens + CountTokensApproximately([]Message{msgs[2]}),
+		Strategy:  TrimStrategyLast, IncludeSystem: true,
+	})
 	if err != nil {
 		t.Fatalf("TrimMessages: %v", err)
 	}
-	if len(out) != 2 {
-		t.Fatalf("len = %d, want 2 (system + recent)", len(out))
+	if len(out) != 2 || out[0].Role != RoleSystem || out[1].Content != "recent" {
+		t.Fatalf("trimmed = %#v, want system + the recent message", out)
 	}
-	if out[0].Role != RoleSystem || out[1].Content != "recent" {
-		t.Fatalf("trimmed = %#v", out)
+	// A budget that cannot fit the system message plus anything keeps only
+	// the system message.
+	tight, err := TrimMessages(msgs, TrimMessagesOptions{MaxTokens: 10, Strategy: TrimStrategyLast, IncludeSystem: true})
+	if err != nil {
+		t.Fatalf("TrimMessages: %v", err)
+	}
+	if len(tight) != 1 || tight[0].Role != RoleSystem {
+		t.Fatalf("tight budget trimmed = %#v, want only the system message", tight)
 	}
 }
 

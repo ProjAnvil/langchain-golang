@@ -473,9 +473,13 @@ type FilterOptions struct {
 	ExcludeNames []string
 	IncludeIDs   []string
 	ExcludeIDs   []string
-	// ExcludeToolCalls, when true, removes tool_call content blocks from
-	// AIMessage content while keeping every non-tool-call block.
-	ExcludeToolCalls bool
+	// ExcludeToolCalls, when true, drops AIMessages that carry tool calls
+	// and every ToolMessage entirely (Python filter_messages
+	// exclude_tool_calls=True, utils.py:1009-1013); when it holds a list of
+	// tool-call ids, only matching calls/blocks are removed — AI messages
+	// emptied by the removal and ToolMessages answering a listed id are
+	// dropped too (utils.py:1016-1045).
+	ExcludeToolCalls any
 }
 
 // Filter returns messages matching include/exclude criteria.
@@ -491,34 +495,55 @@ func Filter(values []Message, opts FilterOptions) []Message {
 		if !containsStringOrEmpty(opts.IncludeIDs, message.ID) || slices.Contains(opts.ExcludeIDs, message.ID) {
 			continue
 		}
-		cloned := Clone(message)
-		if opts.ExcludeToolCalls {
-			cloned = excludeToolCallBlocks(cloned)
+		switch mode := opts.ExcludeToolCalls.(type) {
+		case bool:
+			if mode && ((message.Role == RoleAI && len(message.ToolCalls) > 0) || message.Role == RoleTool) {
+				continue
+			}
+		case []string:
+			if message.Role == RoleAI && len(message.ToolCalls) > 0 {
+				keptCalls := make([]ToolCall, 0, len(message.ToolCalls))
+				for _, call := range message.ToolCalls {
+					if !slices.Contains(mode, call.ID) {
+						keptCalls = append(keptCalls, call)
+					}
+				}
+				if len(keptCalls) == 0 {
+					continue
+				}
+				message.ToolCalls = keptCalls
+				message = pruneToolCallBlocks(message, mode)
+			}
+			if message.Role == RoleTool && slices.Contains(mode, message.ToolCallID) {
+				continue
+			}
 		}
+		cloned := Clone(message)
 		out = append(out, cloned)
 	}
 	return out
 }
 
-// excludeToolCallBlocks removes tool_call content blocks from an AIMessage's
-// ContentBlocks, keeping every other block. Non-AI messages are returned
-// unchanged. It mirrors the content-block pruning Python's
-// filter_messages(..., exclude_tool_calls=True) performs, applied at the
-// content-block level for the Go port (which stores tool calls both as legacy
-// ToolCalls and as tool_call content blocks).
-func excludeToolCallBlocks(message Message) Message {
-	if message.Role != RoleAI || len(message.ContentBlocks) == 0 {
-		return message
-	}
+// pruneToolCallBlocks removes tool_call content blocks matching the excluded
+// ids (the content-block counterpart of the id-list tool-call filter,
+// utils.py:1016-1045).
+func pruneToolCallBlocks(message Message, excluded []string) Message {
 	kept := make([]ContentBlock, 0, len(message.ContentBlocks))
 	for _, block := range message.ContentBlocks {
 		if block.BlockType() == "tool_call" {
-			continue
+			if m := BlockToMap(block); slices.Contains(excluded, stringValueOf(m["id"])) {
+				continue
+			}
 		}
 		kept = append(kept, block)
 	}
 	message.ContentBlocks = kept
 	return message
+}
+
+func stringValueOf(v any) string {
+	s, _ := v.(string)
+	return s
 }
 
 // MergeRuns merges consecutive messages with the same role and name. Tool
@@ -535,6 +560,17 @@ func MergeRuns(values []Message) []Message {
 		last.Content = mergeText(last.Content, current.Content)
 		last.ContentBlocks = append(last.ContentBlocks, cloneBlocks(current.ContentBlocks)...)
 		last.ToolCalls = append(last.ToolCalls, cloneToolCalls(current.ToolCalls)...)
+		last.InvalidToolCalls = append(last.InvalidToolCalls, cloneInvalidToolCalls(current.InvalidToolCalls)...)
+		// Python's merge_message_runs folds through chunk addition
+		// (utils.py:1164-1184): additional_kwargs merge via merge_dicts and
+		// usage_metadata sums via add_usage (ai.py:689-693); the incoming
+		// response_metadata is cleared. The notification keys keep their
+		// dedicated merger (mergeNotificationKwargs) so they merge exactly
+		// once.
+		kwargs := MergeDicts(stripNotificationKwargs(last.AdditionalKwargs), stripNotificationKwargs(current.AdditionalKwargs))
+		last.AdditionalKwargs = MergeDicts(kwargs, notificationKwargsOnly(last.AdditionalKwargs))
+		last.UsageMetadata = AddUsage(last.UsageMetadata, current.UsageMetadata)
+		last.ResponseMetadata = nil
 		mergeNotificationKwargs(last, current)
 	}
 	return out

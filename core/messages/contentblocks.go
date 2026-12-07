@@ -776,11 +776,56 @@ func parseTextBlock(m map[string]any) TextBlock {
 	b.Text, _ = m["text"].(string)
 	b.ID, _ = m["id"].(string)
 	b.Index = m["index"]
-	if anns, ok := m["annotations"].([]Annotation); ok {
-		b.Annotations = anns
-	}
+	b.Annotations = parseAnnotations(m["annotations"])
 	b.Extras = extractExtras(m, "type", "text", "id", "index", "annotations")
 	return b
+}
+
+// parseAnnotations decodes both typed slices (round-trips) and []any of
+// dicts (JSON input) into the Annotation union — a JSON-decoded map always
+// yields []any, and the old type assertion silently dropped every
+// annotation from JSON-sourced messages.
+func parseAnnotations(v any) []Annotation {
+	switch typed := v.(type) {
+	case []Annotation:
+		return typed
+	case []any:
+		out := make([]Annotation, 0, len(typed))
+		for _, entry := range typed {
+			dict, ok := entry.(map[string]any)
+			if !ok {
+				out = append(out, NonStandardAnnotation{Value: map[string]any{"value": entry}})
+				continue
+			}
+			annType, _ := dict["type"].(string)
+			if annType == "citation" {
+				citation := Citation{Type: "citation"}
+				citation.ID, _ = dict["id"].(string)
+				citation.URL, _ = dict["url"].(string)
+				citation.Title, _ = dict["title"].(string)
+				if n, ok := dict["start_index"].(float64); ok {
+					i := int(n)
+					citation.StartIndex = &i
+				}
+				if n, ok := dict["end_index"].(float64); ok {
+					i := int(n)
+					citation.EndIndex = &i
+				}
+				citation.CitedText, _ = dict["cited_text"].(string)
+				out = append(out, citation)
+				continue
+			}
+			clone := maps.Clone(dict)
+			if clone == nil {
+				clone = map[string]any{}
+			}
+			out = append(out, NonStandardAnnotation{Value: clone})
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	return nil
 }
 
 func parseImageBlock(m map[string]any) ImageBlock {

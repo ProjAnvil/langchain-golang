@@ -209,7 +209,9 @@ func TestParityTopPTopKRequestParams(t *testing.T) {
 	}
 }
 
-func TestParityThinkingEnforcesSamplingConstraints(t *testing.T) {
+func TestParityThinkingKeepsSamplingValues(t *testing.T) {
+	// Python parity: thinking never rewrites sampling values (ANT
+	// _get_request_payload has no forcing).
 	var request map[string]any
 	server := newTestServer(t, &request)
 	defer server.Close()
@@ -225,14 +227,11 @@ func TestParityThinkingEnforcesSamplingConstraints(t *testing.T) {
 		t.Fatalf("invoke: %v", err)
 	}
 
-	if request["temperature"] != float64(1) {
-		t.Fatalf("temperature: %v", request["temperature"])
+	if request["temperature"] != 0.2 {
+		t.Fatalf("temperature: %v (thinking must not rewrite it)", request["temperature"])
 	}
-	if _, ok := request["top_p"]; ok {
-		t.Fatalf("top_p should be omitted with thinking: %+v", request)
-	}
-	if _, ok := request["top_k"]; ok {
-		t.Fatalf("top_k should be omitted with thinking: %+v", request)
+	if request["top_p"] != 0.75 || request["top_k"] != float64(64) {
+		t.Fatalf("sampling values must pass through: %+v", request)
 	}
 }
 
@@ -576,5 +575,93 @@ func TestParityBetaHeaders(t *testing.T) {
 	}
 	if betaHeader != "interleaved-thinking-2025-05-14,prompt-caching-2024-07-31" {
 		t.Fatalf("anthropic-beta header: %q", betaHeader)
+	}
+}
+
+// TestToolUseBlocksDedupeAgainstToolCalls locks Python's replay rule
+// (chat_models.py:816-856, 1010-1038): a message carrying BOTH a tool-call
+// content block and the equivalent ToolCalls entry sends the call exactly
+// once, as a wire tool_use WITH its input — the old path double-sent it (a
+// passthrough type:"tool_call" without input plus a synthesized tool_use).
+func TestToolUseBlocksDedupeAgainstToolCalls(t *testing.T) {
+	var request map[string]any
+	server := newTestServer(t, &request)
+	defer server.Close()
+
+	ai := messages.AI("checking")
+	ai.ContentBlocks = []messages.ContentBlock{messages.ToolCallBlock{
+		ID:   "toolu_1",
+		Name: "search",
+		Args: map[string]any{"q": "go"},
+	}}
+	ai.ToolCalls = []messages.ToolCall{{ID: "toolu_1", Name: "search", Args: map[string]any{"q": "go"}}}
+
+	model := NewChatModel(modelconfig.WithBaseURL(server.URL), modelconfig.WithModel("m"))
+	if _, err := model.Invoke(t.Context(), []messages.Message{messages.Human("hi"), ai, messages.Tool("toolu_1", "ok")}); err != nil {
+		t.Fatalf("invoke: %v", err)
+	}
+	msgs, _ := request["messages"].([]any)
+	var toolUse int
+	for _, raw := range msgs {
+		m, _ := raw.(map[string]any)
+		blocks, _ := m["content"].([]any)
+		for _, b := range blocks {
+			block, _ := b.(map[string]any)
+			if block["type"] == "tool_use" {
+				toolUse++
+				if block["id"] != "toolu_1" || block["name"] != "search" {
+					t.Fatalf("tool_use block: %#v", block)
+				}
+				input, _ := block["input"].(map[string]any)
+				if input["q"] != "go" {
+					t.Fatalf("tool_use input missing: %#v", block)
+				}
+			}
+			if block["type"] == "tool_call" {
+				t.Fatalf("passthrough tool_call block must not reach the wire: %#v", block)
+			}
+		}
+	}
+	if toolUse != 1 {
+		t.Fatalf("tool_use blocks = %d, want exactly 1", toolUse)
+	}
+}
+
+// TestForeignReasoningBlocksDropped locks Python's provider gate
+// (chat_models.py:801-806): reasoning blocks from a foreign provider are
+// dropped instead of replayed as thinking (foreign signatures are a
+// guaranteed 400); anthropic-origin reasoning still replays.
+func TestForeignReasoningBlocksDropped(t *testing.T) {
+	var request map[string]any
+	server := newTestServer(t, &request)
+	defer server.Close()
+
+	foreign := messages.AI("hi")
+	foreign.ContentBlocks = []messages.ContentBlock{messages.ReasoningBlock{Reasoning: "thought", Extras: map[string]any{"signature": "sig_x"}}}
+	foreign.ResponseMetadata = map[string]any{"model_provider": "openai"}
+	native := messages.AI("hi")
+	native.ContentBlocks = []messages.ContentBlock{messages.ReasoningBlock{Reasoning: "thought", Extras: map[string]any{"signature": "sig_a"}}}
+
+	model := NewChatModel(modelconfig.WithBaseURL(server.URL), modelconfig.WithModel("m"))
+	if _, err := model.Invoke(t.Context(), []messages.Message{messages.Human("q"), foreign, messages.Human("q2"), native}); err != nil {
+		t.Fatalf("invoke: %v", err)
+	}
+	msgs, _ := request["messages"].([]any)
+	var thinking int
+	for _, raw := range msgs {
+		m, _ := raw.(map[string]any)
+		blocks, _ := m["content"].([]any)
+		for _, b := range blocks {
+			block, _ := b.(map[string]any)
+			if block["type"] == "thinking" {
+				thinking++
+				if block["signature"] != "sig_a" {
+					t.Fatalf("foreign thinking must be dropped, got %#v", block)
+				}
+			}
+		}
+	}
+	if thinking != 1 {
+		t.Fatalf("thinking blocks = %d, want only the anthropic-native one", thinking)
 	}
 }

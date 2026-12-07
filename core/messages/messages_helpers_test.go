@@ -145,3 +145,31 @@ func TestPreferMessageChunkIDRanks(t *testing.T) {
 		t.Fatalf("empty current adopts candidate: %q", got)
 	}
 }
+
+// TestParseTextBlockAnnotationsFromJSON locks the JSON-path fix: annotations
+// decoded from JSON arrive as []any of dicts and used to be silently dropped
+// by a []Annotation type assertion; they now parse into the Annotation union.
+func TestParseTextBlockAnnotationsFromJSON(t *testing.T) {
+	block := ParseContentBlock(map[string]any{
+		"type": "text", "text": "see docs",
+		"annotations": []any{
+			map[string]any{"type": "citation", "cited_text": "doc", "url": "https://x"},
+			map[string]any{"type": "custom", "k": 1},
+		},
+	})
+	text, ok := block.(TextBlock)
+	if !ok {
+		t.Fatalf("block = %#v", block)
+	}
+	if len(text.Annotations) != 2 {
+		t.Fatalf("annotations = %#v", text.Annotations)
+	}
+	cit, ok := text.Annotations[0].(Citation)
+	if !ok || cit.CitedText != "doc" || cit.URL != "https://x" {
+		t.Fatalf("citation = %#v", text.Annotations[0])
+	}
+	ns, ok := text.Annotations[1].(NonStandardAnnotation)
+	if !ok || ns.Value["k"] != 1 {
+		t.Fatalf("non-standard = %#v", text.Annotations[1])
+	}
+}

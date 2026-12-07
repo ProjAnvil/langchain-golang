@@ -17,38 +17,51 @@ func TestRemoveMessageSentinel(t *testing.T) {
 }
 
 func TestFilterExcludeToolCalls(t *testing.T) {
+	// Python semantics (utils.py:1009-1013): exclude_tool_calls=True drops
+	// AIMessages that carry tool calls and every ToolMessage entirely.
 	ai := AI("").WithContentBlocks([]ContentBlock{
 		TextBlock{Text: "intro"},
 		ToolCallBlock{ID: "call_1", Name: "search", Args: map[string]any{"q": "x"}},
-		TextBlock{Text: "outro"},
 	})
+	ai.ToolCalls = []ToolCall{{ID: "call_1", Name: "search"}}
 
-	got := Filter([]Message{ai}, FilterOptions{ExcludeToolCalls: true})
-	if len(got) != 1 {
-		t.Fatalf("Filter() returned %d messages, want 1", len(got))
-	}
-	blocks := got[0].ContentBlocks
-	if len(blocks) != 2 {
-		t.Fatalf("Filter() returned %d content blocks, want 2 (tool_call pruned)", len(blocks))
-	}
-	if blocks[0].BlockType() != "text" || blocks[1].BlockType() != "text" {
-		t.Fatalf("Filter() kept non-text blocks after tool-call pruning: %#v", blocks)
+	got := Filter([]Message{ai, Tool("call_1", "ok")}, FilterOptions{ExcludeToolCalls: true})
+	if len(got) != 0 {
+		t.Fatalf("Filter() returned %d messages, want 0 (AI-with-calls and ToolMessages dropped)", len(got))
 	}
 
-	// Tool-call pruning applies only to AIMessages.
-	human := Human("hi").WithContentBlocks([]ContentBlock{
-		TextBlock{Text: "hi"},
-		ToolCallBlock{ID: "call_2", Name: "search"},
-	})
-	gotHuman := Filter([]Message{human}, FilterOptions{ExcludeToolCalls: true})
-	if len(gotHuman[0].ContentBlocks) != 2 {
-		t.Fatalf("Filter() pruned tool-call blocks from non-AI message: %#v", gotHuman[0].ContentBlocks)
+	// The id-list mode (utils.py:1016-1045) removes only matching calls and
+	// their blocks; an AI message emptied by the removal drops entirely, and
+	// the ToolMessage answering a listed id drops too. Unlisted siblings
+	// survive.
+	mixed := AI("partial")
+	mixed.ToolCalls = []ToolCall{
+		{ID: "keep_1", Name: "keep"},
+		{ID: "drop_1", Name: "drop"},
+	}
+	gotList := Filter([]Message{mixed, Tool("keep_1", "r1"), Tool("drop_1", "r2")},
+		FilterOptions{ExcludeToolCalls: []string{"drop_1"}})
+	if len(gotList) != 2 {
+		t.Fatalf("Filter() id-list returned %d messages, want 2: %+v", len(gotList), gotList)
+	}
+	if len(gotList[0].ToolCalls) != 1 || gotList[0].ToolCalls[0].ID != "keep_1" {
+		t.Fatalf("unlisted call must survive: %+v", gotList[0].ToolCalls)
+	}
+	if gotList[1].ToolCallID != "keep_1" {
+		t.Fatalf("unlisted ToolMessage must survive: %+v", gotList[1])
 	}
 
-	// Without the flag, tool-call blocks are preserved.
-	gotAll := Filter([]Message{ai}, FilterOptions{})
-	if len(gotAll[0].ContentBlocks) != 3 {
-		t.Fatalf("Filter() with ExcludeToolCalls=false returned %d blocks, want 3", len(gotAll[0].ContentBlocks))
+	allDropped := AI("")
+	allDropped.ToolCalls = []ToolCall{{ID: "drop_2", Name: "drop"}}
+	gotAll := Filter([]Message{allDropped}, FilterOptions{ExcludeToolCalls: []string{"drop_2"}})
+	if len(gotAll) != 0 {
+		t.Fatalf("AI message emptied by id-list removal must drop: %+v", gotAll)
+	}
+
+	// Without the flag nothing changes.
+	gotNone := Filter([]Message{mixed}, FilterOptions{})
+	if len(gotNone[0].ToolCalls) != 2 {
+		t.Fatalf("no-flag Filter must keep all calls: %+v", gotNone[0].ToolCalls)
 	}
 }
 
