@@ -3,6 +3,7 @@ package openai
 import (
 	"context"
 	"encoding/json"
+	"regexp"
 
 	"github.com/projanvil/langchain-golang/core/messages"
 	"github.com/projanvil/langchain-golang/core/schema"
@@ -69,6 +70,9 @@ type chatFunctionSpec struct {
 	Name        string        `json:"name"`
 	Description string        `json:"description,omitempty"`
 	Parameters  schema.Schema `json:"parameters,omitempty"`
+	// Strict is emitted only when a bound response_format forces it
+	// (base.py:2653-2658).
+	Strict *bool `json:"strict,omitempty"`
 }
 
 type chatMessage struct {
@@ -275,6 +279,9 @@ type chatCompletionsMessage struct {
 }
 
 func (m ChatModel) buildChatCompletionsRequest(input []messages.Message) (chatCompletionsRequest, error) {
+	// Python rewrites system messages to the developer role for o-series
+	// models (base.py:3960-3963).
+	oSeries, _ := regexp.MatchString(`^o\d`, m.config.Model)
 	payload := chatCompletionsRequest{
 		Model:    m.config.Model,
 		Messages: make([]chatMessage, 0, len(input)),
@@ -336,6 +343,9 @@ func (m ChatModel) buildChatCompletionsRequest(input []messages.Message) (chatCo
 		switch message.Role {
 		case messages.RoleSystem:
 			cm.Role = "system"
+			if oSeries {
+				cm.Role = "developer"
+			}
 		case messages.RoleHuman:
 			cm.Role = "user"
 			// Structured content blocks become Chat Completions content
@@ -385,14 +395,21 @@ func (m ChatModel) buildChatCompletionsRequest(input []messages.Message) (chatCo
 		payload.Messages = append(payload.Messages, cm)
 	}
 
+	// Binding a response_format forces strict=True on every Chat Completions
+	// tool spec (base.py:2653-2658).
+	forcedStrict := m.structuredOutput != nil || m.responseFormat != nil
 	for _, tool := range m.boundTools {
+		spec := chatFunctionSpec{
+			Name:        tool.Name(),
+			Description: tool.Description(),
+			Parameters:  tool.ArgsSchema(),
+		}
+		if forcedStrict {
+			spec.Strict = ptr(true)
+		}
 		payload.Tools = append(payload.Tools, chatToolDef{
-			Type: "function",
-			Function: chatFunctionSpec{
-				Name:        tool.Name(),
-				Description: tool.Description(),
-				Parameters:  tool.ArgsSchema(),
-			},
+			Type:     "function",
+			Function: spec,
 		})
 	}
 	if len(payload.Tools) == 0 {

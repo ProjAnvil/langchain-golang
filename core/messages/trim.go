@@ -201,23 +201,30 @@ func TrimMessages(msgs []Message, opts TrimMessagesOptions) ([]Message, error) {
 	out := append([]Message(nil), msgs...)
 
 	// end_on: pop until the last matching message; when nothing matches the
-	// result is empty (utils.py:2164-2170 pops through the whole list).
-	if len(opts.EndOn) > 0 {
+	// result is empty (utils.py:2164-2170 pops through the whole list). For
+	// strategy=first Python applies end_on AFTER the token cut
+	// (utils.py:2139-2146), so a matching message beyond the budget never
+	// extends the result.
+	applyEndOn := func(list []Message) []Message {
+		if len(opts.EndOn) == 0 {
+			return list
+		}
 		last := -1
-		for i, m := range out {
+		for i, m := range list {
 			if slices.Contains(opts.EndOn, m.Role) {
 				last = i
 			}
 		}
-		out = out[:last+1]
+		return list[:last+1]
 	}
 
 	if strategy == TrimStrategyFirst {
 		for len(out) > 0 && counter(out) > opts.MaxTokens {
 			out = out[:len(out)-1]
 		}
-		return out, nil
+		return applyEndOn(out), nil
 	}
+	out = applyEndOn(out)
 
 	// strategy == last
 	var system Message

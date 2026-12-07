@@ -36,6 +36,9 @@ type ChatModel struct {
 	parallelToolCalls  *bool
 	responseFormat     map[string]any
 	streamChunkTimeout time.Duration
+	// verbosity mirrors Python ChatOpenAI(verbosity=...) (base.py:1036):
+	// it rides on text.verbosity for the Responses API.
+	verbosity string
 	// streamUsage mirrors Python's stream_usage (base.py:936): nil defers to
 	// the default resolution in shouldStreamUsage; WithStreamUsage pins it.
 	streamUsage *bool
@@ -336,6 +339,15 @@ func (m ChatModel) WithStreamChunkTimeout(d time.Duration) ChatModel {
 	return next
 }
 
+// WithVerbosity returns a copy of the model with the verbosity field set,
+// mirroring Python ChatOpenAI(verbosity=...): the value rides on
+// text.verbosity for the Responses API (base.py:4966-4971).
+func (m ChatModel) WithVerbosity(v string) ChatModel {
+	next := m
+	next.verbosity = v
+	return next
+}
+
 // WithStreamUsage returns a copy of the model with stream_usage pinned,
 // mirroring Python ChatOpenAI(stream_usage=...): when true the Chat
 // Completions stream sends stream_options.include_usage; when false it never
@@ -495,11 +507,14 @@ func (m ChatModel) buildRequest(input []messages.Message) (requestPayload, error
 				Type:   "json_schema",
 				Name:   m.structuredOutput.Name,
 				Schema: m.structuredOutput.Schema,
-				Strict: m.structuredOutput.Strict,
+				Strict: ptr(m.structuredOutput.Strict),
 			},
+			Verbosity: m.verbosity,
 		}
 	} else if m.responseFormat != nil {
-		payload.Text = &textConfig{Format: toResponseFormat(m.responseFormat)}
+		payload.Text = &textConfig{Format: toResponseFormat(m.responseFormat), Verbosity: m.verbosity}
+	} else if m.verbosity != "" {
+		payload.Text = &textConfig{Verbosity: m.verbosity}
 	}
 	if m.toolChoice != nil {
 		payload.ToolChoice = responsesToolChoice(m.toolChoice.value)
@@ -583,9 +598,10 @@ func (m ChatModel) buildRequest(input []messages.Message) (requestPayload, error
 				// empty assistant text item, mirroring Python's block
 				// pass-through; a plain-text one becomes a typed message item
 				// carrying an output_text part with empty annotations
-				// (base.py:5305-5318). The item carries no id: provider ids
-				// never ride here and lc_ ones are dropped upstream.
-				payload.Input = append(payload.Input, inputItem{
+				// (base.py:5305-5318). A provider-issued id rides on the item;
+				// lc_-prefixed auto ids never forward — the API rejects them
+				// (base.py:5241-5249).
+				item := inputItem{
 					Type: "message",
 					Role: "assistant",
 					Content: []any{map[string]any{
@@ -593,7 +609,11 @@ func (m ChatModel) buildRequest(input []messages.Message) (requestPayload, error
 						"text":        message.Content,
 						"annotations": []any{},
 					}},
-				})
+				}
+				if message.ID != "" && !strings.HasPrefix(message.ID, messages.AutoIDPrefix) {
+					item.ID = message.ID
+				}
+				payload.Input = append(payload.Input, item)
 			}
 			// Replay custom_tool_call blocks as Responses input items
 			// (chat_models/base.py:4661-4677).
@@ -732,17 +752,27 @@ type toolSpec struct {
 	Description string         `json:"description,omitempty"`
 	Parameters  schema.Schema  `json:"parameters,omitempty"`
 	Format      map[string]any `json:"format,omitempty"`
+	// Strict rides a tool spec when a bound response_format forces it
+	// (base.py:2653-2658: binding response_format on Chat Completions sets
+	// strict=True on every tool).
+	Strict *bool `json:"strict,omitempty"`
 }
 
 type textConfig struct {
 	Format responseFormat `json:"format"`
+	// Verbosity mirrors Python's verbosity constructor field, which lands on
+	// text.verbosity on the Responses path (base.py:4966-4971).
+	Verbosity string `json:"verbosity,omitempty"`
 }
 
 type responseFormat struct {
 	Type   string        `json:"type"`
 	Name   string        `json:"name,omitempty"`
 	Schema schema.Schema `json:"schema,omitempty"`
-	Strict bool          `json:"strict,omitzero"`
+	// Strict is a pointer so an explicit strict:false serializes — Python
+	// defaults response_format strict to False and sends it (base.py:4539-
+	// 4543, test__convert_to_openai_response_format).
+	Strict *bool `json:"strict,omitzero"`
 }
 
 // payloadSource identifies the wire API a responsePayload came from.
@@ -1076,3 +1106,6 @@ func stringFrom(m map[string]any, key string) string {
 func cloneMetadata(metadata map[string]any) map[string]any {
 	return providerutil.CloneMetadata(metadata)
 }
+
+// ptr returns a pointer to v.
+func ptr[T any](v T) *T { return &v }

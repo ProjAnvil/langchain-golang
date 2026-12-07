@@ -43,7 +43,9 @@ func toResponseFormat(raw map[string]any) responseFormat {
 		if sch, ok := src["schema"].(map[string]any); ok {
 			out.Schema = schema.Schema(sch)
 		}
-		out.Strict, _ = src["strict"].(bool)
+		if strict, ok := src["strict"].(bool); ok {
+			out.Strict = &strict
+		}
 		return out
 	default:
 		typ, _ := raw["type"].(string)

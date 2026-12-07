@@ -423,7 +423,7 @@ func TestChatModelStructuredOutputRequest(t *testing.T) {
 	if got.Text.Format.Name != "person" {
 		t.Fatalf("format name: got %q", got.Text.Format.Name)
 	}
-	if !got.Text.Format.Strict {
+	if got.Text.Format.Strict == nil || !*got.Text.Format.Strict {
 		t.Fatal("expected strict schema")
 	}
 	if got.Text.Format.Schema["type"] != "object" {
@@ -482,7 +482,7 @@ func TestChatModelTypedStructuredOutput(t *testing.T) {
 	}
 	if got.Text.Format.Type != "json_schema" ||
 		got.Text.Format.Name != "person" ||
-		!got.Text.Format.Strict {
+		got.Text.Format.Strict == nil || !*got.Text.Format.Strict {
 		t.Fatalf("format: %+v", got.Text.Format)
 	}
 	if response.Name != "Ada" || response.Age != 37 {
@@ -1054,7 +1054,7 @@ func TestChatModelInvokeStructured(t *testing.T) {
 		t.Fatalf("format name (must derive from schema \"title\"): got %q want %q",
 			got.Text.Format.Name, "answer_schema")
 	}
-	if !got.Text.Format.Strict {
+	if got.Text.Format.Strict == nil || !*got.Text.Format.Strict {
 		t.Fatal("expected strict=true")
 	}
 	// Compare the schema as JSON because the request round-trips through JSON
