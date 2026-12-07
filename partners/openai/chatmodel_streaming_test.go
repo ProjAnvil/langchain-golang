@@ -612,8 +612,10 @@ func TestChatCompletionsRequestSamplingParamsAndToolCalls(t *testing.T) {
 	if gotBody["temperature"] != 0.7 {
 		t.Fatalf("temperature = %v, want 0.7", gotBody["temperature"])
 	}
-	if gotBody["max_tokens"] != float64(64) {
-		t.Fatalf("max_tokens = %v, want 64", gotBody["max_tokens"])
+	// Python parity: the Chat Completions wire key is max_completion_tokens
+	// (base.py:3941-3942).
+	if gotBody["max_completion_tokens"] != float64(64) {
+		t.Fatalf("max_completion_tokens = %v, want 64", gotBody["max_completion_tokens"])
 	}
 	msgs, ok := gotBody["messages"].([]any)
 	if !ok || len(msgs) != 3 {

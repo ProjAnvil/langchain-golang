@@ -15,8 +15,8 @@ func TestCreateAgentRepairsInvalidToolCalls(t *testing.T) {
 	model := &sequenceModel{responses: []messages.Message{
 		{
 			Role: messages.RoleAI,
-			InvalidToolCalls: []messages.ToolCall{
-				{ID: "bad_1", Name: "search", Args: map[string]any{"q": "unclosed"}},
+			InvalidToolCalls: []messages.InvalidToolCall{
+				{ID: "bad_1", Name: "search", Args: `{"q": "unclosed"`},
 			},
 		},
 		messages.AI("let me retry properly"),
@@ -63,9 +63,9 @@ func TestCreateAgentSkipsUnanswerableAndAnsweredInvalidCalls(t *testing.T) {
 	model := &sequenceModel{responses: []messages.Message{
 		{
 			Role: messages.RoleAI,
-			InvalidToolCalls: []messages.ToolCall{
+			InvalidToolCalls: []messages.InvalidToolCall{
 				{Name: "ghost"}, // no ID: not answerable
-				{ID: "bad_2", Name: "search", Args: nil},
+				{ID: "bad_2", Name: "search"},
 			},
 		},
 		messages.AI("final"),

@@ -1038,10 +1038,10 @@ func TestStreamEventsFallbackToolCalls(t *testing.T) {
 		Name: "search",
 		Args: map[string]any{"q": "go"},
 	}}
-	chunk.InvalidToolCalls = []messages.ToolCall{{
+	chunk.InvalidToolCalls = []messages.InvalidToolCall{{
 		ID:   "call_2",
 		Name: "broken",
-		Args: map[string]any{"raw": `{"q":`},
+		Args: `{"q":`,
 	}}
 	model := NewFakeChatModel(WithStreamChunks(chunk))
 

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/projanvil/langchain-golang/core/documents"
@@ -202,7 +203,51 @@ func (t Func) Invoke(ctx context.Context, input map[string]any) (Result, error) 
 	if t.fn == nil {
 		return Result{}, fmt.Errorf("tool function is required")
 	}
+	if err := ValidateCallArgs(t.argsSchema, input); err != nil {
+		return Result{}, err
+	}
 	return t.fn(ctx, input)
+}
+
+// ValidateCallArgs checks a model-supplied argument map against the tool's
+// schema the way Python's pydantic validation does before the function runs
+// (base.py:779-907, extra="forbid" at 254-261): unknown keys and missing
+// required keys are errors, so a malformed call surfaces as an error
+// ToolMessage that guides the model to retry, instead of silently executing
+// the tool with wrong or absent data. An empty schema (no object shape)
+// validates nothing.
+func ValidateCallArgs(argsSchema schema.Schema, input map[string]any) error {
+	if argsSchema == nil || argsSchema["type"] != "object" {
+		return nil
+	}
+	properties, _ := argsSchema["properties"].(map[string]any)
+	if properties == nil {
+		return nil
+	}
+	var problems []string
+	// A schema declaring additionalProperties: true hands unknown-key
+	// checking to the tool itself (Python's extra="allow" tools run their own
+	// model_validator — e.g. deepagents' task tool with its UP per-key
+	// message).
+	if allow, _ := argsSchema["additionalProperties"].(bool); !allow {
+		for name := range input {
+			if _, known := properties[name]; !known {
+				problems = append(problems, fmt.Sprintf("unexpected field %q", name))
+			}
+		}
+	}
+	if required, ok := argsSchema["required"].([]string); ok {
+		for _, name := range required {
+			if _, present := input[name]; !present {
+				problems = append(problems, fmt.Sprintf("missing required field %q", name))
+			}
+		}
+	}
+	if len(problems) > 0 {
+		sort.Strings(problems)
+		return fmt.Errorf("invalid tool arguments: %s", strings.Join(problems, "; "))
+	}
+	return nil
 }
 
 // WithReturnDirect returns a copy of the Func flagged return-direct,

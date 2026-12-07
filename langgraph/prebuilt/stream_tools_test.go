@@ -18,7 +18,7 @@ import (
 // test_emit_output_delta_produces_delta_events in
 // libs/langgraph/tests/test_tool_stream_handler.py (#9778/#9779).
 func TestToolsStreamModeEvents(t *testing.T) {
-	echo, err := tools.NewFunc("echo", "echo", schema.Object(nil),
+	echo, err := tools.NewFunc("echo", "echo", schema.Object(map[string]schema.Schema{"text": schema.String("")}),
 		func(ctx context.Context, args map[string]any) (tools.Result, error) {
 			if err := tools.EmitOutputDelta(ctx, "tc1", "a"); err != nil {
 				return tools.Result{}, err

@@ -717,7 +717,10 @@ func (s *messageStream) contentBlockStop(ctx context.Context, index int) (messag
 		if invalid {
 			raw := block.arguments
 			call.Args = map[string]any{"raw": raw}
-			s.output.InvalidToolCalls = append(s.output.InvalidToolCalls, messages.ToolCall{ID: block.id, Name: block.name})
+			s.output.InvalidToolCalls = append(s.output.InvalidToolCalls, messages.InvalidToolCall{
+				ID: block.id, Name: block.name, Args: raw,
+				Err: "Failed to parse tool call arguments as JSON",
+			})
 			s.output.ContentBlocks = append(s.output.ContentBlocks, messages.NonStandardContentBlock{
 				Type:  "invalid_tool_call",
 				Value: map[string]any{"id": block.id, "name": block.name, "args": raw},

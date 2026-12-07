@@ -8,7 +8,7 @@ import (
 )
 
 func TestV1ToolsExportCore(t *testing.T) {
-	tool, err := NewFunc("echo", "", schema.Object(nil), func(ctx context.Context, input map[string]any) (Result, error) {
+	tool, err := NewFunc("echo", "", schema.Object(map[string]schema.Schema{"x": schema.String("")}), func(ctx context.Context, input map[string]any) (Result, error) {
 		return Result{Content: input["x"].(string)}, nil
 	})
 	if err != nil {

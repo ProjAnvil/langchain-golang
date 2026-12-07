@@ -128,7 +128,7 @@ func TestPIIMiddlewareAfterModelBlockErrorOnInvalidToolCallArgs(t *testing.T) {
 		t.Fatalf("new pii middleware: %v", err)
 	}
 	ai := messages.AI("")
-	ai.InvalidToolCalls = []messages.ToolCall{{ID: "1", Name: "send", Args: map[string]any{"to": "user@example.com"}}}
+	ai.InvalidToolCalls = []messages.InvalidToolCall{{ID: "1", Name: "send", Args: `{"to": "user@example.com"}`}}
 	if _, err := middleware.AfterModel(t.Context(), map[string]any{"messages": []messages.Message{ai}}); err == nil {
 		t.Fatal("expected PIIDetectionError from invalid tool call args")
 	}

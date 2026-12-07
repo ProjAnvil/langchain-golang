@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
 	"strings"
 	"time"
 
@@ -494,13 +495,23 @@ func (m ChatModel) buildRequest(input []messages.Message) (requestPayload, error
 		payload.ParallelToolCalls = m.parallelToolCalls
 	}
 
-	var instructions []string
 	for _, message := range input {
 		switch message.Role {
 		case messages.RoleSystem:
-			if message.Content != "" {
-				instructions = append(instructions, message.Content)
+			// Python sends system/developer messages as regular input
+			// message items and never sets instructions (base.py:5321-5362,
+			// 5358-5361).
+			item := inputItem{Type: "message", Role: "system"}
+			if len(message.ContentBlocks) > 0 {
+				parts, err := responsesContentParts(message.ContentBlocks)
+				if err != nil {
+					return requestPayload{}, err
+				}
+				item.Content = parts
+			} else {
+				item.Content = message.Content
 			}
+			payload.Input = append(payload.Input, item)
 		case messages.RoleHuman:
 			// Structured content blocks (text/image/audio) become Responses
 			// input content parts; plain text stays a bare string so payloads
@@ -511,12 +522,14 @@ func (m ChatModel) buildRequest(input []messages.Message) (requestPayload, error
 					return requestPayload{}, err
 				}
 				payload.Input = append(payload.Input, inputItem{
+					Type:    "message",
 					Role:    "user",
 					Content: parts,
 				})
 				continue
 			}
 			payload.Input = append(payload.Input, inputItem{
+				Type:    "message",
 				Role:    "user",
 				Content: message.Content,
 			})
@@ -554,24 +567,55 @@ func (m ChatModel) buildRequest(input []messages.Message) (requestPayload, error
 				payload.Input = append(payload.Input, item)
 			} else if message.Content != "" {
 				// A blocks-only AI message (e.g. a bare custom_tool_call) emits no
-				// empty assistant text item, mirroring Python's block pass-through.
+				// empty assistant text item, mirroring Python's block
+				// pass-through; a plain-text one becomes a typed message item
+				// carrying an output_text part with empty annotations
+				// (base.py:5305-5318). The item carries no id: provider ids
+				// never ride here and lc_ ones are dropped upstream.
 				payload.Input = append(payload.Input, inputItem{
-					Role:    "assistant",
-					Content: message.Content,
+					Type: "message",
+					Role: "assistant",
+					Content: []any{map[string]any{
+						"type":        "output_text",
+						"text":        message.Content,
+						"annotations": []any{},
+					}},
 				})
 			}
 			// Replay custom_tool_call blocks as Responses input items
 			// (chat_models/base.py:4661-4677).
+			replayedCallIDs := map[string]bool{}
 			for _, block := range message.ContentBlocks {
 				if ns, ok := block.(messages.NonStandardContentBlock); ok && ns.Type == "custom_tool_call" {
+					callID := stringFrom(ns.Value, "call_id")
+					replayedCallIDs[callID] = true
 					payload.Input = append(payload.Input, inputItem{
 						Type:   "custom_tool_call",
 						ID:     stringFrom(ns.Value, "id"),
-						CallID: stringFrom(ns.Value, "call_id"),
+						CallID: callID,
 						Name:   stringFrom(ns.Value, "name"),
 						Input:  stringFrom(ns.Value, "input"),
 					})
 				}
+			}
+			// Replay the message's tool calls as function_call items, skipping
+			// any call already carried by a content block
+			// (base.py:5310-5324): without this, follow-up turns send no
+			// record of the assistant's calls and the API cannot answer them.
+			for _, call := range message.ToolCalls {
+				if replayedCallIDs[call.ID] {
+					continue
+				}
+				args, err := json.Marshal(call.Args)
+				if err != nil {
+					return requestPayload{}, fmt.Errorf("marshal tool call arguments for %q: %w", call.Name, err)
+				}
+				payload.Input = append(payload.Input, inputItem{
+					Type:      "function_call",
+					CallID:    call.ID,
+					Name:      call.Name,
+					Arguments: string(args),
+				})
 			}
 		case messages.RoleTool:
 			// A custom_tool_call_output block replaces the plain tool message
@@ -588,15 +632,17 @@ func (m ChatModel) buildRequest(input []messages.Message) (requestPayload, error
 				}
 			}
 			if !replayed {
+				// Python emits {"type":"function_call_output","output","call_id"}
+				// (base.py:5189-5197) — a role:"tool" item is not a valid
+				// Responses input shape and broke multi-turn tool
+				// conversations against the real API.
 				payload.Input = append(payload.Input, inputItem{
-					Role:    "tool",
-					Content: message.Content,
+					Type:   "function_call_output",
+					CallID: message.ToolCallID,
+					Output: message.Content,
 				})
 			}
 		}
-	}
-	if len(instructions) > 0 {
-		payload.Instructions = strings.Join(instructions, "\n")
 	}
 	for _, tool := range m.boundTools {
 		if custom, ok := tool.(CustomTool); ok {
@@ -623,7 +669,6 @@ func (m ChatModel) buildRequest(input []messages.Message) (requestPayload, error
 type requestPayload struct {
 	Model             string           `json:"model"`
 	Input             []inputItem      `json:"input"`
-	Instructions      string           `json:"instructions,omitempty"`
 	Temperature       *float64         `json:"temperature,omitempty"`
 	MaxOutputTokens   *int             `json:"max_output_tokens,omitempty"`
 	TopP              *float64         `json:"top_p,omitempty"`
@@ -646,15 +691,16 @@ type inputItem struct {
 	// Content is a bare string for plain messages or a []any of structured
 	// input content parts (input_text/input_image/input_audio) for
 	// multimodal human messages.
-	Role    string `json:"role,omitempty"`
-	Content any    `json:"content,omitempty"`
-	Type    string `json:"type,omitempty"`
-	ID      string `json:"id,omitempty"`
-	Phase   string `json:"phase,omitempty"`
-	CallID  string `json:"call_id,omitempty"`
-	Name    string `json:"name,omitempty"`
-	Input   string `json:"input,omitempty"`
-	Output  string `json:"output,omitempty"`
+	Role      string `json:"role,omitempty"`
+	Content   any    `json:"content,omitempty"`
+	Type      string `json:"type,omitempty"`
+	ID        string `json:"id,omitempty"`
+	Phase     string `json:"phase,omitempty"`
+	CallID    string `json:"call_id,omitempty"`
+	Name      string `json:"name,omitempty"`
+	Input     string `json:"input,omitempty"`
+	Output    string `json:"output,omitempty"`
+	Arguments string `json:"arguments,omitempty"`
 }
 
 type toolSpec struct {
@@ -676,6 +722,14 @@ type responseFormat struct {
 	Strict bool          `json:"strict,omitzero"`
 }
 
+// payloadSource identifies the wire API a responsePayload came from.
+type payloadSource string
+
+const (
+	payloadSourceResponses       payloadSource = "responses"
+	payloadSourceChatCompletions payloadSource = "chat_completions"
+)
+
 type responsePayload struct {
 	ID     string       `json:"id"`
 	Model  string       `json:"model"`
@@ -691,6 +745,16 @@ type responsePayload struct {
 	// FinishReason carries a Chat Completions finish_reason through the
 	// normalization in toResponsesPayload; Responses payloads never set it.
 	FinishReason string `json:"-"`
+	// Source marks which API produced the payload so toMessage can apply the
+	// per-API response_metadata key sets (CC llm_output, base.py:2231-2240;
+	// Responses allow-list, base.py:5409-5421).
+	Source payloadSource `json:"-"`
+	// SystemFingerprint/RawUsage/ChoiceLogprobs carry the CC-only llm_output
+	// keys through the shared toMessage path.
+	SystemFingerprint string         `json:"-"`
+	RawUsage          map[string]any `json:"-"`
+	ChoiceLogprobs    any            `json:"-"`
+
 	// Error carries a response.failed event's error object
 	// ({"code", "message"}), classified like an in-band error event
 	// (#41952).
@@ -763,11 +827,11 @@ type outputTokensDetails struct {
 func (r responsePayload) toMessage() messages.Message {
 	var parts []string
 	var toolCalls []messages.ToolCall
-	var invalidToolCalls []messages.ToolCall
+	var invalidToolCalls []messages.InvalidToolCall
 	var contentBlocks []messages.ContentBlock
 	var refusalText string
 	var refusalSeen bool
-	for _, output := range r.Output {
+	for i, output := range r.Output {
 		switch output.Type {
 		case "message":
 			if output.Role != "assistant" {
@@ -799,7 +863,12 @@ func (r responsePayload) toMessage() messages.Message {
 			if output.Arguments != "" {
 				var args map[string]any
 				if err := json.Unmarshal([]byte(output.Arguments), &args); err != nil {
-					invalidToolCalls = append(invalidToolCalls, toolCall)
+					// Python retains the raw args text and the parse error
+					// (make_invalid_tool_call, base.py:5490-5498).
+					invalidToolCalls = append(invalidToolCalls, messages.InvalidToolCall{
+						ID: toolCall.ID, Name: toolCall.Name, Args: output.Arguments,
+						Err: "Failed to parse tool call arguments as JSON",
+					})
 					continue
 				}
 				toolCall.Args = args
@@ -817,6 +886,18 @@ func (r responsePayload) toMessage() messages.Message {
 				Name: output.Name,
 				Args: map[string]any{"__arg1": output.Input},
 			})
+		default:
+			// Python appends every other output item's model_dump to the
+			// message content (base.py:5508-5524): reasoning items with
+			// encrypted_content/summary and every builtin-tool output
+			// (web_search_call, file_search_call, apply_patch_call, mcp_*, …)
+			// ride along whole instead of being dropped.
+			m := maps.Clone(output.Raw)
+			if m == nil {
+				m = map[string]any{"type": output.Type}
+			}
+			m["index"] = i
+			contentBlocks = append(contentBlocks, messages.ParseContentBlock(m))
 		}
 	}
 	message := messages.AI(strings.Join(parts, ""))
@@ -830,9 +911,46 @@ func (r responsePayload) toMessage() messages.Message {
 		}
 		message.AdditionalKwargs["refusal"] = refusalText
 	}
-	message.ResponseMetadata = map[string]any{
-		"model":          r.Model,
-		"model_provider": "openai",
+	// response_metadata mirrors each API's Python key set: Responses builds
+	// from the allow-list at base.py:5409-5421 (model, not "model_name" as a
+	// separate name key); Chat Completions builds the llm_output dict at
+	// base.py:2231-2240 (model_name, token_usage, system_fingerprint, id,
+	// service_tier) plus the choice's logprobs from generation_info
+	// (base.py:2217-2218) — never a "model" key.
+	if r.Source == payloadSourceChatCompletions {
+		message.ResponseMetadata = map[string]any{
+			"model_provider":     "openai",
+			"model_name":         r.Model,
+			"system_fingerprint": r.SystemFingerprint,
+		}
+		if r.RawUsage != nil {
+			message.ResponseMetadata["token_usage"] = r.RawUsage
+		}
+		if r.ID != "" {
+			message.ResponseMetadata["id"] = r.ID
+		}
+		if r.ServiceTier != "" {
+			message.ResponseMetadata["service_tier"] = r.ServiceTier
+		}
+		if r.ChoiceLogprobs != nil {
+			message.ResponseMetadata["logprobs"] = r.ChoiceLogprobs
+		}
+		// Python CC messages carry a run-derived (auto) id; the response id
+		// stays in metadata only (base.py:2237-2238) — restore the auto id
+		// the constructor minted.
+		message.ID = messages.NewAutoID()
+	} else {
+		message.ResponseMetadata = map[string]any{
+			"model":          r.Model,
+			"model_provider": "openai",
+			"model_name":     r.Model,
+		}
+		if r.ID != "" {
+			message.ResponseMetadata["id"] = r.ID
+		}
+		if r.ServiceTier != "" {
+			message.ResponseMetadata["service_tier"] = r.ServiceTier
+		}
 	}
 	// Shared finish fields (#41926): Responses payloads map their status,
 	// normalized Chat Completions payloads their finish_reason.

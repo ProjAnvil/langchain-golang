@@ -352,3 +352,61 @@ func TestCreateRetrieverToolDefaults(t *testing.T) {
 		t.Fatalf("Artifact should be nil without IncludeArtifact, got %v", got.Artifact)
 	}
 }
+
+// TestValidateCallArgsSemantics locks the pydantic-parity validation
+// (base.py:779-907, extra="forbid" at 254-261): unknown and missing required
+// keys are errors a tool node converts into a retry-guiding error
+// ToolMessage; a schema declaring additionalProperties: true hands
+// unknown-key checking to the tool itself (Python's extra="allow" tools with
+// their own model_validator).
+func TestValidateCallArgsSemantics(t *testing.T) {
+	s := schema.Object(map[string]schema.Schema{
+		"q":     schema.String(""),
+		"limit": schema.Integer(""),
+	}, "q", "limit")
+
+	if err := ValidateCallArgs(s, map[string]any{"q": "x", "limit": 3}); err != nil {
+		t.Fatalf("valid call rejected: %v", err)
+	}
+	if err := ValidateCallArgs(s, map[string]any{"q": "x"}); err == nil ||
+		!strings.Contains(err.Error(), `missing required field "limit"`) {
+		t.Fatalf("missing required: %v", err)
+	}
+	if err := ValidateCallArgs(s, map[string]any{"q": "x", "limit": 1, "extra": true}); err == nil ||
+		!strings.Contains(err.Error(), `unexpected field "extra"`) {
+		t.Fatalf("unknown field: %v", err)
+	}
+	// The allow hatch: tools owning their own unknown-key validation.
+	allow := schema.Object(map[string]schema.Schema{"q": schema.String("")}, "q")
+	allow["additionalProperties"] = true
+	if err := ValidateCallArgs(allow, map[string]any{"q": "x", "anything": 1}); err != nil {
+		t.Fatalf("allow schema must not reject unknown keys: %v", err)
+	}
+	// Non-object schemas validate nothing (Simple-style tools).
+	if err := ValidateCallArgs(schema.String(""), map[string]any{"a": 1}); err != nil {
+		t.Fatalf("non-object schema: %v", err)
+	}
+}
+
+// TestFuncInvokeRejectsMalformedCallArgs locks the dispatch-level behavior:
+// Func.Invoke validates before the fn runs, so a malformed model call
+// surfaces as an error the node converts (Python: ValidationError →
+// ToolInvocationError → error ToolMessage).
+func TestFuncInvokeRejectsMalformedCallArgs(t *testing.T) {
+	ran := false
+	tool, err := NewFunc("search", "search", schema.Object(
+		map[string]schema.Schema{"q": schema.String("")}, "q"),
+		func(context.Context, map[string]any) (Result, error) {
+			ran = true
+			return Result{Content: "ok"}, nil
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tool.Invoke(t.Context(), map[string]any{"bogus": 1}); err == nil {
+		t.Fatal("unknown field must error before the fn runs")
+	}
+	if ran {
+		t.Fatal("fn must not run on a rejected call")
+	}
+}

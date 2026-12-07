@@ -187,12 +187,17 @@ func (m *PIIMiddleware) redactAIMessage(message messages.Message) (messages.Mess
 		}
 	}
 	for i, call := range message.InvalidToolCalls {
-		args, argChanged, err := m.redactMapStrings(call.Args)
+		// InvalidToolCall.Args is the raw (unparseable) argument text, so
+		// redaction runs over the string itself.
+		if call.Args == "" {
+			continue
+		}
+		redacted, matches, err := m.rule.Apply(call.Args)
 		if err != nil {
 			return messages.Message{}, false, err
 		}
-		if argChanged {
-			message.InvalidToolCalls[i].Args = args
+		if len(matches) > 0 {
+			message.InvalidToolCalls[i].Args = redacted
 			changed = true
 		}
 	}

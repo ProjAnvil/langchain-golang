@@ -222,7 +222,7 @@ func (s *chatStream) planChunk(ctx context.Context, chunk chatResponse) {
 		s.pending = append(s.pending, func(ctx context.Context) (messages.Message, bool, error) {
 			chunk := messages.AI("")
 			chunk.ToolCalls = append([]messages.ToolCall(nil), calls...)
-			chunk.InvalidToolCalls = append([]messages.ToolCall(nil), invalid...)
+			chunk.InvalidToolCalls = append([]messages.InvalidToolCall(nil), invalid...)
 			for _, call := range calls {
 				index := s.nextToolIndex()
 				if err := s.emitToolCallFinish(ctx, index, call); err != nil {

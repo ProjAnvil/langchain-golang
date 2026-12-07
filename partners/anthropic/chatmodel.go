@@ -1253,15 +1253,33 @@ func (r messagePayload) toMessage() messages.Message {
 			if content.Text != "" {
 				textParts = append(textParts, content.Text)
 			}
-			blocks = append(blocks, messages.TextBlock{
-				Text: content.Text,
-			})
+			textBlock := messages.TextBlock{Text: content.Text}
+			// Python keeps a text block's citations on the block
+			// (chat_models.py raw SDK content; v1 turns them into
+			// annotations). They ride Extras here so they survive the typed
+			// block instead of being dropped.
+			if citations, ok := content.Raw["citations"].([]any); ok && len(citations) > 0 {
+				textBlock.Extras = map[string]any{"citations": citations}
+			}
+			blocks = append(blocks, textBlock)
 		case "tool_use":
-			blocks = append(blocks, messages.ToolCallBlock{
+			toolBlock := messages.ToolCallBlock{
 				ID:   content.ID,
 				Name: content.Name,
 				Args: content.Input,
-			})
+			}
+			// Provider extras on tool_use (caller, toolset_name) survive the
+			// same way (chat_models.py:2661-2706 forwards the raw block).
+			extras := map[string]any{}
+			for _, key := range []string{"caller", "toolset_name"} {
+				if v, ok := content.Raw[key]; ok {
+					extras[key] = v
+				}
+			}
+			if len(extras) > 0 {
+				toolBlock.Extras = extras
+			}
+			blocks = append(blocks, toolBlock)
 			toolCalls = append(toolCalls, messages.ToolCall{
 				ID:   content.ID,
 				Name: content.Name,
@@ -1285,9 +1303,14 @@ func (r messagePayload) toMessage() messages.Message {
 				Extras: extras,
 			})
 		default:
-			raw, _ := json.Marshal(content)
-			var m map[string]any
-			_ = json.Unmarshal(raw, &m)
+			// The typed struct's json:"-" Raw capture keeps provider keys the
+			// struct does not model; forwarding Raw (not a marshal round-trip
+			// of the typed fields, which strips them) mirrors Python's raw
+			// SDK block forwarding (chat_models.py:2661-2706).
+			m := maps.Clone(content.Raw)
+			if m == nil {
+				m = map[string]any{"type": content.Type}
+			}
 			blocks = append(blocks, messages.ParseContentBlock(m))
 		}
 	}

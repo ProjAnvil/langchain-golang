@@ -19,7 +19,14 @@ import (
 
 func funcTool(t *testing.T, name string, fn func(context.Context, map[string]any) (tools.Result, error)) tools.Tool {
 	t.Helper()
-	tool, err := tools.NewFunc(name, "", schema.Object(nil), fn)
+	// The double declares the common test fields its callers pass; under
+	// Python's pydantic validation an undeclared field is an error.
+	tool, err := tools.NewFunc(name, "", schema.Object(map[string]schema.Schema{
+		"tool_input": schema.String(""),
+		"input":      schema.String(""),
+		"x":          schema.String(""),
+		"note":       schema.String(""),
+	}), fn)
 	if err != nil {
 		t.Fatalf("NewFunc(%q) error = %v", name, err)
 	}

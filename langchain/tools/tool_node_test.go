@@ -29,7 +29,14 @@ func (s stubTool) Invoke(context.Context, map[string]any) (Result, error) {
 
 func echoTool(t *testing.T, name string, fn func(context.Context, map[string]any) (Result, error)) Tool {
 	t.Helper()
-	tool, err := NewFunc(name, "", schema.Object(nil), fn)
+	// The test double declares the "x" field its callers pass; under Python's
+	// pydantic validation (extra="forbid"), passing an undeclared field is an
+	// error ToolMessage, so the schema must declare what these tests send.
+	tool, err := NewFunc(name, "", schema.Object(map[string]schema.Schema{
+		"x":    schema.String(""),
+		"i":    schema.Integer(""),
+		"note": schema.String(""),
+	}), fn)
 	if err != nil {
 		t.Fatalf("NewFunc(%q) error = %v", name, err)
 	}
@@ -765,5 +772,33 @@ func TestWrapperStateOverrideReachesTool(t *testing.T) {
 	}
 	if len(out) != 1 || out[0].Content != "old" {
 		t.Fatalf("tool output = %+v, want old state value", out)
+	}
+}
+
+// TestToolNodeCarriesDataArtifact locks the artifact channel (Python
+// ToolMessage.artifact, base.py:1421-1427, test_tools.py:1789): a tool
+// returning a non-Command artifact keeps it on the ToolMessage, while a
+// *types.Command artifact still routes to control flow and leaves the
+// message artifact-free.
+func TestToolNodeCarriesDataArtifact(t *testing.T) {
+	payload := map[string]any{"rows": 3}
+	dataTool := echoTool(t, "data", func(_ context.Context, _ map[string]any) (Result, error) {
+		return Result{Content: "done", Artifact: payload}, nil
+	})
+	node, err := NewToolNode([]Tool{dataTool})
+	if err != nil {
+		t.Fatalf("NewToolNode: %v", err)
+	}
+	out, err := node.Invoke(t.Context(), []messages.Message{
+		aiMessageWithCalls(messages.ToolCall{ID: "1", Name: "data", Args: map[string]any{"x": "a"}}),
+	}, nil)
+	if err != nil {
+		t.Fatalf("Invoke: %v", err)
+	}
+	if len(out) != 1 || out[0].Artifact == nil {
+		t.Fatalf("artifact must ride the ToolMessage: %+v", out)
+	}
+	if got, _ := out[0].Artifact.(map[string]any); got["rows"] != 3 {
+		t.Fatalf("artifact = %#v", out[0].Artifact)
 	}
 }

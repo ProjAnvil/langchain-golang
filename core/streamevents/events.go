@@ -59,7 +59,7 @@ type ChatModelStream struct {
 
 	toolChunks       map[int]toolChunk
 	toolCalls        []messages.ToolCall
-	invalidToolCalls []messages.ToolCall
+	invalidToolCalls []messages.InvalidToolCall
 
 	output messages.Message
 	done   bool
@@ -152,8 +152,8 @@ func (s *ChatModelStream) ToolCalls() []messages.ToolCall {
 }
 
 // InvalidToolCalls returns finalized invalid client-side tool calls.
-func (s *ChatModelStream) InvalidToolCalls() []messages.ToolCall {
-	return cloneToolCalls(s.invalidToolCalls)
+func (s *ChatModelStream) InvalidToolCalls() []messages.InvalidToolCall {
+	return messages.CloneInvalidToolCalls(s.invalidToolCalls)
 }
 
 // Usage returns the UsageMetadata from the final assembled message.
@@ -276,7 +276,11 @@ func (s *ChatModelStream) finishBlock(index int, block messages.ContentBlock) {
 		s.blocks[index] = m
 	case "invalid_tool_call":
 		call := toolCallFromMap(m)
-		s.invalidToolCalls = append(s.invalidToolCalls, call)
+		rawArgs, _ := m["args"].(string)
+		s.invalidToolCalls = append(s.invalidToolCalls, messages.InvalidToolCall{
+			Name: call.Name, ID: call.ID, Args: rawArgs,
+			Err: "Failed to parse tool call arguments as JSON",
+		})
 		delete(s.toolChunks, index)
 		s.blocks[index] = m
 	default:
@@ -295,7 +299,7 @@ func (s *ChatModelStream) finish(output messages.Message) {
 	message.Content = s.Text()
 	message.ContentBlocks = s.orderedBlocks()
 	message.ToolCalls = cloneToolCalls(s.toolCalls)
-	message.InvalidToolCalls = cloneToolCalls(s.invalidToolCalls)
+	message.InvalidToolCalls = messages.CloneInvalidToolCalls(s.invalidToolCalls)
 	// The message-finish output carries the finish fields the provider set,
 	// with the provider-agnostic corrections applied (#41926): a refusal
 	// wins over any normalized reason, and a normalized stop with tool
@@ -360,7 +364,10 @@ func (s *ChatModelStream) sweepToolChunks() {
 		call := messages.ToolCall{ID: chunk.ID, Name: chunk.Name}
 		if chunk.Args != "" {
 			if err := json.Unmarshal([]byte(chunk.Args), &call.Args); err != nil {
-				s.invalidToolCalls = append(s.invalidToolCalls, call)
+				s.invalidToolCalls = append(s.invalidToolCalls, messages.InvalidToolCall{
+					Name: chunk.Name, ID: chunk.ID, Args: chunk.Args,
+					Err: "Failed to parse tool call arguments as JSON",
+				})
 				s.blocks[index] = map[string]any{
 					"type": "invalid_tool_call",
 					"id":   chunk.ID,
@@ -433,7 +440,7 @@ func cloneEvent(event Event) Event {
 func cloneMessage(message messages.Message) messages.Message {
 	message.ContentBlocks = cloneBlocks(message.ContentBlocks)
 	message.ToolCalls = cloneToolCalls(message.ToolCalls)
-	message.InvalidToolCalls = cloneToolCalls(message.InvalidToolCalls)
+	message.InvalidToolCalls = messages.CloneInvalidToolCalls(message.InvalidToolCalls)
 	message.ResponseMetadata = cloneMap(message.ResponseMetadata)
 	message.AdditionalKwargs = cloneMap(message.AdditionalKwargs)
 	message.ProviderNativeEvent = cloneMap(message.ProviderNativeEvent)

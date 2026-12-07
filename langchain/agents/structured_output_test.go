@@ -553,7 +553,7 @@ func TestOutputToolBindingToolIsInvocable(t *testing.T) {
 	}
 	// The structured-output tool is a parse target only: invoking it is a
 	// no-op that returns an empty result without error.
-	result, err := binding.Tool.Invoke(t.Context(), map[string]any{"temperature": 75})
+	result, err := binding.Tool.Invoke(t.Context(), map[string]any{"temperature": 75, "condition": "sunny"})
 	if err != nil {
 		t.Fatalf("tool invoke: %v", err)
 	}

@@ -22,7 +22,10 @@ import (
 // middleware chain, no structured output) — it demonstrates that the
 // langgraph port is sufficient to build one on top of.
 func TestAgentLoopWithRealToolNode(t *testing.T) {
-	addTool, err := tools.NewFunc("add", "adds two numbers", schema.Object(nil), func(_ context.Context, args map[string]any) (tools.Result, error) {
+	addTool, err := tools.NewFunc("add", "adds two numbers", schema.Object(map[string]schema.Schema{
+		"a": schema.Number(""),
+		"b": schema.Number(""),
+	}, "a", "b"), func(_ context.Context, args map[string]any) (tools.Result, error) {
 		a := args["a"].(float64)
 		b := args["b"].(float64)
 		return tools.Result{Content: strconv.FormatInt(int64(a+b), 10)}, nil

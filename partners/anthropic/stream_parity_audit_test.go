@@ -3,6 +3,8 @@ package anthropic
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -202,5 +204,54 @@ func TestStructuredTextChunksCarryBlocks(t *testing.T) {
 	}
 	if !blockChunk {
 		t.Fatal("structured text delta must stream as an indexed text block")
+	}
+}
+
+// TestNonStreamForwardsCitationsAndToolUseExtras ports the raw-forwarding
+// rules (chat_models.py:2661-2706): a text block's citations and a tool_use
+// block's provider extras (caller, toolset_name) survive the typed message,
+// and unknown block types forward whole instead of being stripped by a
+// marshal round-trip of the typed fields.
+func TestNonStreamForwardsCitationsAndToolUseExtras(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{
+			"id":"msg_1","type":"message","role":"assistant","model":"claude",
+			"content":[
+				{"type":"text","text":"see docs","citations":[{"type":"citation","cited_text":"doc"}]},
+				{"type":"tool_use","id":"toolu_1","name":"advisor","input":{"q":1},"caller":{"tool":"x"},"toolset_name":"ts"},
+				{"type":"server_tool_use","id":"srvu_1","name":"web_search","input":{"q":"go"},"provider_only_field":true}
+			],
+			"stop_reason":"end_turn",
+			"usage":{"input_tokens":1,"output_tokens":1}
+		}`))
+	}))
+	defer server.Close()
+
+	model := NewChatModel(modelconfig.WithBaseURL(server.URL), modelconfig.WithModel("claude"))
+	response, err := model.Invoke(t.Context(), []messages.Message{messages.Human("hi")})
+	if err != nil {
+		t.Fatalf("invoke: %v", err)
+	}
+	var sawCitations, sawExtras, sawRawForward bool
+	for _, block := range response.ContentBlocks {
+		switch b := block.(type) {
+		case messages.TextBlock:
+			if cits, ok := b.Extras["citations"].([]any); ok && len(cits) == 1 {
+				sawCitations = true
+			}
+		case messages.ToolCallBlock:
+			if b.Extras["toolset_name"] == "ts" {
+				sawExtras = true
+			}
+		}
+		if m := messages.BlockToMap(block); m["type"] == "server_tool_use" && m["provider_only_field"] == true {
+			sawRawForward = true
+		}
+	}
+	if !sawCitations || !sawExtras || !sawRawForward {
+		t.Fatalf("citations=%v extras=%v raw=%v in %+v", sawCitations, sawExtras, sawRawForward, response.ContentBlocks)
+	}
+	if len(response.ToolCalls) != 1 || response.ToolCalls[0].ID != "toolu_1" {
+		t.Fatalf("tool calls: %+v", response.ToolCalls)
 	}
 }

@@ -144,12 +144,12 @@ func stripDataURL(value string) string {
 // parseToolCalls converts Ollama response tool_calls into normalized tool calls.
 // Ollama tool-call arguments may be a JSON object, a JSON string, or a Python
 // literal; malformed arguments are recorded as invalid tool calls.
-func parseToolCalls(raw []chatResponseTool) ([]messages.ToolCall, []messages.ToolCall) {
+func parseToolCalls(raw []chatResponseTool) ([]messages.ToolCall, []messages.InvalidToolCall) {
 	if len(raw) == 0 {
 		return nil, nil
 	}
 	var toolCalls []messages.ToolCall
-	var invalidToolCalls []messages.ToolCall
+	var invalidToolCalls []messages.InvalidToolCall
 	for _, entry := range raw {
 		name := entry.Function.Name
 		args, ok := parseToolCallArguments(entry.Function.Arguments, name)
@@ -161,7 +161,18 @@ func parseToolCalls(raw []chatResponseTool) ([]messages.ToolCall, []messages.Too
 		if ok {
 			toolCalls = append(toolCalls, call)
 		} else {
-			invalidToolCalls = append(invalidToolCalls, call)
+			// Python InvalidToolCall keeps the raw argument text and the
+			// parse error for the model to correct (tool.py:336-369).
+			rawArgs := fmt.Sprint(entry.Function.Arguments)
+			if encoded, err := json.Marshal(entry.Function.Arguments); err == nil {
+				rawArgs = string(encoded)
+			}
+			invalidToolCalls = append(invalidToolCalls, messages.InvalidToolCall{
+				ID:   call.ID,
+				Name: name,
+				Args: rawArgs,
+				Err:  "Failed to parse tool call arguments as JSON",
+			})
 		}
 	}
 	return toolCalls, invalidToolCalls

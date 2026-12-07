@@ -139,7 +139,10 @@ func (s *chatCompletionsStream) aggregate() messages.Message {
 		if toolCall, ok := call.toToolCall(); ok {
 			out.ToolCalls = append(out.ToolCalls, toolCall)
 		} else {
-			out.InvalidToolCalls = append(out.InvalidToolCalls, messages.ToolCall{ID: call.ID, Name: call.Name})
+			out.InvalidToolCalls = append(out.InvalidToolCalls, messages.InvalidToolCall{
+				ID: call.ID, Name: call.Name, Args: call.Arguments,
+				Err: "Failed to parse tool call arguments as JSON",
+			})
 		}
 	}
 	return out

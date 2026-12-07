@@ -571,7 +571,7 @@ func cloneMessages(input []messages.Message) []messages.Message {
 		out[i] = msg
 		out[i].ContentBlocks = append([]messages.ContentBlock(nil), msg.ContentBlocks...)
 		out[i].ToolCalls = append([]messages.ToolCall(nil), msg.ToolCalls...)
-		out[i].InvalidToolCalls = append([]messages.ToolCall(nil), msg.InvalidToolCalls...)
+		out[i].InvalidToolCalls = append([]messages.InvalidToolCall(nil), msg.InvalidToolCalls...)
 		out[i].ResponseMetadata = cloneAnyMap(msg.ResponseMetadata)
 		out[i].AdditionalKwargs = cloneAnyMap(msg.AdditionalKwargs)
 		out[i].ProviderNativeEvent = cloneAnyMap(msg.ProviderNativeEvent)

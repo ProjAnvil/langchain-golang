@@ -1270,8 +1270,8 @@ func TestStreamChunkBridgeContentBlocks(t *testing.T) {
 		}},
 		{Role: messages.RoleAI, ContentBlocks: []messages.ContentBlock{
 			messages.NonStandardContentBlock{Type: "reasoning", Value: map[string]any{"reasoning": "thinking"}},
-		}, InvalidToolCalls: []messages.ToolCall{
-			{ID: "bad1", Name: "broken", Args: map[string]any{"raw": "{"}},
+		}, InvalidToolCalls: []messages.InvalidToolCall{
+			{ID: "bad1", Name: "broken", Args: "{"},
 		}},
 	}
 	model := &streamSequenceModel{

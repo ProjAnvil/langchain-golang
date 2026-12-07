@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/projanvil/langchain-golang/core/callbacks"
@@ -65,11 +66,16 @@ func TestChatModelInvokeResponsesAPI(t *testing.T) {
 	if got.Model != "gpt-test" {
 		t.Fatalf("model: got %q", got.Model)
 	}
-	if got.Instructions != "Be concise" {
-		t.Fatalf("instructions: got %q", got.Instructions)
-	}
-	if len(got.Input) != 1 || got.Input[0].Role != "user" || got.Input[0].Content != "Say hello" {
+	// Python parity: the system message rides as a typed message input item,
+	// never as instructions (base.py:5321-5362).
+	if len(got.Input) != 2 {
 		t.Fatalf("input: %+v", got.Input)
+	}
+	if got.Input[0].Type != "message" || got.Input[0].Role != "system" || got.Input[0].Content != "Be concise" {
+		t.Fatalf("system item: %+v", got.Input[0])
+	}
+	if got.Input[1].Role != "user" || got.Input[1].Content != "Say hello" || got.Input[1].Type != "message" {
+		t.Fatalf("user item: %+v", got.Input[1])
 	}
 	if got.Temperature == nil || *got.Temperature != 0.1 {
 		t.Fatalf("temperature: %v", got.Temperature)
@@ -122,18 +128,38 @@ func TestChatModelRequestMapping(t *testing.T) {
 		t.Fatalf("invoke: %v", err)
 	}
 
-	if got.Instructions != "first instruction\nsecond instruction" {
-		t.Fatalf("instructions: got %q", got.Instructions)
+	// Python parity: system messages ride as typed message input items in
+	// arrival order (base.py:5321-5362); the assistant text becomes an
+	// output_text part (5305-5318) and the tool result a function_call_output
+	// item (5189-5197).
+	if len(got.Input) != 5 {
+		t.Fatalf("input length: got %d want 5: %+v", len(got.Input), got.Input)
 	}
-	if len(got.Input) != 3 {
-		t.Fatalf("input length: got %d want 3: %+v", len(got.Input), got.Input)
+	if got.Input[0].Type != "message" || got.Input[0].Role != "system" || got.Input[0].Content != "first instruction" {
+		t.Fatalf("system[0]: %+v", got.Input[0])
 	}
-	wantRoles := []string{"user", "assistant", "tool"}
-	wantContent := []string{"hello", "hi", "tool result"}
-	for i := range wantRoles {
-		if got.Input[i].Role != wantRoles[i] || got.Input[i].Content != wantContent[i] {
-			t.Fatalf("input[%d]: got %+v want role=%q content=%q", i, got.Input[i], wantRoles[i], wantContent[i])
-		}
+	if got.Input[1].Type != "message" || got.Input[1].Role != "system" || got.Input[1].Content != "second instruction" {
+		t.Fatalf("system[1]: %+v", got.Input[1])
+	}
+	if got.Input[2].Type != "message" || got.Input[2].Role != "user" || got.Input[2].Content != "hello" {
+		t.Fatalf("user item: %+v", got.Input[2])
+	}
+	if got.Input[3].Type != "message" || got.Input[3].Role != "assistant" {
+		t.Fatalf("assistant item: %+v", got.Input[3])
+	}
+	parts, _ := got.Input[3].Content.([]any)
+	if len(parts) != 1 {
+		t.Fatalf("assistant content parts: %+v", got.Input[3].Content)
+	}
+	part, _ := parts[0].(map[string]any)
+	if part["type"] != "output_text" || part["text"] != "hi" {
+		t.Fatalf("assistant part: %+v", parts[0])
+	}
+	if _, has := part["annotations"]; !has {
+		t.Fatalf("assistant part must carry annotations: %+v", part)
+	}
+	if got.Input[4].Type != "function_call_output" || got.Input[4].CallID != "call_123" || got.Input[4].Output != "tool result" {
+		t.Fatalf("tool item: %+v", got.Input[4])
 	}
 }
 
@@ -1195,5 +1221,149 @@ func TestChatUsageToUsageMetadataFallbackSpellings(t *testing.T) {
 	}
 	if md.OutputTokenDetails == nil || md.OutputTokenDetails.Reasoning != 1 || md.OutputTokenDetails.Audio != 6 {
 		t.Fatalf("output details: %+v", md.OutputTokenDetails)
+	}
+}
+
+// TestResponsesToolCallReplayRoundTrip locks the multi-turn tool-conversation
+// request shape (base.py:5189-5197, 5310-5324): an assistant message with
+// tool calls replays as function_call items, and each tool result rides as a
+// function_call_output item carrying the call_id — the shape the real
+// Responses API requires to answer follow-up turns.
+func TestResponsesToolCallReplayRoundTrip(t *testing.T) {
+	var got requestPayload
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+		_, _ = w.Write([]byte(`{"id":"resp_1","model":"gpt-test","output":[],"usage":{}}`))
+	}))
+	defer server.Close()
+
+	assistant := messages.AI("let me check")
+	assistant.ToolCalls = []messages.ToolCall{
+		{ID: "call_1", Name: "search", Args: map[string]any{"q": "x"}},
+	}
+	model := NewChatModel(modelconfig.WithBaseURL(server.URL), modelconfig.WithModel("gpt-test"))
+	_, err := model.Invoke(t.Context(), []messages.Message{
+		messages.Human("search"),
+		assistant,
+		messages.Tool("call_1", "found"),
+	})
+	if err != nil {
+		t.Fatalf("invoke: %v", err)
+	}
+
+	var sawMessage, sawFunctionCall, sawOutput bool
+	for _, item := range got.Input {
+		switch item.Type {
+		case "message":
+			if item.Role == "assistant" {
+				sawMessage = true
+			}
+		case "function_call":
+			sawFunctionCall = true
+			if item.CallID != "call_1" || item.Name != "search" || item.Arguments != `{"q":"x"}` {
+				t.Fatalf("function_call item: %+v", item)
+			}
+		case "function_call_output":
+			sawOutput = true
+			if item.CallID != "call_1" || item.Output != "found" {
+				t.Fatalf("function_call_output item: %+v", item)
+			}
+		}
+	}
+	if !sawMessage || !sawFunctionCall || !sawOutput {
+		t.Fatalf("missing items: message=%v function_call=%v output=%v in %+v", sawMessage, sawFunctionCall, sawOutput, got.Input)
+	}
+	for _, item := range got.Input {
+		if item.Role == "tool" {
+			t.Fatalf("role:tool items are not valid Responses input: %+v", item)
+		}
+	}
+}
+
+// TestResponsesNonStreamKeepsReasoningAndBuiltinItems ports Python's content
+// rule (base.py:5508-5524): reasoning items (encrypted_content, summary) and
+// builtin-tool outputs ride on the message content whole instead of being
+// dropped.
+func TestResponsesNonStreamKeepsReasoningAndBuiltinItems(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{
+			"id":"resp_r","model":"gpt-test",
+			"output":[
+				{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"thought"}],"encrypted_content":"enc"},
+				{"type":"web_search_call","id":"ws_1","status":"completed"},
+				{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}
+			],
+			"usage":{}
+		}`))
+	}))
+	defer server.Close()
+
+	model := NewChatModel(modelconfig.WithBaseURL(server.URL), modelconfig.WithModel("gpt-test"))
+	response, err := model.Invoke(t.Context(), []messages.Message{messages.Human("hi")})
+	if err != nil {
+		t.Fatalf("invoke: %v", err)
+	}
+	var sawReasoning, sawSearch bool
+	for _, block := range response.ContentBlocks {
+		m := messages.BlockToMap(block)
+		if m["type"] == "reasoning" && m["encrypted_content"] == "enc" && m["id"] == "rs_1" {
+			sawReasoning = true
+		}
+		if m["type"] == "web_search_call" && m["id"] == "ws_1" {
+			sawSearch = true
+		}
+	}
+	if !sawReasoning || !sawSearch {
+		t.Fatalf("dropped items: reasoning=%v search=%v in %+v", sawReasoning, sawSearch, response.ContentBlocks)
+	}
+	if response.Content != "answer" {
+		t.Fatalf("content = %q", response.Content)
+	}
+}
+
+// TestChatCompletionsMetadataKeySet locks the CC llm_output key set
+// (base.py:2231-2240 + generation_info logprobs at 2217-2218): model_name,
+// token_usage, system_fingerprint, id, service_tier, logprobs — and no
+// "model" key; the message id stays auto-derived with the response id only
+// in metadata.
+func TestChatCompletionsMetadataKeySet(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{
+			"id":"cc_9","model":"gpt-test","system_fingerprint":"fp_1","service_tier":"default",
+			"choices":[{"message":{"role":"assistant","content":"hi"},"finish_reason":"stop","logprobs":{"content":[{"token":"hi"}]}}],
+			"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}
+		}`))
+	}))
+	defer server.Close()
+
+	model := NewChatModel(
+		modelconfig.WithBaseURL(server.URL),
+		modelconfig.WithModel("gpt-test"),
+	).WithChatCompletions()
+	response, err := model.Invoke(t.Context(), []messages.Message{messages.Human("hi")})
+	if err != nil {
+		t.Fatalf("invoke: %v", err)
+	}
+	md := response.ResponseMetadata
+	if md["model_name"] != "gpt-test" {
+		t.Fatalf("model_name: %v", md["model_name"])
+	}
+	if _, has := md["model"]; has {
+		t.Fatalf("CC metadata must not carry a model key: %v", md)
+	}
+	if md["id"] != "cc_9" || md["system_fingerprint"] != "fp_1" || md["service_tier"] != "default" {
+		t.Fatalf("identity keys: %v", md)
+	}
+	if md["logprobs"] == nil {
+		t.Fatalf("logprobs missing: %v", md)
+	}
+	tu, _ := md["token_usage"].(map[string]any)
+	if tu == nil || tu["prompt_tokens"] != float64(1) {
+		t.Fatalf("token_usage: %v", md["token_usage"])
+	}
+	if strings.HasPrefix(response.ID, "cc_") {
+		t.Fatalf("CC message id must stay auto-derived, got %q", response.ID)
 	}
 }

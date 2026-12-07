@@ -21,8 +21,11 @@ type chatCompletionsRequest struct {
 	ParallelToolCalls *bool          `json:"parallel_tool_calls,omitempty"`
 	ResponseFormat    map[string]any `json:"response_format,omitempty"`
 	Temperature       *float64       `json:"temperature,omitempty"`
-	MaxTokens         *int           `json:"max_tokens,omitempty"`
-	Stream            bool           `json:"stream,omitzero"`
+	// MaxCompletionTokens carries the token budget; the Chat Completions
+	// wire key is max_completion_tokens (base.py:3941-3942, 3956-3957) —
+	// o-series and gpt-5 models reject the legacy max_tokens spelling.
+	MaxCompletionTokens *int `json:"max_completion_tokens,omitempty"`
+	Stream              bool `json:"stream,omitzero"`
 	// Sampling knobs mirroring Python BaseChatOpenAI's optional fields,
 	// forwarded by _default_params' exclude_if_none map
 	// (chat_models/base.py:1340-1350): presence_penalty (:753),
@@ -98,6 +101,9 @@ type chatCompletionsResponse struct {
 	// ServiceTier rides the response and drives the tier-prefixed usage
 	// detail keys (base.py:4729-4756).
 	ServiceTier string `json:"service_tier,omitempty"`
+	// SystemFingerprint surfaces on the assembled message's response_metadata
+	// (llm_output, base.py:2231-2236).
+	SystemFingerprint string `json:"system_fingerprint,omitempty"`
 }
 
 // chatUsage models the Chat Completions usage object. The official API spells
@@ -256,6 +262,9 @@ func (u chatUsage) isZero() bool {
 type chatCompletionsChoice struct {
 	Message      chatCompletionsMessage `json:"message"`
 	FinishReason string                 `json:"finish_reason,omitempty"`
+	// Logprobs rides the choice into response_metadata via generation_info
+	// (base.py:2217-2218).
+	Logprobs any `json:"logprobs,omitempty"`
 }
 
 type chatCompletionsMessage struct {
@@ -275,7 +284,7 @@ func (m ChatModel) buildChatCompletionsRequest(input []messages.Message) (chatCo
 		payload.Temperature = m.config.Temperature
 	}
 	if m.config.MaxTokens != nil {
-		payload.MaxTokens = m.config.MaxTokens
+		payload.MaxCompletionTokens = m.config.MaxTokens
 	}
 	payload.TopP = m.topP
 	payload.Stop = m.stop
@@ -409,7 +418,25 @@ func (m ChatModel) createChatCompletionsResponse(ctx context.Context, input []me
 // toResponsesPayload converts a Chat Completions response into the
 // Responses-shaped responsePayload so the shared `toMessage` path is reused.
 func (r chatCompletionsResponse) toResponsesPayload() responsePayload {
-	out := responsePayload{ID: r.ID, Model: r.Model, Usage: r.Usage.toUsagePayload(), ServiceTier: r.ServiceTier}
+	out := responsePayload{
+		ID: r.ID, Model: r.Model, Usage: r.Usage.toUsagePayload(),
+		ServiceTier: r.ServiceTier, SystemFingerprint: r.SystemFingerprint,
+		Source: payloadSourceChatCompletions,
+	}
+	// Python's llm_output keeps the raw usage dict (base.py:2231); marshal
+	// the wire-shaped usage back to a map so the assembled message can carry
+	// it verbatim.
+	if !r.Usage.isZero() {
+		if encoded, err := json.Marshal(r.Usage); err == nil {
+			var raw map[string]any
+			if json.Unmarshal(encoded, &raw) == nil {
+				out.RawUsage = raw
+			}
+		}
+	}
+	if len(r.Choices) > 0 && r.Choices[0].Logprobs != nil {
+		out.ChoiceLogprobs = r.Choices[0].Logprobs
+	}
 	if len(r.Choices) == 0 {
 		return out
 	}

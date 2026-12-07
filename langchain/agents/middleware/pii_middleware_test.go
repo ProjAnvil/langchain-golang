@@ -193,21 +193,20 @@ func TestPIIMiddlewareAfterModelRedactsInvalidToolCalls(t *testing.T) {
 		t.Fatalf("new pii middleware: %v", err)
 	}
 	ai := messages.AI("")
-	ai.InvalidToolCalls = []messages.ToolCall{{ID: "1", Name: "send", Args: map[string]any{
-		"to":    "user@example.com",
-		"count": 3,
-	}}}
+	ai.InvalidToolCalls = []messages.InvalidToolCall{{ID: "1", Name: "send", Args: `{"to": "user@example.com", "count": 3}`}}
 	update, err := middleware.AfterModel(t.Context(), map[string]any{"messages": []messages.Message{ai}})
 	if err != nil {
 		t.Fatalf("after model: %v", err)
 	}
 	msgs := update["messages"].([]messages.Message)
-	args := msgs[0].InvalidToolCalls[0].Args
-	if args["to"] != "[REDACTED_EMAIL]" {
-		t.Fatalf("invalid tool call args not redacted: %#v", args)
+	// InvalidToolCall.Args is the raw text; the email inside it is redacted
+	// while the surrounding JSON stays intact.
+	raw := msgs[0].InvalidToolCalls[0].Args
+	if !strings.Contains(raw, "[REDACTED_EMAIL]") {
+		t.Fatalf("invalid tool call args not redacted: %q", raw)
 	}
-	if args["count"] != 3 {
-		t.Fatalf("non-string args must be preserved: %#v", args)
+	if !strings.Contains(raw, `"count": 3`) {
+		t.Fatalf("surrounding args must be preserved: %q", raw)
 	}
 }
 

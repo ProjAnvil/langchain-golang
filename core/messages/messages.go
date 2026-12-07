@@ -74,18 +74,34 @@ type UsageMetadata struct {
 
 // Message is the common chat message shape used across providers.
 type Message struct {
-	Role                Role           `json:"role"`
-	Content             string         `json:"content,omitempty"`
-	ContentBlocks       []ContentBlock `json:"content_blocks,omitempty"`
-	Name                string         `json:"name,omitempty"`
-	ID                  string         `json:"id,omitempty"`
-	ToolCallID          string         `json:"tool_call_id,omitempty"`
-	ToolCalls           []ToolCall     `json:"tool_calls,omitempty"`
-	ResponseMetadata    map[string]any `json:"response_metadata,omitempty"`
-	AdditionalKwargs    map[string]any `json:"additional_kwargs,omitempty"`
-	UsageMetadata       UsageMetadata  `json:"usage_metadata,omitempty"`
-	InvalidToolCalls    []ToolCall     `json:"invalid_tool_calls,omitempty"`
+	Role             Role           `json:"role"`
+	Content          string         `json:"content,omitempty"`
+	ContentBlocks    []ContentBlock `json:"content_blocks,omitempty"`
+	Name             string         `json:"name,omitempty"`
+	ID               string         `json:"id,omitempty"`
+	ToolCallID       string         `json:"tool_call_id,omitempty"`
+	ToolCalls        []ToolCall     `json:"tool_calls,omitempty"`
+	ResponseMetadata map[string]any `json:"response_metadata,omitempty"`
+	AdditionalKwargs map[string]any `json:"additional_kwargs,omitempty"`
+	UsageMetadata    UsageMetadata  `json:"usage_metadata,omitempty"`
+	// InvalidToolCalls carries malformed calls with their raw args string and
+	// parse error, mirroring Python AIMessage.invalid_tool_calls
+	// (list[InvalidToolCall] with name/args/id/error, tool.py:336-369).
+	InvalidToolCalls []InvalidToolCall `json:"invalid_tool_calls,omitempty"`
+	// Artifact carries a tool's non-content output (Python ToolMessage.
+	// artifact, tool.py:76-81) end-to-end through the message stream.
+	Artifact            any            `json:"artifact,omitempty"`
 	ProviderNativeEvent map[string]any `json:"provider_native_event,omitempty"`
+}
+
+// InvalidToolCall is a tool call whose arguments failed to parse, retaining
+// the raw argument text and the parse error for the model to correct
+// (Python InvalidToolCall, tool.py:336-369).
+type InvalidToolCall struct {
+	Name string `json:"name"`
+	Args string `json:"args"`
+	ID   string `json:"id,omitempty"`
+	Err  string `json:"error,omitempty"`
 }
 
 // ID prefixes declared by langchain-core (utils.py:495-498).
@@ -227,7 +243,7 @@ func Text(message Message) string {
 func Clone(message Message) Message {
 	message.ContentBlocks = cloneBlocks(message.ContentBlocks)
 	message.ToolCalls = cloneToolCalls(message.ToolCalls)
-	message.InvalidToolCalls = cloneToolCalls(message.InvalidToolCalls)
+	message.InvalidToolCalls = cloneInvalidToolCalls(message.InvalidToolCalls)
 	message.ResponseMetadata = cloneMap(message.ResponseMetadata)
 	message.AdditionalKwargs = cloneMap(message.AdditionalKwargs)
 	message.ProviderNativeEvent = cloneMap(message.ProviderNativeEvent)
@@ -652,6 +668,20 @@ func cloneBlocks(values []ContentBlock) []ContentBlock {
 	for i, block := range values {
 		out[i] = CloneBlock(block)
 	}
+	return out
+}
+
+// CloneInvalidToolCalls returns a copy of the invalid-call slice (nil-safe).
+func CloneInvalidToolCalls(values []InvalidToolCall) []InvalidToolCall {
+	return cloneInvalidToolCalls(values)
+}
+
+func cloneInvalidToolCalls(values []InvalidToolCall) []InvalidToolCall {
+	if values == nil {
+		return nil
+	}
+	out := make([]InvalidToolCall, len(values))
+	copy(out, values)
 	return out
 }
 

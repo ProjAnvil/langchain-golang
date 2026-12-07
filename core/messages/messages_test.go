@@ -312,14 +312,14 @@ func TestFilterNamesAndIDs(t *testing.T) {
 func TestCloneDeepCopiesMaps(t *testing.T) {
 	msg := AI("x")
 	msg.ToolCalls = []ToolCall{{ID: "c1", Name: "t", Args: map[string]any{"a": 1}}}
-	msg.InvalidToolCalls = []ToolCall{{ID: "c2", Name: "bad", Args: map[string]any{"b": 2}}}
+	msg.InvalidToolCalls = []InvalidToolCall{{ID: "c2", Name: "bad", Args: `{"b": 2}`}}
 	msg.ResponseMetadata = map[string]any{"k": "v"}
 	msg.AdditionalKwargs = map[string]any{"k2": "v2"}
 	msg.ProviderNativeEvent = map[string]any{"k3": "v3"}
 
 	clone := Clone(msg)
 	clone.ToolCalls[0].Args["a"] = 99
-	clone.InvalidToolCalls[0].Args["b"] = 99
+	clone.InvalidToolCalls[0].Args = "changed"
 	clone.ResponseMetadata["k"] = "changed"
 	clone.AdditionalKwargs["k2"] = "changed"
 	clone.ProviderNativeEvent["k3"] = "changed"
@@ -327,7 +327,7 @@ func TestCloneDeepCopiesMaps(t *testing.T) {
 	if msg.ToolCalls[0].Args["a"] != 1 {
 		t.Fatal("clone ToolCalls mutation changed original")
 	}
-	if msg.InvalidToolCalls[0].Args["b"] != 2 {
+	if msg.InvalidToolCalls[0].Args != `{"b": 2}` {
 		t.Fatal("clone InvalidToolCalls mutation changed original")
 	}
 	if msg.ResponseMetadata["k"] != "v" {

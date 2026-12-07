@@ -187,10 +187,13 @@ func (t *Toolkit) newQueryTool() (tools.Func, error) {
 func (t *Toolkit) newSchemaTool() (tools.Func, error) {
 	return tools.NewFunc(SchemaToolName, schemaToolDescription,
 		schema.Object(map[string]schema.Schema{
+			// Optional in the schema on purpose: the registered divergence
+			// "sql_db_schema accepts empty input to describe all tables"
+			// (DIVERGENCES.md) must survive core-level required validation.
 			"table_names": schema.String(
 				"A comma-separated list of the table names for which to return the schema. " +
 					`Example input: 'table1, table2, table3'`),
-		}, "table_names"),
+		}),
 		func(ctx context.Context, input map[string]any) (tools.Result, error) {
 			tableNames, err := stringArg(input, "table_names")
 			if err != nil {

@@ -3,6 +3,8 @@ package openai
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -208,5 +210,42 @@ func TestChatCompletionsToolsNestedFunctionShape(t *testing.T) {
 	}
 	if _, flat := entry["name"]; flat {
 		t.Fatalf("flat Responses-style toolSpec leaked into Chat Completions: %v", entry)
+	}
+}
+
+// TestChatCompletionsMaxCompletionTokensKey locks the wire key
+// (base.py:3941-3942, 3956-3957): the Chat Completions payload spells the
+// budget max_completion_tokens — o-series and gpt-5 models reject the legacy
+// max_tokens spelling — and assistant tool calls replay as function_call
+// items on the Responses path with tool results as function_call_output
+// items (base.py:5189-5197, 5310-5324).
+func TestChatCompletionsMaxCompletionTokensKey(t *testing.T) {
+	var gotBody map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &gotBody)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer server.Close()
+
+	model := NewChatModel(
+		modelconfig.WithBaseURL(server.URL),
+		modelconfig.WithModel("gpt-test"),
+		modelconfig.WithMaxTokens(16),
+	).WithChatCompletions()
+	stream, err := model.Stream(t.Context(), []messages.Message{messages.Human("hi")})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	if _, _, err := stream.Next(t.Context()); err != nil {
+		t.Fatalf("Next: %v", err)
+	}
+	_ = stream.Close()
+	if gotBody["max_completion_tokens"] != float64(16) {
+		t.Fatalf("max_completion_tokens = %#v", gotBody["max_completion_tokens"])
+	}
+	if _, has := gotBody["max_tokens"]; has {
+		t.Fatalf("legacy max_tokens must not be sent: %#v", gotBody["max_tokens"])
 	}
 }

@@ -482,6 +482,13 @@ func (n *ToolNode) execute(ctx context.Context, req ToolCallRequest) (ToolCallOu
 
 	msg := messages.Tool(call.ID, result.Content)
 	msg.Name = call.Name
+	// A *types.Command artifact is the control-flow channel; every other
+	// artifact value rides on the ToolMessage itself (Python ToolMessage.
+	// artifact, langchain_core/messages/tool.py:76-81) instead of being
+	// dropped.
+	if _, isCommand := result.Artifact.(*types.Command); !isCommand {
+		msg.Artifact = result.Artifact
+	}
 	return ToolCallOutcome{Message: msg, Command: commandFromArtifact(result.Artifact)}, nil
 }
 

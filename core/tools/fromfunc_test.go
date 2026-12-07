@@ -117,7 +117,9 @@ func TestFromFunc_AnyReturn(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FromFunc: %v", err)
 	}
-	res, err := tool.Invoke(t.Context(), map[string]any{"query": "hello"})
+	// Python parity: pydantic validates before the function runs, so the
+	// call must carry every required field.
+	res, err := tool.Invoke(t.Context(), map[string]any{"query": "hello", "limit": 1})
 	if err != nil {
 		t.Fatalf("Invoke: %v", err)
 	}
