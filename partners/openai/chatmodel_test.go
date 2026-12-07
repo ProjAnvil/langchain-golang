@@ -518,14 +518,17 @@ func TestChatModelStreamTextDeltas(t *testing.T) {
 	if content != "hello" {
 		t.Fatalf("content: got %q", content)
 	}
+	// Python parity adds the unconditional completed terminal chunk
+	// (base.py:5865-5889), so 5 events.
 	events := filterEvents(recorder.Events(), callbacks.EventChatModelStart, callbacks.EventChatModelStream, callbacks.EventChatModelEnd)
-	if len(events) != 4 {
-		t.Fatalf("events: got %d want 4", len(events))
+	if len(events) != 5 {
+		t.Fatalf("events: got %d want 5", len(events))
 	}
 	if events[0].Kind != callbacks.EventChatModelStart ||
 		events[1].Kind != callbacks.EventChatModelStream ||
 		events[2].Kind != callbacks.EventChatModelStream ||
-		events[3].Kind != callbacks.EventChatModelEnd {
+		events[3].Kind != callbacks.EventChatModelStream ||
+		events[4].Kind != callbacks.EventChatModelEnd {
 		t.Fatalf("events: %+v", events)
 	}
 }
@@ -666,11 +669,11 @@ func TestChatModelStreamFunctionCallDeltas(t *testing.T) {
 		_, _ = fmt.Fprint(w, "event: response.output_item.added\n")
 		_, _ = fmt.Fprint(w, `data: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_123","type":"function_call","call_id":"call_123","name":"adder","arguments":""}}`+"\n\n")
 		_, _ = fmt.Fprint(w, "event: response.function_call_arguments.delta\n")
-		_, _ = fmt.Fprint(w, `data: {"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"a\":2,"}`+"\n\n")
+		_, _ = fmt.Fprint(w, `data: {"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_123","delta":"{\"a\":2,"}`+"\n\n")
 		_, _ = fmt.Fprint(w, "event: response.function_call_arguments.delta\n")
-		_, _ = fmt.Fprint(w, `data: {"type":"response.function_call_arguments.delta","output_index":0,"delta":"\"b\":3}"}`+"\n\n")
+		_, _ = fmt.Fprint(w, `data: {"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_123","delta":"\"b\":3}"}`+"\n\n")
 		_, _ = fmt.Fprint(w, "event: response.function_call_arguments.done\n")
-		_, _ = fmt.Fprint(w, `data: {"type":"response.function_call_arguments.done","output_index":0,"name":"adder","arguments":"{\"a\":2,\"b\":3}"}`+"\n\n")
+		_, _ = fmt.Fprint(w, `data: {"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_123","name":"adder","arguments":"{\"a\":2,\"b\":3}"}`+"\n\n")
 		_, _ = fmt.Fprint(w, "event: response.output_item.done\n")
 		_, _ = fmt.Fprint(w, `data: {"type":"response.output_item.done","output_index":0,"item":{"id":"fc_123","type":"function_call","call_id":"call_123","name":"adder","arguments":"{\"a\":2,\"b\":3}"}}`+"\n\n")
 		_, _ = fmt.Fprint(w, "event: response.completed\n")
@@ -702,29 +705,28 @@ func TestChatModelStreamFunctionCallDeltas(t *testing.T) {
 		chunks = append(chunks, chunk)
 	}
 
+	// Python parity (issue #1): the stream is slice-only — the added slice
+	// (id/name), two args deltas, and nothing from the done events (both
+	// tails are empty because the deltas already streamed the full args).
+	// Assembly is the consumer's merge job.
 	if len(chunks) != 4 {
-		t.Fatalf("chunks: got %d want 4: %+v", len(chunks), chunks)
+		t.Fatalf("chunks: got %d want 4 (start slice + 2 deltas + terminal): %+v", len(chunks), chunks)
 	}
 	if len(chunks[0].ContentBlocks) != 1 {
 		t.Fatalf("added chunk blocks: %+v", chunks[0].ContentBlocks)
 	}
 	c0 := messages.BlockToMap(chunks[0].ContentBlocks[0])
-	if c0["name"] != "adder" || c0["call_id"] != "call_123" {
+	if c0["type"] != "tool_call_chunk" || c0["name"] != "adder" || c0["id"] != "call_123" {
 		t.Fatalf("added chunk block: %+v", chunks[0].ContentBlocks[0])
 	}
-	if messages.BlockToMap(chunks[1].ContentBlocks[0])["arguments"] != `{"a":2,` ||
-		messages.BlockToMap(chunks[2].ContentBlocks[0])["arguments"] != `"b":3}` {
+	if messages.BlockToMap(chunks[1].ContentBlocks[0])["args"] != `{"a":2,` ||
+		messages.BlockToMap(chunks[2].ContentBlocks[0])["args"] != `"b":3}` {
 		t.Fatalf("argument chunks: %+v %+v", chunks[1], chunks[2])
 	}
-	if len(chunks[3].ToolCalls) != 1 {
-		t.Fatalf("final tool calls: %+v", chunks[3].ToolCalls)
-	}
-	toolCall := chunks[3].ToolCalls[0]
-	if toolCall.ID != "call_123" || toolCall.Name != "adder" {
-		t.Fatalf("tool call identity: %+v", toolCall)
-	}
-	if toolCall.Args["a"].(float64) != 2 || toolCall.Args["b"].(float64) != 3 {
-		t.Fatalf("tool call args: %+v", toolCall.Args)
+	for i, chunk := range chunks {
+		if len(chunk.ToolCalls) != 0 {
+			t.Fatalf("chunk[%d] must not carry assembled tool calls: %+v", i, chunk.ToolCalls)
+		}
 	}
 }
 
@@ -754,7 +756,11 @@ func TestChatModelStreamInvalidFunctionCallArguments(t *testing.T) {
 	}
 	defer stream.Close()
 
-	var last messages.Message
+	// Python parity (issue #1): the unparseable args forward as a raw slice;
+	// flagging them as an invalid tool call is the consumer's parse job
+	// (Python's parse_partial_json in init_tool_calls), never a re-assembly
+	// on the done event.
+	var chunks []messages.Message
 	for {
 		chunk, ok, err := stream.Next(t.Context())
 		if err != nil {
@@ -763,17 +769,18 @@ func TestChatModelStreamInvalidFunctionCallArguments(t *testing.T) {
 		if !ok {
 			break
 		}
-		last = chunk
+		chunks = append(chunks, chunk)
 	}
-
-	if len(last.ToolCalls) != 0 {
-		t.Fatalf("tool calls: %+v", last.ToolCalls)
+	if len(chunks) != 3 {
+		t.Fatalf("chunks: got %d want 3 (start slice + args slice + terminal): %+v", len(chunks), chunks)
 	}
-	if len(last.InvalidToolCalls) != 1 {
-		t.Fatalf("invalid tool calls: %+v", last.InvalidToolCalls)
+	if args := messages.BlockToMap(chunks[1].ContentBlocks[0]); args["args"] != "{bad json}" {
+		t.Fatalf("args slice = %#v", args)
 	}
-	if last.InvalidToolCalls[0].ID != "call_bad" || last.InvalidToolCalls[0].Name != "adder" {
-		t.Fatalf("invalid tool call identity: %+v", last.InvalidToolCalls[0])
+	for i, chunk := range chunks {
+		if len(chunk.ToolCalls) != 0 || len(chunk.InvalidToolCalls) != 0 {
+			t.Fatalf("chunk[%d] must not carry assembled calls: %+v %+v", i, chunk.ToolCalls, chunk.InvalidToolCalls)
+		}
 	}
 }
 
@@ -1083,5 +1090,110 @@ func TestChatModelInvokeStructuredDefaultName(t *testing.T) {
 	if got.Text.Format.Name != "response_format" {
 		t.Fatalf("default name: got %q want %q",
 			got.Text.Format.Name, "response_format")
+	}
+}
+
+// TestUsageMetadataServiceTierPrefixing ports Python's tier logic
+// (base.py:4729-4756, 4779-4802; test_base.py:1499+): a priority/flex
+// service_tier renames the usage detail keys with the tier prefix and adds a
+// tier remainder count; other tiers change nothing.
+func TestUsageMetadataServiceTierPrefixing(t *testing.T) {
+	cc := chatUsage{
+		PromptTokens: 100, CompletionTokens: 40, TotalTokens: 140,
+		PromptTokensDetails:     &chatPromptDetails{CachedTokens: 60, CacheWriteTokens: 10, AudioTokens: 5},
+		CompletionTokensDetails: &chatCompletionDetails{ReasoningTokens: 20},
+	}
+	tiered := cc.toUsageMetadata("priority")
+	in := tiered.InputTokenDetails
+	if in == nil || in.CacheRead != 0 || in.Extras["priority_cache_read"] != 60 ||
+		in.Extras["priority_cache_creation"] != 10 || in.Extras["priority"] != 40 || in.Audio != 5 {
+		t.Fatalf("tiered input details: %+v", in)
+	}
+	out := tiered.OutputTokenDetails
+	if out == nil || out.Reasoning != 0 || out.Extras["priority_reasoning"] != 20 || out.Extras["priority"] != 20 {
+		t.Fatalf("tiered output details: %+v", out)
+	}
+	plain := cc.toUsageMetadata("default")
+	if plain.InputTokenDetails.CacheRead != 60 || plain.InputTokenDetails.CacheCreation != 10 || plain.InputTokenDetails.Audio != 5 {
+		t.Fatalf("untiered input details: %+v", plain.InputTokenDetails)
+	}
+	if plain.OutputTokenDetails.Reasoning != 20 || plain.OutputTokenDetails.Audio != 0 {
+		t.Fatalf("untiered output details: %+v", plain.OutputTokenDetails)
+	}
+
+	// The Responses mapping reads no audio and keys cache/reasoning the same
+	// way under a tier (base.py:4770-4813).
+	resp := usagePayload{
+		InputTokens: 100, OutputTokens: 40, TotalTokens: 140,
+		InputTokensDetails:  &inputTokensDetails{CachedTokens: 60, CacheWriteTokens: 10, AudioTokens: 7},
+		OutputTokensDetails: &outputTokensDetails{ReasoningTokens: 20},
+	}
+	rt := resp.toUsageMetadata("flex")
+	if rt.InputTokenDetails.Audio != 0 {
+		t.Fatalf("responses mapping must not read input audio: %+v", rt.InputTokenDetails)
+	}
+	if rt.InputTokenDetails.Extras["flex_cache_read"] != 60 || rt.InputTokenDetails.Extras["flex"] != 40 {
+		t.Fatalf("responses tiered input details: %+v", rt.InputTokenDetails)
+	}
+	if rt.OutputTokenDetails.Extras["flex_reasoning"] != 20 || rt.OutputTokenDetails.Extras["flex"] != 20 {
+		t.Fatalf("responses tiered output details: %+v", rt.OutputTokenDetails)
+	}
+}
+
+// TestShouldStreamUsageDefaults locks the default resolution (base.py:1489-
+// 1508, 1917-1934): the default base URL and Azure hosts opt in; a custom
+// base URL, a custom HTTP client, or an explicit pin decides otherwise.
+func TestShouldStreamUsageDefaults(t *testing.T) {
+	withDefault := NewChatModel(modelconfig.WithModel("gpt-test")).WithChatCompletions()
+	if !withDefault.shouldStreamUsage() {
+		t.Fatal("default base URL must opt in")
+	}
+	azure := NewChatModel(
+		modelconfig.WithBaseURL("https://x.openai.azure.com/v1"),
+		modelconfig.WithModel("gpt-test"),
+	).WithChatCompletions()
+	if !azure.shouldStreamUsage() {
+		t.Fatal("azure.com host must opt in")
+	}
+	customBase := NewChatModel(
+		modelconfig.WithBaseURL("https://gateway.example/v1"),
+		modelconfig.WithModel("gpt-test"),
+	).WithChatCompletions()
+	if customBase.shouldStreamUsage() {
+		t.Fatal("custom base URL must not opt in by default")
+	}
+	customClient := NewChatModel(
+		modelconfig.WithModel("gpt-test"),
+		modelconfig.WithHTTPClient(&http.Client{}),
+	).WithChatCompletions()
+	if customClient.shouldStreamUsage() {
+		t.Fatal("custom HTTP client must not opt in by default")
+	}
+	pinned := customBase.WithStreamUsage(true)
+	if !pinned.shouldStreamUsage() {
+		t.Fatal("explicit pin must win")
+	}
+}
+
+// TestChatUsageToUsageMetadataFallbackSpellings covers the Responses-style
+// fallback spellings of the Chat Completions usage object (input_tokens/
+// output_tokens) through the CC mapping, including audio on both sides
+// (base.py:4720-4767).
+func TestChatUsageToUsageMetadataFallbackSpellings(t *testing.T) {
+	u := chatUsage{
+		InputTokens:         9,
+		OutputTokens:        4,
+		InputTokensDetails:  &inputTokensDetails{CachedTokens: 2, AudioTokens: 3},
+		OutputTokensDetails: &outputTokensDetails{ReasoningTokens: 1, AudioTokens: 6},
+	}
+	md := u.toUsageMetadata("")
+	if md.InputTokens != 9 || md.OutputTokens != 4 || md.TotalTokens != 13 {
+		t.Fatalf("counts: %+v", md)
+	}
+	if md.InputTokenDetails == nil || md.InputTokenDetails.CacheRead != 2 || md.InputTokenDetails.Audio != 3 {
+		t.Fatalf("input details: %+v", md.InputTokenDetails)
+	}
+	if md.OutputTokenDetails == nil || md.OutputTokenDetails.Reasoning != 1 || md.OutputTokenDetails.Audio != 6 {
+		t.Fatalf("output details: %+v", md.OutputTokenDetails)
 	}
 }

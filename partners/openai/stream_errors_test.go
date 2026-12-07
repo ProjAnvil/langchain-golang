@@ -61,7 +61,7 @@ func sseServer(t *testing.T, body string) *httptest.Server {
 
 const (
 	sseTextDelta     = `data: {"type":"response.output_text.delta","output_index":0,"delta":"hi"}` + "\n\n"
-	sseTextDone      = `data: {"type":"response.output_text.done","output_index":0}` + "\n\n"
+	sseTextDone      = `data: {"type":"response.output_text.done","output_index":0,"item_id":"msg_1"}` + "\n\n"
 	sseCompleted     = `data: {"type":"response.completed","response":{"id":"resp_1","model":"gpt-test","output":[],"usage":{}}}` + "\n\n"
 	sseFuncAdded     = `data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"call_1","name":"adder","arguments":""}}` + "\n\n"
 	sseFuncArgsDelta = `data: {"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"a\":2}"}` + "\n\n"
@@ -89,10 +89,11 @@ func TestResponseStreamEmitErrors(t *testing.T) {
 		{"function call added emitStream", sseFuncAdded, onKind(callbacks.EventChatModelStream), 1},
 		{"args delta protocol", sseFuncArgsDelta, onProtocolEvent(streamevents.EventContentBlockDelta), 1},
 		{"args delta emitStream", sseFuncArgsDelta, onKind(callbacks.EventChatModelStream), 1},
-		{"protocol item start protocol", sseWSAdded, onProtocolEvent(streamevents.EventContentBlockStart), 1},
-		{"protocol item start emitStream", sseWSAdded, onKind(callbacks.EventChatModelStream), 1},
+		// Python parity: built-in tool items yield nothing on added
+		// (base.py:5890-5911) — no protocol-start or chunk emit site exists
+		// there anymore; their lifecycle starts at the done event below.
 		{"protocol item finish protocol", sseWSAdded + sseWSDone, onProtocolEvent(streamevents.EventContentBlockFinish), 1},
-		{"protocol item finish emitStream", sseWSAdded + sseWSDone, onKind(callbacks.EventChatModelStream), 2},
+		{"protocol item finish emitStream", sseWSAdded + sseWSDone, onKind(callbacks.EventChatModelStream), 1},
 		{"function call finish protocol", sseFuncAdded + sseFuncDone, onProtocolEvent(streamevents.EventContentBlockFinish), 1},
 		{"invalid function call finish protocol", sseFuncAdded + sseFuncDoneBad, onProtocolEvent(streamevents.EventContentBlockFinish), 1},
 		{"function call finish emitStream", sseFuncAdded + sseFuncDone, onKind(callbacks.EventChatModelStream), 2},
@@ -216,8 +217,21 @@ func TestResponseStreamTextDoneWithoutDelta(t *testing.T) {
 	}
 	defer stream.Close()
 
+	// Python parity: output_text.done yields an id-carrying empty text chunk
+	// (base.py:5834-5843); completed yields the terminal chunk after it.
+	first, ok, err := stream.Next(t.Context())
+	if err != nil || !ok {
+		t.Fatalf("text done chunk: ok=%v err=%v", ok, err)
+	}
+	block := messages.BlockToMap(first.ContentBlocks[0])
+	if block["type"] != "text" || block["id"] != "msg_1" {
+		t.Fatalf("text done chunk block = %#v", block)
+	}
+	if _, ok, err := stream.Next(t.Context()); err != nil || !ok {
+		t.Fatalf("terminal chunk: ok=%v err=%v", ok, err)
+	}
 	if _, ok, err := stream.Next(t.Context()); err != nil || ok {
-		t.Fatalf("expected stream end without chunks, ok=%v err=%v", ok, err)
+		t.Fatalf("expected stream end, ok=%v err=%v", ok, err)
 	}
 }
 
@@ -235,8 +249,14 @@ func TestResponseStreamOutputItemDoneNonProtocol(t *testing.T) {
 	}
 	defer stream.Close()
 
+	// The message item's done yields nothing (Python ignores non-protocol
+	// done items without function_call shape), but completed yields the
+	// unconditional terminal chunk.
+	if _, ok, err := stream.Next(t.Context()); err != nil || !ok {
+		t.Fatalf("terminal chunk: ok=%v err=%v", ok, err)
+	}
 	if _, ok, err := stream.Next(t.Context()); err != nil || ok {
-		t.Fatalf("expected stream end without chunks, ok=%v err=%v", ok, err)
+		t.Fatalf("expected stream end, ok=%v err=%v", ok, err)
 	}
 }
 
@@ -399,8 +419,9 @@ func TestChatCompletionsStreamSparseToolCallIndex(t *testing.T) {
 		defer stream.Close()
 
 		// Each slice is forwarded as it arrives (#41257), so both sparse
-		// calls surface as tool_call_chunk blocks even though the assembly
-		// below remains index-ordered.
+		// calls surface as tool_call_chunk blocks; the stream ends after the
+		// last slice — assembly (index-ordered, gaps kept) is the consumer's
+		// chunk-merge job, never re-emitted on [DONE] (issue #1).
 		chunk, ok, err := stream.Next(t.Context())
 		if err != nil || !ok {
 			t.Fatalf("Next: ok=%v err=%v", ok, err)
@@ -414,23 +435,12 @@ func TestChatCompletionsStreamSparseToolCallIndex(t *testing.T) {
 		if block := messages.BlockToMap(chunk.ContentBlocks[0]); block["id"] != "call_0" {
 			t.Fatalf("second slice = %#v", block)
 		}
-
-		// Index 1 never streamed: the final chunk still keeps every streamed
-		// call, ordered by index (call_0 before call_2).
-		if chunk, ok, err = stream.Next(t.Context()); err != nil || !ok {
-			t.Fatalf("Next: ok=%v err=%v", ok, err)
-		}
-		if len(chunk.ToolCalls) != 2 ||
-			chunk.ToolCalls[0].ID != "call_0" || chunk.ToolCalls[0].Name != "lookup" ||
-			chunk.ToolCalls[1].ID != "call_2" || chunk.ToolCalls[1].Name != "search" {
-			t.Fatalf("tool calls = %#v", chunk.ToolCalls)
-		}
 		if _, ok, err = stream.Next(t.Context()); err != nil || ok {
 			t.Fatalf("expected stream end, ok=%v err=%v", ok, err)
 		}
 	})
 
-	t.Run("single high index is assembled", func(t *testing.T) {
+	t.Run("single high index is forwarded", func(t *testing.T) {
 		server := sseServer(t,
 			"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":2,\"id\":\"call_2\",\"function\":{\"name\":\"search\",\"arguments\":\"{}\"}}]}}]}\n\n"+
 				"data: [DONE]\n\n",
@@ -446,21 +456,14 @@ func TestChatCompletionsStreamSparseToolCallIndex(t *testing.T) {
 		defer stream.Close()
 
 		// The slice itself is forwarded incrementally (#41257), so the sparse
-		// call surfaces mid-stream...
+		// call surfaces mid-stream carrying its own index; the consumer's
+		// index-keyed merge keeps it, not the stream (issue #1).
 		chunk, ok, err := stream.Next(t.Context())
 		if err != nil || !ok {
 			t.Fatalf("Next: ok=%v err=%v", ok, err)
 		}
-		if block := messages.BlockToMap(chunk.ContentBlocks[0]); block["id"] != "call_2" {
+		if block := messages.BlockToMap(chunk.ContentBlocks[0]); block["id"] != "call_2" || block["index"] != 2 {
 			t.Fatalf("slice = %#v", block)
-		}
-		// ...and the final chunk assembles it too: a lone call at a high index
-		// is kept, not dropped, matching Python's index-keyed merge.
-		if chunk, ok, err = stream.Next(t.Context()); err != nil || !ok {
-			t.Fatalf("Next: ok=%v err=%v", ok, err)
-		}
-		if len(chunk.ToolCalls) != 1 || chunk.ToolCalls[0].ID != "call_2" || chunk.ToolCalls[0].Name != "search" {
-			t.Fatalf("tool calls = %#v", chunk.ToolCalls)
 		}
 		if _, ok, err = stream.Next(t.Context()); err != nil || ok {
 			t.Fatalf("expected stream end, ok=%v err=%v", ok, err)

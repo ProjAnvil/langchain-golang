@@ -8,6 +8,12 @@ COVERAGE_PKGS := \
 	core/retrievers \
 	core/documentloaders \
 	core/callbacks \
+	core/messages \
+	core/streamevents \
+	core/language \
+	partners/openai \
+	partners/anthropic \
+	standardtests \
 	partners/pgvector \
 	partners/redisvector \
 	partners/cohere \

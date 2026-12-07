@@ -340,7 +340,7 @@ func TestChatCompletionsStreamUsage(t *testing.T) {
 	model := NewChatModel(
 		modelconfig.WithBaseURL(server.URL),
 		modelconfig.WithModel("gpt-test"),
-	).WithChatCompletions()
+	).WithChatCompletions().WithStreamUsage(true)
 	stream, err := model.Stream(t.Context(), []messages.Message{messages.Human("hi")})
 	if err != nil {
 		t.Fatalf("Stream: %v", err)

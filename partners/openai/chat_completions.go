@@ -95,6 +95,9 @@ type chatCompletionsResponse struct {
 	Model   string                  `json:"model"`
 	Choices []chatCompletionsChoice `json:"choices"`
 	Usage   chatUsage               `json:"usage"`
+	// ServiceTier rides the response and drives the tier-prefixed usage
+	// detail keys (base.py:4729-4756).
+	ServiceTier string `json:"service_tier,omitempty"`
 }
 
 // chatUsage models the Chat Completions usage object. The official API spells
@@ -116,8 +119,9 @@ type chatUsage struct {
 }
 
 type chatPromptDetails struct {
-	CachedTokens int `json:"cached_tokens"`
-	AudioTokens  int `json:"audio_tokens"`
+	CachedTokens     int `json:"cached_tokens"`
+	CacheWriteTokens int `json:"cache_write_tokens"`
+	AudioTokens      int `json:"audio_tokens"`
 }
 
 type chatCompletionDetails struct {
@@ -144,8 +148,9 @@ func (u chatUsage) toUsagePayload() usagePayload {
 	case *chatPromptDetails:
 		if d != nil {
 			out.InputTokensDetails = &inputTokensDetails{
-				CachedTokens: d.CachedTokens,
-				AudioTokens:  d.AudioTokens,
+				CachedTokens:     d.CachedTokens,
+				CacheWriteTokens: d.CacheWriteTokens,
+				AudioTokens:      d.AudioTokens,
 			}
 		}
 	case *inputTokensDetails:
@@ -167,6 +172,79 @@ func (u chatUsage) toUsagePayload() usagePayload {
 		}
 	}
 	return out
+}
+
+// toUsageMetadata converts the Chat Completions usage object directly,
+// mirroring Python's _create_usage_metadata (base.py:4720-4767): unlike the
+// Responses mapping it reads audio tokens on both sides, and a priority/flex
+// service_tier renames the detail keys with the tier prefix plus a tier
+// remainder count.
+func (u chatUsage) toUsageMetadata(serviceTier string) messages.UsageMetadata {
+	input, inputDetails := u.PromptTokens, any(u.PromptTokensDetails)
+	if input == 0 && u.InputTokens != 0 {
+		input, inputDetails = u.InputTokens, u.InputTokensDetails
+	}
+	output, outputDetails := u.CompletionTokens, any(u.CompletionTokensDetails)
+	if output == 0 && u.OutputTokens != 0 {
+		output, outputDetails = u.OutputTokens, u.OutputTokensDetails
+	}
+	total := u.TotalTokens
+	if total == 0 {
+		total = input + output
+	}
+	md := messages.UsageMetadata{
+		InputTokens:  input,
+		OutputTokens: output,
+		TotalTokens:  total,
+	}
+	prefix, tiered := serviceTierPrefix(serviceTier)
+	var inCached, inCacheWrite, inAudio int
+	switch d := inputDetails.(type) {
+	case *chatPromptDetails:
+		if d != nil {
+			inCached, inCacheWrite, inAudio = d.CachedTokens, d.CacheWriteTokens, d.AudioTokens
+		}
+	case *inputTokensDetails:
+		if d != nil {
+			inCached, inCacheWrite, inAudio = d.CachedTokens, d.CacheWriteTokens, d.AudioTokens
+		}
+	}
+	if inputDetails != nil {
+		md.InputTokenDetails = &messages.InputTokenDetails{Audio: inAudio}
+		if tiered {
+			md.InputTokenDetails.Extras = map[string]any{
+				prefix + "cache_read":     inCached,
+				prefix + "cache_creation": inCacheWrite,
+				serviceTier:               input - inCached,
+			}
+		} else {
+			md.InputTokenDetails.CacheRead = inCached
+			md.InputTokenDetails.CacheCreation = inCacheWrite
+		}
+	}
+	var outReasoning, outAudio int
+	switch d := outputDetails.(type) {
+	case *chatCompletionDetails:
+		if d != nil {
+			outReasoning, outAudio = d.ReasoningTokens, d.AudioTokens
+		}
+	case *outputTokensDetails:
+		if d != nil {
+			outReasoning, outAudio = d.ReasoningTokens, d.AudioTokens
+		}
+	}
+	if outputDetails != nil {
+		md.OutputTokenDetails = &messages.OutputTokenDetails{Audio: outAudio}
+		if tiered {
+			md.OutputTokenDetails.Extras = map[string]any{
+				prefix + "reasoning": outReasoning,
+				serviceTier:          output - outReasoning,
+			}
+		} else {
+			md.OutputTokenDetails.Reasoning = outReasoning
+		}
+	}
+	return md
 }
 
 // isZero reports whether the usage object carries no data at all, so streams
@@ -331,7 +409,7 @@ func (m ChatModel) createChatCompletionsResponse(ctx context.Context, input []me
 // toResponsesPayload converts a Chat Completions response into the
 // Responses-shaped responsePayload so the shared `toMessage` path is reused.
 func (r chatCompletionsResponse) toResponsesPayload() responsePayload {
-	out := responsePayload{ID: r.ID, Model: r.Model, Usage: r.Usage.toUsagePayload()}
+	out := responsePayload{ID: r.ID, Model: r.Model, Usage: r.Usage.toUsagePayload(), ServiceTier: r.ServiceTier}
 	if len(r.Choices) == 0 {
 		return out
 	}

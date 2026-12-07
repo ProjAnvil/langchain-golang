@@ -253,7 +253,8 @@ func TestChatCompletionsStreamRefusalFinishReason(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stream: %v", err)
 	}
-	var terminal messages.Message
+	var finishChunk messages.Message
+	var chunks int
 	for {
 		chunk, ok, err := stream.Next(t.Context())
 		if err != nil {
@@ -262,23 +263,26 @@ func TestChatCompletionsStreamRefusalFinishReason(t *testing.T) {
 		if !ok {
 			break
 		}
+		chunks++
 		if chunk.ResponseMetadata["finish_reason"] != nil {
-			terminal = chunk
+			finishChunk = chunk
 		}
 	}
-	md := terminal.ResponseMetadata
+	// Python parity: finish fields ride the chunk that carried finish_reason
+	// (base.py:1725-1737), the refusal delta never surfaces its text
+	// (base.py:5630: "Refusal deltas aren't kept on the message chunk") —
+	// only the normalized correction, and [DONE] yields no terminal chunk.
+	md := finishChunk.ResponseMetadata
 	if md["finish_reason"] != "stop" || md["normalized_finish_reason"] != "refusal" {
-		t.Fatalf("terminal chunk finish fields mismatch: %#v", md)
+		t.Fatalf("finish chunk fields mismatch: %#v", md)
 	}
-	// The refusal itself rides the terminal chunk as a RefusalBlock.
-	foundRefusal := false
-	for _, block := range terminal.ContentBlocks {
-		if refusal, ok := block.(messages.RefusalBlock); ok && refusal.Refusal == "I can't help." {
-			foundRefusal = true
+	for _, block := range finishChunk.ContentBlocks {
+		if _, ok := block.(messages.RefusalBlock); ok {
+			t.Fatalf("refusal text must not surface on the chunk stream: %#v", block)
 		}
 	}
-	if !foundRefusal {
-		t.Fatalf("terminal chunk refusal block: %#v", terminal.ContentBlocks)
+	if chunks != 2 {
+		t.Fatalf("chunks = %d, want 2 (refusal delta empty chunk + finish chunk), no [DONE] terminal", chunks)
 	}
 }
 

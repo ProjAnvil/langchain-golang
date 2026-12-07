@@ -33,10 +33,15 @@ func (m ChatModel) createChatCompletionsStream(
 		return nil, err
 	}
 	requestPayload.Stream = true
-	// Opt into streaming usage accounting (Python's stream_usage default):
-	// the API then appends a final choices-less chunk carrying usage, which
-	// next() turns into a usage-only message chunk.
-	requestPayload.StreamOptions = &chatStreamOptions{IncludeUsage: true}
+	// Opt into streaming usage accounting (Python's stream_usage): the API
+	// then appends a final choices-less chunk carrying usage, which next()
+	// turns into a usage-only message chunk. Python defaults stream_usage on
+	// only when no custom base URL/client is configured (base.py:1489-1508),
+	// with Azure endpoints always opting in (base.py:1917-1934's fallback);
+	// WithStreamUsage overrides either way.
+	if m.shouldStreamUsage() {
+		requestPayload.StreamOptions = &chatStreamOptions{IncludeUsage: true}
+	}
 
 	body, err := json.Marshal(requestPayload)
 	if err != nil {
@@ -93,33 +98,51 @@ type chatCompletionsStream struct {
 	chunkTimeout   time.Duration
 	model          string
 	chunksReceived int
-	// refusal accumulates the delta.refusal slices; it is surfaced as a
-	// RefusalBlock only on the terminal [DONE] chunk (matching the upstream
-	// "visible only at the terminal" shape — no per-delta block emission).
+	// refusal accumulates the delta.refusal slices as a signal only —
+	// Python never surfaces the text on the Chat Completions chunk stream;
+	// it just feeds the normalized-finish-reason correction
+	// (_StreamFinishTracker, base.py:5619-5642).
 	refusal string
-	// finishReason remembers the last choice-bearing chunk's finish_reason
-	// for the terminal [DONE] chunk's shared finish fields (#41926).
-	finishReason string
-	guard        chunkTimeoutGuard
+	// aggregate state mirrors Python's merge_chat_generation_chunks (the
+	// on_llm_end payload, chat_models.py:921-927): content concatenates,
+	// usage sums, metadata/kwargs merge — tool calls assemble from the
+	// sticky map in index order.
+	aggContent  string
+	aggUsage    messages.UsageMetadata
+	aggMetadata map[string]any
+	aggKwargs   map[string]any
+	guard       chunkTimeoutGuard
 }
 
-// applyFinishFields stamps the tracked finish_reason onto a terminal chunk's
-// response_metadata as the shared finish fields (#41926): the raw value is
-// kept, and normalized_finish_reason applies the Chat Completions mapping
-// with the stream-observed corrections — a refusal delta wins over a normal
-// stop, and a forced tool_choice's stop with streamed tool calls becomes
-// tool_call.
-func (s *chatCompletionsStream) applyFinishFields(chunk *messages.Message) {
-	if s.finishReason == "" {
-		return
+// accumulate folds one emitted chunk into the stream-end aggregate
+// (merge_chat_generation_chunks parity). Tool slices already feed the sticky
+// toolCalls map the aggregate derives calls from.
+func (s *chatCompletionsStream) accumulate(chunk messages.Message) {
+	s.aggContent += chunk.Content
+	s.aggUsage = messages.AddUsage(s.aggUsage, chunk.UsageMetadata)
+	if len(chunk.ResponseMetadata) > 0 {
+		s.aggMetadata = messages.MergeDicts(s.aggMetadata, chunk.ResponseMetadata)
 	}
-	if chunk.ResponseMetadata == nil {
-		chunk.ResponseMetadata = map[string]any{}
+	if len(chunk.AdditionalKwargs) > 0 {
+		s.aggKwargs = messages.MergeDicts(s.aggKwargs, chunk.AdditionalKwargs)
 	}
-	chunk.ResponseMetadata["finish_reason"] = s.finishReason
-	for key, value := range chatFinishReasonFields(s.finishReason, len(s.toolCalls) > 0, s.refusal != "") {
-		chunk.ResponseMetadata[key] = value
+}
+
+// aggregate assembles the merged chunk for the stream-end event.
+func (s *chatCompletionsStream) aggregate() messages.Message {
+	out := messages.AI(s.aggContent)
+	out.UsageMetadata = s.aggUsage
+	out.ResponseMetadata = s.aggMetadata
+	out.AdditionalKwargs = s.aggKwargs
+	for _, i := range slices.Sorted(maps.Keys(s.toolCalls)) {
+		call := s.toolCalls[i]
+		if toolCall, ok := call.toToolCall(); ok {
+			out.ToolCalls = append(out.ToolCalls, toolCall)
+		} else {
+			out.InvalidToolCalls = append(out.InvalidToolCalls, messages.ToolCall{ID: call.ID, Name: call.Name})
+		}
 	}
+	return out
 }
 
 // Next arms the per-chunk timeout (stream_chunk_timeout, spec 4.6) around the
@@ -169,33 +192,25 @@ func (s *chatCompletionsStream) next(ctx context.Context) (messages.Message, boo
 		}
 		data := strings.TrimSpace(rest)
 		if data == "[DONE]" {
+			// Python parity: [DONE] is silent on the chunk stream — finish
+			// fields already rode their arriving chunk, and the aggregated
+			// message goes to the stream-end event (on_llm_end carries the
+			// merged chunk, chat_models.py:921-927).
 			s.done = true
-			chunk, ok := s.finalToolCallChunk()
-			if s.refusal != "" {
-				chunk.ContentBlocks = append(chunk.ContentBlocks, messages.RefusalBlock{Refusal: s.refusal})
-				ok = true
-			}
-			// A finish-only tail (plain text streams emit no terminal
-			// chunk) still surfaces the terminal signal as an empty chunk,
-			// mirroring the Anthropic adapter's stop chunk (#41926).
-			if s.finishReason != "" {
-				ok = true
-			}
-			if ok {
-				s.applyFinishFields(&chunk)
-				if err := emitStream(ctx, s.cfg, chunk); err != nil {
-					return messages.Message{}, false, err
-				}
-				_ = emit(ctx, s.cfg, callbacks.EventChatModelEnd, nil, chunk, nil)
-				return chunk, true, nil
-			}
-			_ = emit(ctx, s.cfg, callbacks.EventChatModelEnd, nil, nil, nil)
+			_ = emit(ctx, s.cfg, callbacks.EventChatModelEnd, nil, s.aggregate(), nil)
 			return messages.Message{}, false, nil
 		}
 
 		var event chatCompletionsStreamEvent
 		if err := json.Unmarshal([]byte(data), &event); err != nil {
 			return messages.Message{}, false, fmt.Errorf("decode openai chat completions stream event: %w", err)
+		}
+		// Usage rides any chunk, not only the choices-less tail: GLM/DeepSeek
+		// gateways attach it to the finish_reason-bearing choice chunk, and
+		// Python reads it either way (base.py:1686-1697, 1739-1740).
+		var usageMetadata messages.UsageMetadata
+		if usage := event.Usage; usage != nil && !usage.isZero() {
+			usageMetadata = usage.toUsageMetadata(event.ServiceTier)
 		}
 		if len(event.Choices) == 0 {
 			// An in-band error event is a terminal failure, classified
@@ -206,46 +221,26 @@ func (s *chatCompletionsStream) next(ctx context.Context) (messages.Message, boo
 				_ = emit(ctx, s.cfg, callbacks.EventChatModelError, nil, nil, err)
 				return messages.Message{}, false, err
 			}
-			// The final usage-only chunk (sent because we request
-			// stream_options.include_usage) yields an empty-content chunk
-			// carrying UsageMetadata, mirroring Python's _stream.
-			if usage := event.Usage; usage != nil && !usage.isZero() {
-				chunk := messages.AI("")
-				chunk.UsageMetadata = usage.toUsagePayload().toUsageMetadata()
-				if err := emitStream(ctx, s.cfg, chunk); err != nil {
-					return messages.Message{}, false, err
-				}
-				return chunk, true, nil
+			// Python yields an empty chunk for every choices-less chunk,
+			// usage or not (base.py:1698-1714) — keepalive chunks included.
+			chunk := messages.AI("")
+			chunk.UsageMetadata = usageMetadata
+			s.accumulate(chunk)
+			if err := emitStream(ctx, s.cfg, chunk); err != nil {
+				return messages.Message{}, false, err
 			}
-			continue
-		}
-		// The finish_reason rides on (one of) the last choice-bearing
-		// chunks; remember it for the terminal [DONE] chunk (#41926).
-		if finishReason := event.Choices[0].FinishReason; finishReason != "" {
-			s.finishReason = finishReason
+			return chunk, true, nil
 		}
 		delta := event.Choices[0].Delta
 		s.refusal += delta.Refusal
 
-		if reasoning := delta.reasoningText(); reasoning != "" {
-			// DeepSeek-style reasoning_content / OpenRouter-style reasoning
-			// deltas become ReasoningBlock chunks (mirroring the Anthropic
-			// adapter's thinking_delta handling) so consumers can surface the
-			// model's chain of thought.
-			chunk := messages.AI("")
-			chunk.ContentBlocks = []messages.ContentBlock{messages.ReasoningBlock{Reasoning: reasoning}}
-			if err := emitStream(ctx, s.cfg, chunk); err != nil {
-				return messages.Message{}, false, err
-			}
-			return chunk, true, nil
-		}
-		if delta.Content != "" {
-			chunk := messages.AI(delta.Content)
-			if err := emitStream(ctx, s.cfg, chunk); err != nil {
-				return messages.Message{}, false, err
-			}
-			return chunk, true, nil
-		}
+		// reasoning_content / reasoning are NOT extracted or preserved
+		// (base.py:1-12 module docstring): the delta falls through to the
+		// empty-chunk path like any other unrecognized field.
+
+		// One delta carrying content AND tool slices yields ONE chunk with
+		// both, mirroring _convert_delta_to_message_chunk (base.py:599-604);
+		// dropping the tool slices here lost tool calls outright.
 		var toolChunkBlocks []messages.ContentBlock
 		for _, tc := range delta.ToolCalls {
 			call := s.toolCalls[tc.Index]
@@ -267,8 +262,8 @@ func (s *chatCompletionsStream) next(ctx context.Context) (messages.Message, boo
 			call.Arguments += tc.Function.Arguments
 			// Forward each args slice as it arrives (#41257): the chunk
 			// carries only what the API sent on it — id/name on the call's
-			// first slice, then args slices alone. The assembled call still
-			// rides the terminal [DONE] chunk.
+			// first slice, then args slices alone. Assembly is the
+			// consumer's job (Python streams tool_call_chunks only).
 			toolChunkBlocks = append(toolChunkBlocks, messages.ToolCallChunkBlock{
 				ID:    tc.ID,
 				Name:  tc.Function.Name,
@@ -276,14 +271,50 @@ func (s *chatCompletionsStream) next(ctx context.Context) (messages.Message, boo
 				Index: tc.Index,
 			})
 		}
-		if len(toolChunkBlocks) > 0 {
-			chunk := messages.AI("")
-			chunk.ContentBlocks = toolChunkBlocks
-			if err := emitStream(ctx, s.cfg, chunk); err != nil {
-				return messages.Message{}, false, err
-			}
-			return chunk, true, nil
+		chunk := messages.AI(delta.Content)
+		chunk.ContentBlocks = toolChunkBlocks
+		if usageMetadata != (messages.UsageMetadata{}) {
+			chunk.UsageMetadata = usageMetadata
 		}
+		// Legacy function_call deltas merge into additional_kwargs
+		// (base.py:576-580), with a null name normalized to "".
+		if delta.FunctionCall != nil {
+			chunk.AdditionalKwargs = map[string]any{"function_call": map[string]any{
+				"name":      delta.FunctionCall.Name,
+				"arguments": delta.FunctionCall.Arguments,
+			}}
+		}
+		// Python stamps the provider on every choice-bearing chunk
+		// (base.py:1742); downstream trim/provider logic keys on it.
+		chunk.ResponseMetadata = map[string]any{"model_provider": providerName}
+		// Finish fields ride the chunk that carried finish_reason
+		// (base.py:1725-1737; CORE:867 surfaces generation_info on the
+		// message), with the stream-observed corrections (_StreamFinishTracker,
+		// base.py:5619-5642): a streamed tool call turns stop into tool_call,
+		// a refusal delta wins over any normal stop.
+		if finishReason := event.Choices[0].FinishReason; finishReason != "" {
+			chunk.ResponseMetadata["finish_reason"] = finishReason
+			for key, value := range chatFinishReasonFields(finishReason, len(s.toolCalls) > 0, s.refusal != "") {
+				chunk.ResponseMetadata[key] = value
+			}
+			if event.Model != "" {
+				chunk.ResponseMetadata["model_name"] = event.Model
+			}
+			if event.SystemFingerprint != "" {
+				chunk.ResponseMetadata["system_fingerprint"] = event.SystemFingerprint
+			}
+			if event.ServiceTier != "" {
+				chunk.ResponseMetadata["service_tier"] = event.ServiceTier
+			}
+		}
+		if event.Choices[0].Logprobs != nil {
+			chunk.ResponseMetadata["logprobs"] = event.Choices[0].Logprobs
+		}
+		s.accumulate(chunk)
+		if err := emitStream(ctx, s.cfg, chunk); err != nil {
+			return messages.Message{}, false, err
+		}
+		return chunk, true, nil
 	}
 }
 
@@ -293,35 +324,17 @@ func (s *chatCompletionsStream) Close() error {
 	return s.body.Close()
 }
 
-// finalToolCallChunk assembles any streamed tool calls into a single message
-// chunk, in index order. Sparse index sets (gaps below the highest streamed
-// index) keep every call: like Python's _merge_chunk_into_store, iteration is
-// over the actually-present indices, sorted — never a dense 0..len-1 range.
-func (s *chatCompletionsStream) finalToolCallChunk() (messages.Message, bool) {
-	if len(s.toolCalls) == 0 {
-		return messages.Message{}, false
-	}
-	chunk := messages.AI("")
-	for _, i := range slices.Sorted(maps.Keys(s.toolCalls)) {
-		call := s.toolCalls[i]
-		toolCall, ok := call.toToolCall()
-		if ok {
-			chunk.ToolCalls = append(chunk.ToolCalls, toolCall)
-		} else {
-			chunk.InvalidToolCalls = append(chunk.InvalidToolCalls, messages.ToolCall{ID: call.ID, Name: call.Name})
-		}
-	}
-	if len(chunk.ToolCalls) == 0 && len(chunk.InvalidToolCalls) == 0 {
-		return messages.Message{}, false
-	}
-	return chunk, true
-}
-
 type chatCompletionsStreamEvent struct {
 	Choices []chatCompletionsStreamChoice `json:"choices"`
 	// Usage is set on the final choices-less chunk when the request opted in
-	// via stream_options.include_usage.
+	// via stream_options.include_usage, or rides any choice-bearing chunk
+	// from GLM/DeepSeek-style gateways.
 	Usage *chatUsage `json:"usage"`
+	// Model / SystemFingerprint / ServiceTier ride the finish_reason-bearing
+	// chunk and surface on its finish fields (base.py:1728-1733).
+	Model             string `json:"model,omitempty"`
+	SystemFingerprint string `json:"system_fingerprint,omitempty"`
+	ServiceTier       string `json:"service_tier,omitempty"`
 	// Error carries an in-band error event (the Chat Completions nested
 	// shape), classified per #41952 instead of being dropped.
 	Error *streamError `json:"error,omitempty"`
@@ -330,25 +343,21 @@ type chatCompletionsStreamEvent struct {
 type chatCompletionsStreamChoice struct {
 	Delta        chatCompletionsStreamDelta `json:"delta"`
 	FinishReason string                     `json:"finish_reason,omitempty"`
+	// Logprobs rides the choice and surfaces on the chunk's metadata
+	// (base.py:1735-1737).
+	Logprobs any `json:"logprobs,omitempty"`
 }
 
 type chatCompletionsStreamDelta struct {
-	Content   string               `json:"content"`
-	ToolCalls []chatStreamToolCall `json:"tool_calls"`
-	Refusal   string               `json:"refusal"`
+	Content      string               `json:"content"`
+	ToolCalls    []chatStreamToolCall `json:"tool_calls"`
+	Refusal      string               `json:"refusal"`
+	FunctionCall *chatFunction        `json:"function_call"`
 	// ReasoningContent is the chain-of-thought delta on OpenAI-compatible
 	// gateways that expose it (DeepSeek's reasoner models, GLM with thinking
 	// enabled); Reasoning is OpenRouter's spelling of the same field.
 	ReasoningContent string `json:"reasoning_content"`
 	Reasoning        string `json:"reasoning"`
-}
-
-// reasoningText returns the reasoning delta under either field spelling.
-func (d chatCompletionsStreamDelta) reasoningText() string {
-	if d.ReasoningContent != "" {
-		return d.ReasoningContent
-	}
-	return d.Reasoning
 }
 
 type chatStreamToolCall struct {

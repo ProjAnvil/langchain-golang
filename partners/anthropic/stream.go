@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"strings"
 
@@ -76,6 +77,16 @@ func (m ChatModel) createMessageStream(
 		streamUsage = v
 	}
 
+	// Python computes coerce_content_to_string per request (chat_models.py:
+	// 2518-2524): plain-string text chunks only when no tools, documents, or
+	// thinking ride the request and the model is not a fable/mythos variant;
+	// structured requests stream index-carrying text blocks instead.
+	coerceText := len(requestPayload.Tools) == 0 &&
+		requestPayload.Thinking == nil &&
+		!strings.HasPrefix(m.config.Model, "claude-fable-5") &&
+		!strings.HasPrefix(m.config.Model, "claude-mythos-5-2") &&
+		!inputHasDocumentBlocks(input)
+
 	return &messageStream{
 		ctx:            ctx,
 		cancel:         cancel,
@@ -83,6 +94,7 @@ func (m ChatModel) createMessageStream(
 		scanner:        providerutil.NewSSEScanner(resp.Body),
 		cfg:            cfg,
 		streamUsage:    streamUsage,
+		coerceText:     coerceText,
 		textBlocks:     make(map[int]*streamTextBlock),
 		toolBlocks:     make(map[int]*streamToolBlock),
 		thinkingBlocks: make(map[int]*streamThinkingBlock),
@@ -90,12 +102,15 @@ func (m ChatModel) createMessageStream(
 }
 
 type messageStream struct {
-	ctx             context.Context
-	cancel          context.CancelFunc
-	body            io.Closer
-	scanner         *bufio.Scanner
-	cfg             runnables.Config
-	streamUsage     bool
+	ctx         context.Context
+	cancel      context.CancelFunc
+	body        io.Closer
+	scanner     *bufio.Scanner
+	cfg         runnables.Config
+	streamUsage bool
+	// coerceText selects Python's coerce_content_to_string chunk shape
+	// (plain strings vs index-carrying text blocks), computed per request.
+	coerceText      bool
 	done            bool
 	eventName       string
 	data            []string
@@ -206,6 +221,23 @@ func (s *messageStream) consumeEvent(ctx context.Context) (messages.Message, boo
 	case "message_start":
 		s.output = event.Message.toMessage()
 		s.usage = event.Message.Usage
+		// Python yields a message_start chunk when stream_usage is on (the
+		// default, chat_models.py:2648-2659): empty content carrying the
+		// model identity as model_name — usage deliberately waits for
+		// message_delta, which reports it complete.
+		if s.streamUsage {
+			chunk := messages.AI("")
+			chunk.ResponseMetadata = map[string]any{
+				"model_provider": "anthropic",
+			}
+			if event.Message.Model != "" {
+				chunk.ResponseMetadata["model_name"] = event.Message.Model
+			}
+			if err := emitStream(ctx, s.cfg, chunk); err != nil {
+				return messages.Message{}, false, err
+			}
+			return chunk, true, nil
+		}
 		return messages.Message{}, false, nil
 	case "content_block_start":
 		return s.contentBlockStart(ctx, event)
@@ -214,72 +246,56 @@ func (s *messageStream) consumeEvent(ctx context.Context) (messages.Message, boo
 	case "content_block_stop":
 		return s.contentBlockStop(ctx, event.Index)
 	case "message_delta":
-		// Newer API shapes report the complete usage (input tokens and the
-		// cache_read/cache_creation breakdown) at message_delta; older ones
-		// only carry output_tokens there. Merge into the message_start usage
-		// and recompute, mirroring Python's _create_usage_metadata on the
-		// delta event (chat_models.py:1704).
-		s.usage.merge(event.Usage)
-		s.output.UsageMetadata = s.usage.toUsageMetadata()
+		// Python yields the terminal chunk unconditionally (chat_models.py:
+		// 2809-2836): usage computed from the delta event alone (never merged
+		// with message_start — older gateways' output-only deltas report
+		// input_tokens 0 exactly like Python), stop_reason/stop_sequence
+		// always present as keys, and stop_details / context_management /
+		// container riding response_metadata when the event carries them.
+		// The refusal content block is NOT appended here — Python derives it
+		// downstream from response_metadata (test_refusal.py:92-99).
+		deltaUsage := event.Usage.toUsageMetadata()
+		s.output.UsageMetadata = deltaUsage
 		if event.Delta.StopReason != "" {
 			if s.output.ResponseMetadata == nil {
 				s.output.ResponseMetadata = map[string]any{}
 			}
 			s.output.ResponseMetadata["stop_reason"] = event.Delta.StopReason
-			// Shared finish fields alongside the raw stop_reason (#41926).
 			for key, value := range finishReasonFields(event.Delta.StopReason) {
 				s.output.ResponseMetadata[key] = value
 			}
 		}
-		if event.Delta.StopReason == "refusal" {
-			explanation, category := "", ""
-			if event.Delta.StopDetails != nil {
-				explanation = event.Delta.StopDetails.Explanation
-				category = event.Delta.StopDetails.Category
-				s.output.ResponseMetadata["stop_details"] = map[string]any{
-					"category": category, "explanation": explanation,
-				}
-			}
-			rb := messages.RefusalBlock{Refusal: explanation}
-			if category != "" {
-				rb.Extras = map[string]any{"category": category}
-			}
-			s.output.ContentBlocks = append(s.output.ContentBlocks, rb)
+		chunk := messages.AI("")
+		if s.streamUsage {
+			chunk.UsageMetadata = deltaUsage
 		}
-		// Python's _stream yields this event as a terminal empty-content
-		// chunk carrying usage_metadata and the stop info
-		// (chat_models.py:1702-1725), so chunk-aggregating consumers see the
-		// token counts; Go previously surfaced usage only through the
-		// EventChatModelEnd callback. The stop info gates emission on its
-		// own (spec D4): a stop_reason/stop_sequence chunk is yielded even
-		// with stream usage disabled or usage fully zero, so consumers never
-		// lose the terminal signal. Usage rides along only when stream usage
-		// is on (default; WithStreamUsage(false) suppresses it) and non-zero
-		// (some gateways send empty usage objects).
-		hasStopInfo := event.Delta.StopReason != "" || event.Delta.StopSequence != ""
-		if hasStopInfo || (s.streamUsage && !s.usage.isZero()) {
-			chunk := messages.AI("")
-			if s.streamUsage && !s.usage.isZero() {
-				chunk.UsageMetadata = s.output.UsageMetadata
-			}
-			chunk.ResponseMetadata = map[string]any{}
-			if event.Delta.StopReason != "" {
-				chunk.ResponseMetadata["stop_reason"] = event.Delta.StopReason
-				// Shared finish fields ride on the terminal chunk too
-				// (chat_models.py:2565-2568, #41926).
-				for key, value := range finishReasonFields(event.Delta.StopReason) {
-					chunk.ResponseMetadata[key] = value
-				}
-			}
-			if event.Delta.StopSequence != "" {
-				chunk.ResponseMetadata["stop_sequence"] = event.Delta.StopSequence
-			}
-			if err := emitStream(ctx, s.cfg, chunk); err != nil {
-				return messages.Message{}, false, err
-			}
-			return chunk, true, nil
+		chunk.ResponseMetadata = map[string]any{
+			"model_provider": "anthropic",
+			"stop_reason":    event.Delta.StopReason,
+			"stop_sequence":  event.Delta.StopSequence,
 		}
-		return messages.Message{}, false, nil
+		if event.Delta.StopReason != "" {
+			for key, value := range finishReasonFields(event.Delta.StopReason) {
+				chunk.ResponseMetadata[key] = value
+			}
+		}
+		if event.Delta.StopDetails != nil {
+			details := map[string]any{"category": event.Delta.StopDetails.Category, "explanation": event.Delta.StopDetails.Explanation}
+			chunk.ResponseMetadata["stop_details"] = details
+			if s.output.ResponseMetadata != nil {
+				s.output.ResponseMetadata["stop_details"] = details
+			}
+		}
+		if event.ContextManagement != nil {
+			chunk.ResponseMetadata["context_management"] = event.ContextManagement
+		}
+		if event.Delta.Container != nil {
+			chunk.ResponseMetadata["container"] = event.Delta.Container
+		}
+		if err := emitStream(ctx, s.cfg, chunk); err != nil {
+			return messages.Message{}, false, err
+		}
+		return chunk, true, nil
 	case "message_stop":
 		s.done = true
 		if err := s.finishOpenBlocks(ctx); err != nil {
@@ -315,17 +331,24 @@ type streamEvent struct {
 	Delta        streamDelta    `json:"delta"`
 	Usage        usagePayload   `json:"usage"`
 	Error        streamError    `json:"error"`
+	// ContextManagement rides a message_delta (chat_models.py:2820-2823).
+	ContextManagement map[string]any `json:"context_management"`
 }
 
 type streamDelta struct {
-	Type         string              `json:"type"`
-	Text         string              `json:"text"`
-	PartialJSON  string              `json:"partial_json"`
-	Thinking     string              `json:"thinking"`
-	Signature    string              `json:"signature"`
-	StopReason   string              `json:"stop_reason"`
-	StopSequence string              `json:"stop_sequence"`
-	StopDetails  *stopDetailsPayload `json:"stop_details"`
+	Type        string         `json:"type"`
+	Text        string         `json:"text"`
+	PartialJSON string         `json:"partial_json"`
+	Thinking    string         `json:"thinking"`
+	Signature   string         `json:"signature"`
+	Citation    map[string]any `json:"citation"`
+	// EncryptedContent rides a compaction_delta (chat_models.py:2797-2806).
+	EncryptedContent string              `json:"encrypted_content"`
+	StopReason       string              `json:"stop_reason"`
+	StopSequence     string              `json:"stop_sequence"`
+	StopDetails      *stopDetailsPayload `json:"stop_details"`
+	// Container rides a message_delta (chat_models.py:2824-2828).
+	Container map[string]any `json:"container"`
 }
 
 type streamError struct {
@@ -354,11 +377,18 @@ func (s *messageStream) contentBlockStart(ctx context.Context, event streamEvent
 			return messages.Message{}, false, err
 		}
 		if opening != "" {
-			chunk := messages.AI("")
-			chunk.ContentBlocks = []messages.ContentBlock{messages.TextBlock{
-				Text:  opening,
-				Index: event.Index,
-			}}
+			var chunk messages.Message
+			if s.coerceText {
+				// Python's coerce mode streams the opening text as a plain
+				// string (chat_models.py:2721-2725).
+				chunk = messages.AI(opening)
+			} else {
+				chunk = messages.AI("")
+				chunk.ContentBlocks = []messages.ContentBlock{messages.TextBlock{
+					Text:  opening,
+					Index: event.Index,
+				}}
+			}
 			if err := emitStream(ctx, s.cfg, chunk); err != nil {
 				return messages.Message{}, false, err
 			}
@@ -372,22 +402,24 @@ func (s *messageStream) contentBlockStart(ctx context.Context, event streamEvent
 		// args; the API's usual empty `{"input":{}}` start must not (the
 		// input_json_delta slices are the args source of truth there, and a
 		// marshaled `{}` prefix would corrupt the accumulated JSON).
+		var startArgs string
 		if len(event.ContentBlock.Input) > 0 {
 			raw, _ := json.Marshal(event.ContentBlock.Input)
 			block.arguments = string(raw)
+			startArgs = string(raw)
 		}
 		if err := s.emitToolBlockStart(ctx, event.Index, block); err != nil {
 			return messages.Message{}, false, err
 		}
+		// Python parity (chat_models.py:2684-2705): the start chunk is a
+		// tool_call_chunk carrying id/name (and the parsed args when the
+		// start block already holds them) — never an assembled tool call.
 		chunk := messages.AI("")
-		chunk.ContentBlocks = []messages.ContentBlock{messages.NonStandardContentBlock{
-			Type: "tool_use",
-			Value: map[string]any{
-				"id":    event.ContentBlock.ID,
-				"name":  event.ContentBlock.Name,
-				"input": event.ContentBlock.Input,
-				"index": event.Index,
-			},
+		chunk.ContentBlocks = []messages.ContentBlock{messages.ToolCallChunkBlock{
+			ID:    event.ContentBlock.ID,
+			Name:  event.ContentBlock.Name,
+			Args:  startArgs,
+			Index: event.Index,
 		}}
 		if err := emitStream(ctx, s.cfg, chunk); err != nil {
 			return messages.Message{}, false, err
@@ -455,8 +487,66 @@ func (s *messageStream) contentBlockStart(ctx context.Context, event streamEvent
 			return messages.Message{}, false, err
 		}
 		return redacted, true, nil
+	default:
+		// Python forwards provider blocks whose type contains tool_result or
+		// document (the tool_use substring case is handled above) as a whole
+		// raw block (chat_models.py:2661-2706), so the aggregated message
+		// replays server-tool/advisor turns (test_sonnet55.py:231).
+		// advisor_tool_result keeps only its documented keys and drops
+		// caller (chat_models.py:2675-2682).
+		blockType := event.ContentBlock.Type
+		// The substring set mirrors Python's (chat_models.py:2661-2670):
+		// the tool_use substring here only ever matches server_tool_use —
+		// the exact tool_use type is handled by the case above.
+		forwardable := strings.Contains(blockType, "tool_result") ||
+			strings.Contains(blockType, "tool_use") ||
+			strings.Contains(blockType, "document")
+		if !forwardable {
+			return messages.Message{}, false, nil
+		}
+		value := cloneMapShallow(event.ContentBlock.Raw)
+		if value == nil {
+			value = map[string]any{}
+		}
+		if blockType == "advisor_tool_result" {
+			filtered := map[string]any{"type": blockType}
+			for _, key := range []string{"tool_use_id", "content", "cache_control"} {
+				if v, ok := value[key]; ok {
+					filtered[key] = v
+				}
+			}
+			value = filtered
+		}
+		value["index"] = event.Index
+		if err := s.emitProtocol(ctx, streamevents.Event{
+			Event:   streamevents.EventContentBlockStart,
+			Index:   event.Index,
+			Content: messages.NonStandardContentBlock{Type: blockType},
+		}); err != nil {
+			return messages.Message{}, false, err
+		}
+		chunk := messages.AI("")
+		chunk.ContentBlocks = []messages.ContentBlock{messages.NonStandardContentBlock{
+			Type:  blockType,
+			Value: value,
+		}}
+		if err := emitStream(ctx, s.cfg, chunk); err != nil {
+			return messages.Message{}, false, err
+		}
+		return chunk, true, nil
 	}
 	return messages.Message{}, false, nil
+}
+
+// cloneMapShallow copies a decoded provider map (nil-safe) so forwarded
+// blocks never alias the decoder's buffers.
+func cloneMapShallow(in map[string]any) map[string]any {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]any, len(in))
+	maps.Copy(out, in)
+	return out
 }
 
 func (s *messageStream) contentBlockDelta(ctx context.Context, event streamEvent) (messages.Message, bool, error) {
@@ -475,7 +565,19 @@ func (s *messageStream) contentBlockDelta(ctx context.Context, event streamEvent
 			return messages.Message{}, false, err
 		}
 		s.output.Content += event.Delta.Text
-		chunk := messages.AI(event.Delta.Text)
+		var chunk messages.Message
+		if s.coerceText {
+			// Python's coerce mode streams plain strings (chat_models.py:2746-2748).
+			chunk = messages.AI(event.Delta.Text)
+		} else {
+			// Structured mode streams index-carrying text blocks
+			// (chat_models.py:2749-2758).
+			chunk = messages.AI("")
+			chunk.ContentBlocks = []messages.ContentBlock{messages.TextBlock{
+				Text:  event.Delta.Text,
+				Index: event.Index,
+			}}
+		}
 		if err := emitStream(ctx, s.cfg, chunk); err != nil {
 			return messages.Message{}, false, err
 		}
@@ -496,13 +598,12 @@ func (s *messageStream) contentBlockDelta(ctx context.Context, event streamEvent
 		}); err != nil {
 			return messages.Message{}, false, err
 		}
+		// Python parity (chat_models.py:2770-2794): an args slice forwards as
+		// a tool_call_chunk carrying only the partial JSON.
 		chunk := messages.AI("")
-		chunk.ContentBlocks = []messages.ContentBlock{messages.NonStandardContentBlock{
-			Type: "tool_use",
-			Value: map[string]any{
-				"input": event.Delta.PartialJSON,
-				"index": event.Index,
-			},
+		chunk.ContentBlocks = []messages.ContentBlock{messages.ToolCallChunkBlock{
+			Args:  event.Delta.PartialJSON,
+			Index: event.Index,
 		}}
 		if err := emitStream(ctx, s.cfg, chunk); err != nil {
 			return messages.Message{}, false, err
@@ -533,7 +634,51 @@ func (s *messageStream) contentBlockDelta(ctx context.Context, event streamEvent
 	case "signature_delta":
 		block := s.upsertThinkingBlock(event.Index)
 		block.signature += event.Delta.Signature
-		return messages.Message{}, false, nil
+		// Python yields a thinking block chunk carrying the signature with
+		// an explicit empty thinking field (chat_models.py:2761-2767): the
+		// signature is mandatory for replaying the block to the API, so a
+		// consumer aggregating chunks must see it (test docstring
+		// test_signature_delta_preserves_empty_thinking_field).
+		chunk := messages.AI("")
+		chunk.ContentBlocks = []messages.ContentBlock{messages.ReasoningBlock{
+			Index:  event.Index,
+			Extras: map[string]any{"signature": event.Delta.Signature},
+		}}
+		if err := emitStream(ctx, s.cfg, chunk); err != nil {
+			return messages.Message{}, false, err
+		}
+		return chunk, true, nil
+	case "citations_delta":
+		// Python forwards the citation as a text block chunk carrying
+		// citations=[citation] (chat_models.py:2749-2758); dropping it here
+		// lost citations from the aggregated message. The v3 protocol has no
+		// citation-delta shape, so the citation rides the chunk stream only.
+		chunk := messages.AI("")
+		chunk.ContentBlocks = []messages.ContentBlock{messages.TextBlock{
+			Index:  event.Index,
+			Extras: map[string]any{"citations": []any{event.Delta.Citation}},
+		}}
+		if err := emitStream(ctx, s.cfg, chunk); err != nil {
+			return messages.Message{}, false, err
+		}
+		return chunk, true, nil
+	case "compaction_delta":
+		// Python forwards the compaction delta as a "compaction" block chunk
+		// (chat_models.py:2797-2806).
+		value := map[string]any{}
+		if event.Delta.EncryptedContent != "" {
+			value["encrypted_content"] = event.Delta.EncryptedContent
+		}
+		value["index"] = event.Index
+		chunk := messages.AI("")
+		chunk.ContentBlocks = []messages.ContentBlock{messages.NonStandardContentBlock{
+			Type:  "compaction",
+			Value: value,
+		}}
+		if err := emitStream(ctx, s.cfg, chunk); err != nil {
+			return messages.Message{}, false, err
+		}
+		return chunk, true, nil
 	default:
 		return messages.Message{}, false, nil
 	}
@@ -559,16 +704,35 @@ func (s *messageStream) contentBlockStop(ctx context.Context, index int) (messag
 	if block := s.toolBlocks[index]; block != nil {
 		delete(s.toolBlocks, index)
 		call := messages.ToolCall{ID: block.id, Name: block.name}
+		invalid := false
 		if block.arguments != "" {
 			if err := json.Unmarshal([]byte(block.arguments), &call.Args); err != nil {
-				// Malformed arguments would otherwise execute the tool with
-				// empty args, silently corrupting the tool call; fail the
-				// stream instead of guessing intent.
-				s.done = true
-				err = fmt.Errorf("anthropic: parse tool call arguments for %q: %w", block.name, err)
-				_ = s.emitError(ctx, err)
+				// Python never parses args on the stream path — invalid JSON
+				// degrades to an invalid tool call in the consumer's merge
+				// (parse_partial_json in init_tool_calls), not a failed
+				// stream.
+				invalid = true
+			}
+		}
+		if invalid {
+			raw := block.arguments
+			call.Args = map[string]any{"raw": raw}
+			s.output.InvalidToolCalls = append(s.output.InvalidToolCalls, messages.ToolCall{ID: block.id, Name: block.name})
+			s.output.ContentBlocks = append(s.output.ContentBlocks, messages.NonStandardContentBlock{
+				Type:  "invalid_tool_call",
+				Value: map[string]any{"id": block.id, "name": block.name, "args": raw},
+			})
+			if err := s.emitProtocol(ctx, streamevents.Event{
+				Event: streamevents.EventContentBlockFinish,
+				Index: index,
+				Content: messages.NonStandardContentBlock{
+					Type:  "invalid_tool_call",
+					Value: map[string]any{"id": block.id, "name": block.name, "args": raw},
+				},
+			}); err != nil {
 				return messages.Message{}, false, err
 			}
+			return messages.Message{}, false, nil
 		}
 		s.output.ToolCalls = append(s.output.ToolCalls, call)
 		s.output.ContentBlocks = append(s.output.ContentBlocks, messages.ToolCallBlock{
@@ -587,12 +751,10 @@ func (s *messageStream) contentBlockStop(ctx context.Context, index int) (messag
 		}); err != nil {
 			return messages.Message{}, false, err
 		}
-		chunk := messages.AI("")
-		chunk.ToolCalls = []messages.ToolCall{call}
-		if err := emitStream(ctx, s.cfg, chunk); err != nil {
-			return messages.Message{}, false, err
-		}
-		return chunk, true, nil
+		// Python parity (issue #1): the chunk stream stays slice-only —
+		// content_block_stop yields no chunk, so the assembled call is never
+		// re-emitted next to the slices that already streamed it.
+		return messages.Message{}, false, nil
 	}
 	if block := s.thinkingBlocks[index]; block != nil {
 		delete(s.thinkingBlocks, index)
@@ -692,6 +854,20 @@ func (s *messageStream) upsertThinkingBlock(index int) *streamThinkingBlock {
 
 func (s *messageStream) emitError(ctx context.Context, err error) error {
 	return emit(ctx, s.cfg, callbacks.EventChatModelError, nil, nil, err)
+}
+
+// inputHasDocumentBlocks mirrors Python's _documents_in_params
+// (chat_models.py:2518-2524): document content blocks in the request select
+// the structured (non-coerced) chunk shape.
+func inputHasDocumentBlocks(input []messages.Message) bool {
+	for _, msg := range input {
+		for _, block := range msg.ContentBlocks {
+			if messages.BlockToMap(block)["type"] == "document" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func emitStream(ctx context.Context, cfg runnables.Config, chunk messages.Message) error {

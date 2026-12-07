@@ -3227,6 +3227,7 @@ func invokeModelStreaming(ctx context.Context, req middleware.ModelRequest, prep
 		dispatch:    dispatch,
 		wireIndices: make(map[string]int),
 		takenWires:  make(map[int]bool),
+		reasoning:   make(map[int]string),
 	}
 	for {
 		chunk, ok, err := stream.Next(ctx)

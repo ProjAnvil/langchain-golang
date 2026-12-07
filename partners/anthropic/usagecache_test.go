@@ -131,6 +131,11 @@ func TestInvokeUsageNoCacheFieldsUnchanged(t *testing.T) {
 // TestStreamUsageCacheDetailsFromMessageStart: the older API shape reports
 // complete usage (with cache fields) at message_start and only output_tokens
 // at message_delta; the final output must keep the cache details.
+// TestStreamUsageCacheDetailsFromMessageStart locks Python's provider-side
+// stance (chat_models.py:2810-2812): the terminal chunk's usage comes from
+// the message_delta event alone. An old-shape gateway whose cache details
+// ride only message_start therefore aggregates input_tokens 0 with no cache
+// details — the provider never merges message_start usage in.
 func TestStreamUsageCacheDetailsFromMessageStart(t *testing.T) {
 	server := streamServer(
 		sse("message_start", `{"type":"message_start","message":{"id":"msg_c1","type":"message","role":"assistant","model":"m","content":[],"usage":{"input_tokens":10,"output_tokens":0,"cache_read_input_tokens":100,"cache_creation_input_tokens":50,"cache_creation":{"ephemeral_5m_input_tokens":30,"ephemeral_1h_input_tokens":20}}}}`),
@@ -147,16 +152,11 @@ func TestStreamUsageCacheDetailsFromMessageStart(t *testing.T) {
 
 	output := finalOutput(t, recorder)
 	usage := output.UsageMetadata
-	if usage.InputTokens != 160 || usage.OutputTokens != 7 || usage.TotalTokens != 167 {
-		t.Fatalf("output usage: %+v", usage)
+	if usage.InputTokens != 0 || usage.OutputTokens != 7 || usage.TotalTokens != 7 {
+		t.Fatalf("old-shape output usage must stay delta-only: %+v", usage)
 	}
-	details := usage.InputTokenDetails
-	if details == nil {
-		t.Fatalf("output usage details missing: %+v", usage)
-	}
-	if details.CacheRead != 100 || details.CacheCreation != 0 ||
-		details.Ephemeral5mInputTokens != 30 || details.Ephemeral1hInputTokens != 20 {
-		t.Fatalf("output usage details: %+v", details)
+	if d := usage.InputTokenDetails; d != nil && (d.CacheRead != 0 || d.CacheCreation != 0 || d.Ephemeral5mInputTokens != 0 || d.Ephemeral1hInputTokens != 0) {
+		t.Fatalf("old-shape output usage must not fabricate cache details: %+v", d)
 	}
 }
 

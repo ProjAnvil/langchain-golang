@@ -1132,6 +1132,21 @@ type contentBlock struct {
 	Thinking     *string        `json:"thinking,omitempty"`
 	Signature    string         `json:"signature,omitempty"`
 	Data         string         `json:"data,omitempty"`
+	// Raw captures the decoded provider block verbatim. Provider block types
+	// the typed fields do not model (server_tool_use, advisor_tool_result,
+	// document, ...) forward whole, mirroring Python's model_dump forwarding
+	// (chat_models.py:2661-2706).
+	Raw map[string]any `json:"-"`
+}
+
+// UnmarshalJSON decodes into the typed fields and captures the raw provider
+// map for whole-block forwarding.
+func (b *contentBlock) UnmarshalJSON(data []byte) error {
+	if err := json.Unmarshal(data, &b.Raw); err != nil {
+		return err
+	}
+	type contentBlockAlias contentBlock
+	return json.Unmarshal(data, (*contentBlockAlias)(b))
 }
 
 type toolSpec struct {
@@ -1192,37 +1207,6 @@ type cacheCreationPayload struct {
 // ephemeral TTLs.
 func (c cacheCreationPayload) total() int {
 	return c.Ephemeral5mInputTokens + c.Ephemeral1hInputTokens
-}
-
-// merge fills zero fields of the receiver with non-zero values from next.
-// Streaming message_delta events only carry the usage fields that changed
-// (older API shapes report just output_tokens there), so zero values in next
-// must not clobber what message_start already reported.
-func (u *usagePayload) merge(next usagePayload) {
-	if next.InputTokens != 0 {
-		u.InputTokens = next.InputTokens
-	}
-	if next.OutputTokens != 0 {
-		u.OutputTokens = next.OutputTokens
-	}
-	if next.CacheRead != 0 {
-		u.CacheRead = next.CacheRead
-	}
-	if next.CacheCreationInputTokens != 0 {
-		u.CacheCreationInputTokens = next.CacheCreationInputTokens
-	}
-	if next.CacheCreationTTL != (cacheCreationPayload{}) {
-		u.CacheCreationTTL = next.CacheCreationTTL
-	}
-	if next.OutputTokensDetails != nil {
-		u.OutputTokensDetails = next.OutputTokensDetails
-	}
-}
-
-// isZero reports whether the payload carries no token counts at all; some
-// gateways emit empty usage objects on message_delta.
-func (u usagePayload) isZero() bool {
-	return u == usagePayload{}
 }
 
 // toUsageMetadata mirrors Python's _create_usage_metadata

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -364,8 +366,18 @@ func RunChatModelToolCallingSuite(
 			requireNoErr(t, "stream with tools", err)
 			defer func() { _ = stream.Close() }()
 
-			var chunks int
-			var complete *messages.ToolCall
+			// Python parity (issue #1): providers stream tool calls as
+			// tool_call_chunk slices; assembly is the consumer's merge job.
+			// The suite plays that consumer: sticky first-wins id/name per
+			// index, args concatenated, then parsed once at the end. Models
+			// that emit whole-message chunks (chunk.ToolCalls) fold in the
+			// same way.
+			type mergedCall struct {
+				id, name, args string
+			}
+			merged := make(map[int]*mergedCall)
+			var calls []messages.ToolCall
+			chunks := 0
 			for {
 				chunk, ok, err := stream.Next(context.Background())
 				if err != nil {
@@ -378,20 +390,60 @@ func RunChatModelToolCallingSuite(
 				if chunk.Role != messages.RoleAI {
 					t.Fatalf("stream chunk role: got %q want %q", chunk.Role, messages.RoleAI)
 				}
-				for _, call := range chunk.ToolCalls {
-					if call.ID != "" && call.Name == "magic_function" {
-						if complete == nil {
-							copied := call
-							complete = &copied
-						}
+				for i, block := range chunk.ContentBlocks {
+					m := messages.BlockToMap(block)
+					if m["type"] != "tool_call_chunk" {
+						continue
+					}
+					index := i
+					switch v := m["index"].(type) {
+					case int:
+						index = v
+					case float64:
+						index = int(v)
+					}
+					call := merged[index]
+					if call == nil {
+						call = &mergedCall{}
+						merged[index] = call
+					}
+					if id, _ := m["id"].(string); id != "" && call.id == "" {
+						call.id = id
+					}
+					if name, _ := m["name"].(string); name != "" && call.name == "" {
+						call.name = name
+					}
+					if args, _ := m["args"].(string); args != "" {
+						call.args += args
 					}
 				}
+				calls = append(calls, chunk.ToolCalls...)
 			}
 			if chunks == 0 {
 				t.Fatalf("tool-call stream yielded no chunks")
 			}
+			if len(calls) == 0 {
+				for _, index := range slices.Sorted(maps.Keys(merged)) {
+					call := merged[index]
+					parsed := messages.ToolCall{ID: call.id, Name: call.name, Args: map[string]any{}}
+					if call.args != "" {
+						if err := json.Unmarshal([]byte(call.args), &parsed.Args); err != nil {
+							t.Fatalf("merge streamed tool_call_chunk args %q: %v", call.args, err)
+						}
+					}
+					calls = append(calls, parsed)
+				}
+			}
+			var complete *messages.ToolCall
+			for i := range calls {
+				if calls[i].ID != "" && calls[i].Name == "magic_function" {
+					if complete == nil {
+						complete = &calls[i]
+					}
+				}
+			}
 			if complete == nil {
-				t.Fatalf("expected a stream chunk carrying the complete magic_function tool call (id, name, parsed args)")
+				t.Fatalf("expected the merged stream to assemble the complete magic_function tool call (id, name, parsed args); slices=%d calls=%v", len(merged), calls)
 			}
 			requireToolCallArgNumber(t, "streamed tool call", complete.Args, "input", 3)
 		})

@@ -1411,3 +1411,266 @@ func TestStreamEventsWithSystemPrompt(t *testing.T) {
 		t.Fatalf("expected system message prepended to the streamed call, got %#v", model.invocations)
 	}
 }
+
+// TestStreamEventsToolCallSliceContractNoDuplication locks issue #1's fix at
+// the agent level: a streamed model turn with text and a tool call must
+// execute the tool exactly once and produce exactly one tool result, both
+// under the Python-parity slice contract (slices + finish-only terminal) and
+// under the legacy double-emission shape (slices AND an assembled terminal
+// chunk), which the projection's id dedupe must absorb.
+func TestStreamEventsToolCallSliceContractNoDuplication(t *testing.T) {
+	slice1 := messages.Message{Role: messages.RoleAI, ContentBlocks: []messages.ContentBlock{
+		messages.ToolCallChunkBlock{ID: "call_00_1", Name: "echo_tool", Args: `{"text":`, Index: 0},
+	}}
+	slice2 := messages.Message{Role: messages.RoleAI, ContentBlocks: []messages.ContentBlock{
+		messages.ToolCallChunkBlock{Args: `"hello"}`, Index: 0},
+	}}
+	finishOnly := messages.AI("")
+	finishOnly.ResponseMetadata = map[string]any{"finish_reason": "tool_calls"}
+	assembled := messages.AI("")
+	assembled.ToolCalls = []messages.ToolCall{{ID: "call_00_1", Name: "echo_tool", Args: map[string]any{"text": "hello"}}}
+	assembled.ResponseMetadata = map[string]any{"finish_reason": "tool_calls"}
+
+	cases := []struct {
+		name   string
+		chunks []messages.Message
+	}{
+		{"slice contract", []messages.Message{messages.AI("let me check"), slice1, slice2, finishOnly}},
+		{"legacy double emission", []messages.Message{messages.AI("let me check"), slice1, slice2, assembled}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			tool, err := coretools.NewSimple("echo_tool", "echo the text",
+				func(_ context.Context, args string) (coretools.Result, error) {
+					calls.Add(1)
+					return coretools.Result{Content: "echo:" + args}, nil
+				})
+			if err != nil {
+				t.Fatalf("new tool: %v", err)
+			}
+			model := &streamSequenceModel{
+				responses:    []messages.Message{messages.AI(""), messages.AI("done")},
+				streamChunks: [][]messages.Message{tc.chunks, {messages.AI("done")}},
+			}
+			agent, err := CreateAgent(model, []coretools.Tool{tool})
+			if err != nil {
+				t.Fatalf("create agent: %v", err)
+			}
+			stream, err := agent.StreamEvents(t.Context(), []messages.Message{messages.Human("use echo_tool")})
+			if err != nil {
+				t.Fatalf("stream events: %v", err)
+			}
+			events := drainStream(t, stream)
+			end := requireTerminalEnd(t, events)
+			if end.Err != nil {
+				t.Fatalf("terminal error: %v", end.Err)
+			}
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("tool executed %d times, want 1", got)
+			}
+			if len(model.invocations) != 2 {
+				t.Fatalf("model invoked %d times, want 2", len(model.invocations))
+			}
+			var aiCalls, toolResults int
+			var ids []string
+			for _, msg := range model.invocations[1] {
+				if msg.Role == messages.RoleAI {
+					aiCalls += len(msg.ToolCalls)
+					for _, call := range msg.ToolCalls {
+						ids = append(ids, call.ID)
+					}
+				}
+				if msg.Role == messages.RoleTool {
+					toolResults++
+				}
+			}
+			if aiCalls != 1 || toolResults != 1 {
+				t.Fatalf("second-round history: %d tool calls %v, %d tool results; want 1/1", aiCalls, ids, toolResults)
+			}
+		})
+	}
+}
+
+// TestStreamEventsAssemblesUsageKwargsAndID ports Python's chunk-merge
+// preservation (add_ai_message_chunks, test_messages.py:73-93/194-226):
+// per-chunk usage sums field-wise including token details, additional_kwargs
+// merge dict-wise, and the first provider-meaningful chunk id wins over
+// generated lc_ ids — all on the assembled model_end message.
+func TestStreamEventsAssemblesUsageKwargsAndID(t *testing.T) {
+	first := messages.AI("a")
+	first.UsageMetadata = messages.UsageMetadata{
+		InputTokens: 10, OutputTokens: 5, TotalTokens: 15,
+		OutputTokenDetails: &messages.OutputTokenDetails{Reasoning: 3},
+	}
+	first.AdditionalKwargs = map[string]any{"function_call": map[string]any{"name": "web_search"}}
+
+	second := messages.AI("b")
+	second.UsageMetadata = messages.UsageMetadata{InputTokens: 1, OutputTokens: 2, TotalTokens: 3}
+	second.AdditionalKwargs = map[string]any{"function_call": map[string]any{"arguments": "{}"}}
+	second.ID = "msg_provider_1"
+
+	model := &streamSequenceModel{
+		responses:    []messages.Message{messages.AI("ab")},
+		streamChunks: [][]messages.Message{{first, second}},
+	}
+	agent, err := CreateAgent(model, nil)
+	if err != nil {
+		t.Fatalf("create agent: %v", err)
+	}
+	stream, err := agent.StreamEvents(t.Context(), []messages.Message{messages.Human("hi")})
+	if err != nil {
+		t.Fatalf("stream events: %v", err)
+	}
+	events := drainStream(t, stream)
+	end := requireTerminalEnd(t, events)
+	if end.Err != nil {
+		t.Fatalf("terminal error: %v", end.Err)
+	}
+
+	var assembled *messages.Message
+	for _, ev := range events {
+		if ev.Type == StreamModelEnd {
+			assembled = ev.Message
+		}
+	}
+	if assembled == nil {
+		t.Fatal("no model_end event")
+	}
+	um := assembled.UsageMetadata
+	if um.InputTokens != 11 || um.OutputTokens != 7 || um.TotalTokens != 18 {
+		t.Fatalf("usage sum = %+v", um)
+	}
+	if um.OutputTokenDetails == nil || um.OutputTokenDetails.Reasoning != 3 {
+		t.Fatalf("usage details = %+v", um.OutputTokenDetails)
+	}
+	fc, _ := assembled.AdditionalKwargs["function_call"].(map[string]any)
+	if fc["name"] != "web_search" || fc["arguments"] != "{}" {
+		t.Fatalf("merged additional_kwargs = %#v", assembled.AdditionalKwargs)
+	}
+	if assembled.ID != "msg_provider_1" {
+		t.Fatalf("message id = %q, want the provider id to win over lc_ ids", assembled.ID)
+	}
+}
+
+// TestStreamChunkBridgeStringIndexAndReasoningExtras locks two bridge
+// branches: tool_call_chunk blocks whose index is a STRING key (string
+// index without a numeric one — one wire index per key, first-wins) and
+// multi-slice reasoning blocks whose signature rides a later slice (the
+// finish must carry the accumulated text plus the signature extras).
+func TestStreamChunkBridgeStringIndexAndReasoningExtras(t *testing.T) {
+	chunks := []messages.Message{
+		{Role: messages.RoleAI, ContentBlocks: []messages.ContentBlock{
+			messages.ToolCallChunkBlock{ID: "c1", Name: "search", Args: `{"q":`, Index: "a"},
+		}},
+		{Role: messages.RoleAI, ContentBlocks: []messages.ContentBlock{
+			messages.ToolCallChunkBlock{Args: `"x"}`, Index: "a"},
+			messages.ReasoningBlock{Reasoning: "step one ", Index: 1},
+		}},
+		{Role: messages.RoleAI, ContentBlocks: []messages.ContentBlock{
+			messages.ReasoningBlock{Reasoning: "step two", Index: 1},
+		}},
+		{Role: messages.RoleAI, ContentBlocks: []messages.ContentBlock{
+			messages.ReasoningBlock{Index: 1, Extras: map[string]any{"signature": "sig_9"}},
+		}},
+	}
+	model := &streamSequenceModel{
+		responses:    []messages.Message{messages.AI("hello")},
+		streamChunks: [][]messages.Message{chunks},
+	}
+	agent, err := CreateAgent(model, nil)
+	if err != nil {
+		t.Fatalf("create agent: %v", err)
+	}
+	stream, err := agent.StreamEvents(t.Context(), []messages.Message{messages.Human("hi")})
+	if err != nil {
+		t.Fatalf("stream events: %v", err)
+	}
+	events := drainStream(t, stream)
+	end := requireTerminalEnd(t, events)
+	if end.Err != nil {
+		t.Fatalf("terminal error: %v", end.Err)
+	}
+
+	var assembled *messages.Message
+	for _, ev := range events {
+		if ev.Type == StreamModelEnd {
+			assembled = ev.Message
+		}
+	}
+	if assembled == nil {
+		t.Fatal("no model_end")
+	}
+	if len(assembled.ToolCalls) != 1 || assembled.ToolCalls[0].ID != "c1" || assembled.ToolCalls[0].Args["q"] != "x" {
+		t.Fatalf("string-index tool call: %+v", assembled.ToolCalls)
+	}
+	var reasoning string
+	var signature any
+	for _, block := range assembled.ContentBlocks {
+		if rb, ok := block.(messages.ReasoningBlock); ok {
+			reasoning = rb.Reasoning
+			signature = rb.Extras["signature"]
+		}
+	}
+	if reasoning != "step one step two" {
+		t.Fatalf("accumulated reasoning = %q", reasoning)
+	}
+	if signature != "sig_9" {
+		t.Fatalf("signature extras = %v", signature)
+	}
+}
+
+// TestStreamChunkBridgePositionBucketAndDefaultFinish locks two default
+// branches: tool_call_chunk blocks without any index bucket by position (one
+// wire index per position across slices), and unrecognized block types
+// finish on a fresh wire index carrying the block whole.
+func TestStreamChunkBridgePositionBucketAndDefaultFinish(t *testing.T) {
+	chunks := []messages.Message{
+		{Role: messages.RoleAI, ContentBlocks: []messages.ContentBlock{
+			messages.ToolCallChunkBlock{ID: "c1", Name: "search", Args: `{"q":`},
+		}},
+		{Role: messages.RoleAI, ContentBlocks: []messages.ContentBlock{
+			messages.ToolCallChunkBlock{Args: `"x"}`},
+			messages.NonStandardContentBlock{Type: "server_tool_use", Value: map[string]any{"id": "s1"}},
+		}},
+	}
+	model := &streamSequenceModel{
+		responses:    []messages.Message{messages.AI("hello")},
+		streamChunks: [][]messages.Message{chunks},
+	}
+	agent, err := CreateAgent(model, nil)
+	if err != nil {
+		t.Fatalf("create agent: %v", err)
+	}
+	stream, err := agent.StreamEvents(t.Context(), []messages.Message{messages.Human("hi")})
+	if err != nil {
+		t.Fatalf("stream events: %v", err)
+	}
+	events := drainStream(t, stream)
+	end := requireTerminalEnd(t, events)
+	if end.Err != nil {
+		t.Fatalf("terminal error: %v", end.Err)
+	}
+
+	var assembled *messages.Message
+	for _, ev := range events {
+		if ev.Type == StreamModelEnd {
+			assembled = ev.Message
+		}
+	}
+	if assembled == nil {
+		t.Fatal("no model_end")
+	}
+	if len(assembled.ToolCalls) != 1 || assembled.ToolCalls[0].ID != "c1" || assembled.ToolCalls[0].Args["q"] != "x" {
+		t.Fatalf("position-bucketed tool call: %+v", assembled.ToolCalls)
+	}
+	var forwarded bool
+	for _, block := range assembled.ContentBlocks {
+		if ns, ok := block.(messages.NonStandardContentBlock); ok && ns.Type == "server_tool_use" && ns.Value["id"] == "s1" {
+			forwarded = true
+		}
+	}
+	if !forwarded {
+		t.Fatalf("default-branch block must finish whole: %+v", assembled.ContentBlocks)
+	}
+}

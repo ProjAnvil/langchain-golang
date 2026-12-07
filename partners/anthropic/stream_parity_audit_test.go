@@ -1,6 +1,7 @@
 package anthropic
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -9,6 +10,7 @@ import (
 	"github.com/projanvil/langchain-golang/core/messages"
 	"github.com/projanvil/langchain-golang/core/modelconfig"
 	"github.com/projanvil/langchain-golang/core/runnables"
+	coretools "github.com/projanvil/langchain-golang/core/tools"
 )
 
 // TestReasoningBlockRoundTripsAsThinking pins the request-side mapping
@@ -85,6 +87,9 @@ func TestTextStartCarriesOpeningText(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stream: %v", err)
 	}
+	// This request is plain (no tools/thinking), so Python's
+	// coerce_content_to_string applies (chat_models.py:2518-2524): the
+	// opening streams as a plain-string chunk (chat_models.py:2721-2725).
 	var sawOpening bool
 	for {
 		chunk, ok, err := stream.Next(t.Context())
@@ -93,6 +98,9 @@ func TestTextStartCarriesOpeningText(t *testing.T) {
 		}
 		if !ok {
 			break
+		}
+		if chunk.Content == "Opening" {
+			sawOpening = true
 		}
 		for _, block := range chunk.ContentBlocks {
 			if text, isText := block.(messages.TextBlock); isText && text.Text == "Opening" {
@@ -144,5 +152,55 @@ func TestRedactedThinkingStartEmitsChunk(t *testing.T) {
 	}
 	if !sawRedacted {
 		t.Fatal("redacted thinking start must emit a chunk with its data")
+	}
+}
+
+// TestStructuredTextChunksCarryBlocks ports Python's structured-mode shape
+// (chat_models.py:2749-2758, test_chat_models.py:294-297): with tools bound
+// the text deltas stream as index-carrying text blocks, not plain strings.
+func TestStructuredTextChunksCarryBlocks(t *testing.T) {
+	server := streamServer(
+		sse("message_start", streamUsageMessageStart),
+		sse("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`),
+		sse("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Bar Baz"}}`),
+		sse("content_block_stop", `{"type":"content_block_stop","index":0}`),
+		sse("message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}`),
+		sse("message_stop", `{"type":"message_stop"}`),
+	)
+	tool, err := coretools.FromFunc("search", "search", func(ctx context.Context, args struct{ Q string }) (coretools.Result, error) {
+		return coretools.Result{Content: args.Q}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	model := NewChatModel(modelconfig.WithBaseURL(server.URL), modelconfig.WithModel("m"))
+	bound, err := model.BindTools([]coretools.Tool{tool})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := bound.Stream(t.Context(), []messages.Message{messages.Human("go")})
+	if err != nil {
+		t.Fatalf("stream: %v", err)
+	}
+	var blockChunk bool
+	for {
+		chunk, ok, err := stream.Next(t.Context())
+		if err != nil {
+			t.Fatalf("next: %v", err)
+		}
+		if !ok {
+			break
+		}
+		if chunk.Content != "" {
+			t.Fatalf("structured mode must not stream plain strings: %q", chunk.Content)
+		}
+		for _, block := range chunk.ContentBlocks {
+			if text, isText := block.(messages.TextBlock); isText && text.Text == "Bar Baz" && text.Index == 0 {
+				blockChunk = true
+			}
+		}
+	}
+	if !blockChunk {
+		t.Fatal("structured text delta must stream as an indexed text block")
 	}
 }

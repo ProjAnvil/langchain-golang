@@ -693,3 +693,99 @@ func TestChatModelStreamUsageProjection(t *testing.T) {
 		t.Fatalf("output usage mismatch: %+v vs %+v", out.UsageMetadata, usage)
 	}
 }
+
+// TestChatModelStreamAssembledFinishDedupesSlices locks the id-dedupe guard:
+// when a producer finishes an assembled tool_call under a different wire
+// index than the slices that streamed it (the legacy-bridge shape for a
+// chunk carrying chunk.ToolCalls), the call is finalized exactly once — the
+// assembled finish closes the slice-accumulated chunk at its own index, and
+// sweepToolChunks cannot re-emit it (issue #1; Python v1 parity, ai.py
+// init_tool_calls dedupes by id).
+func TestChatModelStreamAssembledFinishDedupesSlices(t *testing.T) {
+	stream := NewChatModelStream()
+	stream.Dispatch(Event{Event: EventMessageStart})
+	stream.Dispatch(Event{
+		Event:   EventContentBlockStart,
+		Index:   0,
+		Content: messages.ToolCallChunkBlock{ID: "c1", Name: "echo", Index: 0},
+	})
+	stream.Dispatch(Event{
+		Event: EventContentBlockDelta,
+		Index: 0,
+		Delta: messages.NonStandardContentBlock{
+			Type:  ToolCallDeltaType,
+			Value: map[string]any{"args": `{"x":`},
+		},
+	})
+	stream.Dispatch(Event{
+		Event: EventContentBlockDelta,
+		Index: 0,
+		Delta: messages.NonStandardContentBlock{
+			Type:  ToolCallDeltaType,
+			Value: map[string]any{"args": `1}`},
+		},
+	})
+	// Assembled finish lands at a fresh index, not the slice's wire index.
+	stream.Dispatch(Event{
+		Event:   EventContentBlockFinish,
+		Index:   1,
+		Content: messages.ToolCallBlock{ID: "c1", Name: "echo", Args: map[string]any{"x": 1}},
+	})
+	stream.Dispatch(Event{Event: EventMessageFinish, Output: messages.AI("")})
+
+	out, err := stream.Output()
+	if err != nil {
+		t.Fatalf("output error: %v", err)
+	}
+	if len(out.ToolCalls) != 1 {
+		t.Fatalf("tool calls: got %d want 1: %+v", len(out.ToolCalls), out.ToolCalls)
+	}
+	if out.ToolCalls[0].ID != "c1" || out.ToolCalls[0].Args["x"] != 1 {
+		t.Fatalf("unexpected call: %+v", out.ToolCalls[0])
+	}
+	// The stale slice-index block must not survive next to the assembled one.
+	var toolCallBlocks int
+	for _, block := range out.ContentBlocks {
+		if m := messages.BlockToMap(block); m["type"] == "tool_call" {
+			toolCallBlocks++
+		}
+	}
+	if toolCallBlocks != 1 {
+		t.Fatalf("tool_call content blocks: got %d want 1: %+v", toolCallBlocks, out.ContentBlocks)
+	}
+}
+
+// TestChatModelStreamAssembledFinishBeforeSlices covers the out-of-order
+// shape: the assembled finish arrives first, later slices with the same id
+// must not sweep a duplicate back in.
+func TestChatModelStreamAssembledFinishBeforeSlices(t *testing.T) {
+	stream := NewChatModelStream()
+	stream.Dispatch(Event{Event: EventMessageStart})
+	stream.Dispatch(Event{
+		Event:   EventContentBlockFinish,
+		Index:   2,
+		Content: messages.ToolCallBlock{ID: "c9", Name: "echo", Args: map[string]any{"x": 1}},
+	})
+	stream.Dispatch(Event{
+		Event:   EventContentBlockStart,
+		Index:   0,
+		Content: messages.ToolCallChunkBlock{ID: "c9", Name: "echo", Index: 0},
+	})
+	stream.Dispatch(Event{
+		Event: EventContentBlockDelta,
+		Index: 0,
+		Delta: messages.NonStandardContentBlock{
+			Type:  ToolCallDeltaType,
+			Value: map[string]any{"args": `{"x":1}`},
+		},
+	})
+	stream.Dispatch(Event{Event: EventMessageFinish, Output: messages.AI("")})
+
+	out, err := stream.Output()
+	if err != nil {
+		t.Fatalf("output error: %v", err)
+	}
+	if len(out.ToolCalls) != 1 || out.ToolCalls[0].ID != "c9" {
+		t.Fatalf("tool calls: got %+v want single c9", out.ToolCalls)
+	}
+}

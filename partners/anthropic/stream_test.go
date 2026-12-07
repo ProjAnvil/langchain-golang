@@ -175,21 +175,34 @@ func TestStreamToolUseBlock(t *testing.T) {
 	stream, recorder := streamWithRecorder(t, server)
 	chunks := drainStream(t, stream)
 
-	// tool_use start, both input_json deltas, and stop each surface a chunk;
-	// message_delta then appends the terminal usage-only chunk (Python parity,
-	// see TestStreamYieldsUsageChunk).
+	// Python parity (issue #1): the chunk stream is slice-only — the
+	// message_start identity chunk, the start skeleton, both input_json_delta
+	// slices, then (content_block_stop yields no chunk) the terminal chunk
+	// from message_delta (see TestStreamYieldsUsageChunk). Assembly happens
+	// downstream.
 	if len(chunks) != 5 {
 		t.Fatalf("chunks: %+v", chunks)
 	}
-	startBlock := messages.BlockToMap(chunks[0].ContentBlocks[0])
-	if startBlock["type"] != "tool_use" || startBlock["name"] != "search" {
+	if chunks[0].ResponseMetadata["model_name"] != "m" {
+		t.Fatalf("message_start chunk: %+v", chunks[0])
+	}
+	startBlock := messages.BlockToMap(chunks[1].ContentBlocks[0])
+	if startBlock["type"] != "tool_call_chunk" || startBlock["id"] != "toolu_1" || startBlock["name"] != "search" {
 		t.Fatalf("start chunk block: %+v", startBlock)
 	}
-	if len(chunks[3].ToolCalls) != 1 || chunks[3].ToolCalls[0].Args["q"] != "weather" {
-		t.Fatalf("stop chunk tool call: %+v", chunks[3].ToolCalls)
+	if args := messages.BlockToMap(chunks[2].ContentBlocks[0]); args["args"] != `{"q":` {
+		t.Fatalf("first args slice: %+v", args)
+	}
+	if args := messages.BlockToMap(chunks[3].ContentBlocks[0]); args["args"] != `"weather"}` {
+		t.Fatalf("second args slice: %+v", args)
+	}
+	for i, chunk := range chunks {
+		if len(chunk.ToolCalls) != 0 {
+			t.Fatalf("chunk[%d] must not carry assembled tool calls: %+v", i, chunk.ToolCalls)
+		}
 	}
 	if chunks[4].UsageMetadata.OutputTokens != 7 || chunks[4].ResponseMetadata["stop_reason"] != "tool_use" {
-		t.Fatalf("usage chunk: %+v %+v", chunks[4].UsageMetadata, chunks[4].ResponseMetadata)
+		t.Fatalf("terminal chunk: %+v %+v", chunks[4].UsageMetadata, chunks[4].ResponseMetadata)
 	}
 
 	output := finalOutput(t, recorder)
@@ -200,7 +213,10 @@ func TestStreamToolUseBlock(t *testing.T) {
 	if call.ID != "toolu_1" || call.Name != "search" || call.Args["q"] != "weather" {
 		t.Fatalf("output tool call: %+v", call)
 	}
-	if output.UsageMetadata.OutputTokens != 7 || output.UsageMetadata.TotalTokens != 10 {
+	// Python parity: the provider-side output usage comes from the
+	// message_delta event alone (chat_models.py:2810-2812); message_start's
+	// input tokens never merge in.
+	if output.UsageMetadata.OutputTokens != 7 || output.UsageMetadata.TotalTokens != 7 {
 		t.Fatalf("output usage: %+v", output.UsageMetadata)
 	}
 	if output.ResponseMetadata["stop_reason"] != "tool_use" {
@@ -283,7 +299,9 @@ func TestStreamFinishOpenBlocksOnMessageStop(t *testing.T) {
 	stream, recorder := streamWithRecorder(t, server)
 	chunks := drainStream(t, stream)
 
-	if len(chunks) != 1 || chunks[0].Content != "hi" {
+	// Python parity: message_start yields an identity chunk (model_name) even
+	// with empty usage, so 2 chunks: identity + the flushed text.
+	if len(chunks) != 2 || chunks[0].ResponseMetadata["model_name"] != "m" || chunks[1].Content != "hi" {
 		t.Fatalf("chunks: %+v", chunks)
 	}
 	output := finalOutput(t, recorder)
@@ -304,6 +322,11 @@ func TestStreamErrorEvent(t *testing.T) {
 
 	stream, _ := streamWithRecorder(t, server)
 	defer stream.Close()
+	// The message_start identity chunk yields first (Python parity); the
+	// error surfaces on the following Next.
+	if _, _, err := stream.Next(t.Context()); err != nil {
+		t.Fatalf("message_start chunk: %v", err)
+	}
 	if _, _, err := stream.Next(t.Context()); err == nil ||
 		!strings.Contains(err.Error(), "Overloaded") {
 		t.Fatalf("stream error event: %v", err)
@@ -337,7 +360,9 @@ func TestStreamDoneMarker(t *testing.T) {
 
 	stream, recorder := streamWithRecorder(t, server)
 	chunks := drainStream(t, stream)
-	if len(chunks) != 0 {
+	// Python parity: the message_start identity chunk is the only chunk; the
+	// [DONE] marker contributes nothing.
+	if len(chunks) != 1 || chunks[0].ResponseMetadata["model_name"] != "m" {
 		t.Fatalf("chunks: %+v", chunks)
 	}
 	if output := finalOutput(t, recorder); output.ID != "msg_1" {
@@ -378,10 +403,10 @@ func TestStreamUnknownEventsIgnored(t *testing.T) {
 
 	stream, recorder := streamWithRecorder(t, server)
 	chunks := drainStream(t, stream)
-	// message_start carries input usage, so the message_delta yields a
-	// terminal usage-only chunk ahead of the text delta (Python parity, see
-	// TestStreamYieldsUsageChunk); unknown events contribute nothing.
-	if len(chunks) != 2 || chunks[0].UsageMetadata.InputTokens == 0 || chunks[1].Content != "ok" {
+	// Python parity: message_start yields the identity chunk, message_delta
+	// yields the terminal chunk unconditionally (empty usage counts as zero),
+	// then the text delta; unknown events contribute nothing.
+	if len(chunks) != 3 || chunks[0].ResponseMetadata["model_name"] != "m" || chunks[2].Content != "ok" {
 		t.Fatalf("chunks: %+v", chunks)
 	}
 	if output := finalOutput(t, recorder); output.Content != "ok" {
@@ -420,7 +445,7 @@ func TestStreamEOFWithoutMessageStop(t *testing.T) {
 
 	stream, recorder := streamWithRecorder(t, server)
 	chunks := drainStream(t, stream)
-	if len(chunks) != 1 || chunks[0].Content != "partial" {
+	if len(chunks) != 2 || chunks[0].ResponseMetadata["model_name"] != "m" || chunks[1].Content != "partial" {
 		t.Fatalf("chunks: %+v", chunks)
 	}
 	if output := finalOutput(t, recorder); output.ID != "msg_1" {
@@ -482,6 +507,11 @@ func TestStreamProtocolCallbackError(t *testing.T) {
 		t.Fatalf("stream: %v", err)
 	}
 	defer stream.Close()
+	// The message_start identity chunk carries no protocol event; the
+	// content_block_start skeleton on the next event is what fails.
+	if _, _, err := stream.Next(t.Context()); err != nil {
+		t.Fatalf("message_start chunk: %v", err)
+	}
 	if _, _, err := stream.Next(t.Context()); !errors.Is(err, errStub) {
 		t.Fatalf("protocol callback error should propagate: %v", err)
 	}
@@ -556,6 +586,11 @@ func TestStreamScannerError(t *testing.T) {
 		t.Fatalf("stream: %v", err)
 	}
 	defer stream.Close()
+	// The message_start identity chunk yields before the truncated body
+	// fails the scan.
+	if _, _, err := stream.Next(t.Context()); err != nil {
+		t.Fatalf("message_start chunk: %v", err)
+	}
 	if _, _, err := stream.Next(t.Context()); err == nil {
 		t.Fatal("truncated stream body should fail")
 	}
@@ -688,6 +723,11 @@ func TestStreamEndCallbackError(t *testing.T) {
 		t.Fatalf("stream: %v", err)
 	}
 	defer stream.Close()
+	// The message_start identity chunk yields first; the end event fires at
+	// message_stop on the following Next.
+	if _, _, err := stream.Next(t.Context()); err != nil {
+		t.Fatalf("message_start chunk: %v", err)
+	}
 	if _, _, err := stream.Next(t.Context()); !errors.Is(err, errStub) {
 		t.Fatalf("end callback error should propagate: %v", err)
 	}
@@ -773,6 +813,9 @@ func TestStreamDoneMarkerEndCallbackError(t *testing.T) {
 		t.Fatalf("stream: %v", err)
 	}
 	defer stream.Close()
+	if _, _, err := stream.Next(t.Context()); err != nil {
+		t.Fatalf("message_start chunk: %v", err)
+	}
 	if _, _, err := stream.Next(t.Context()); !errors.Is(err, errStub) {
 		t.Fatalf("end callback error on [DONE] should propagate: %v", err)
 	}
@@ -792,6 +835,9 @@ func TestStreamEOFEndCallbackError(t *testing.T) {
 		t.Fatalf("stream: %v", err)
 	}
 	defer stream.Close()
+	if _, _, err := stream.Next(t.Context()); err != nil {
+		t.Fatalf("message_start chunk: %v", err)
+	}
 	if _, _, err := stream.Next(t.Context()); !errors.Is(err, errStub) {
 		t.Fatalf("end callback error on EOF should propagate: %v", err)
 	}
@@ -884,9 +930,13 @@ func TestStreamUnmarshalableToolArgs(t *testing.T) {
 	}
 }
 
-func TestStreamMalformedToolArgumentsFailStream(t *testing.T) {
-	// The accumulated input_json_delta payload is not valid JSON. The stream
-	// must fail instead of silently executing the tool with empty args.
+// TestStreamMalformedToolArgumentsDegradeToInvalid locks Python's stance:
+// the stream path never parses tool args (chat_models.py appends nothing at
+// content_block_stop) — invalid JSON degrades to an invalid tool call in the
+// assembled output (the consumer's parse_partial_json job), and the stream
+// completes without an error event.
+func TestStreamMalformedToolArgumentsDegradeToInvalid(t *testing.T) {
+	// The accumulated input_json_delta payload is not valid JSON.
 	server := streamServer(
 		sse("message_start", streamMessageStart),
 		sse("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_bad","name":"search"}}`),
@@ -907,22 +957,14 @@ func TestStreamMalformedToolArgumentsFailStream(t *testing.T) {
 		t.Fatalf("stream: %v", err)
 	}
 	defer stream.Close()
-	var sawError bool
 	for {
 		_, ok, err := stream.Next(t.Context())
 		if err != nil {
-			if !strings.Contains(err.Error(), "parse tool call arguments") {
-				t.Fatalf("unexpected stream error: %v", err)
-			}
-			sawError = true
-			break
+			t.Fatalf("malformed args must not fail the stream: %v", err)
 		}
 		if !ok {
 			break
 		}
-	}
-	if !sawError {
-		t.Fatal("expected stream to fail on malformed tool arguments")
 	}
 	var errorEvents int
 	for _, event := range recorder.Events() {
@@ -930,8 +972,15 @@ func TestStreamMalformedToolArgumentsFailStream(t *testing.T) {
 			errorEvents++
 		}
 	}
-	if errorEvents == 0 {
-		t.Fatal("expected a chat-model error callback")
+	if errorEvents != 0 {
+		t.Fatal("malformed args must not emit a chat-model error callback")
+	}
+	output := finalOutput(t, recorder)
+	if len(output.InvalidToolCalls) != 1 || output.InvalidToolCalls[0].ID != "toolu_bad" {
+		t.Fatalf("invalid tool calls: %+v", output.InvalidToolCalls)
+	}
+	if len(output.ToolCalls) != 0 {
+		t.Fatalf("tool calls: %+v", output.ToolCalls)
 	}
 }
 
@@ -960,5 +1009,140 @@ func TestStreamAcceptsLargeToolArgumentDeltas(t *testing.T) {
 	}
 	if got, _ := output.ToolCalls[0].Args["q"].(string); got != bigArgs {
 		t.Fatalf("args[q] length = %d, want %d", len(got), len(bigArgs))
+	}
+}
+
+// TestAnthropicStreamSignatureDeltaChunk ports Python's
+// test_signature_delta_preserves_empty_thinking_field (test_chat_models.py:4485):
+// a signature_delta yields a thinking-block chunk whose thinking field is
+// empty but whose signature is present — the signature is mandatory for
+// replaying the block to the API, so consumers aggregating chunks must see it.
+func TestAnthropicStreamSignatureDeltaChunk(t *testing.T) {
+	server := streamServer(
+		sse("message_start", streamMessageStart),
+		sse("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`),
+		sse("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Let me think."}}`),
+		sse("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_abc"}}`),
+		sse("content_block_stop", `{"type":"content_block_stop","index":0}`),
+		sse("message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}`),
+		sse("message_stop", `{"type":"message_stop"}`),
+	)
+	defer server.Close()
+
+	stream, _ := streamWithRecorder(t, server)
+	chunks := drainStream(t, stream)
+
+	var signatureSeen bool
+	for _, chunk := range chunks {
+		for _, block := range chunk.ContentBlocks {
+			if rb, ok := block.(messages.ReasoningBlock); ok {
+				if rb.Extras["signature"] == "sig_abc" {
+					signatureSeen = true
+					if rb.Reasoning != "" {
+						t.Fatalf("signature chunk must carry empty reasoning: %+v", rb)
+					}
+				}
+			}
+		}
+	}
+	if !signatureSeen {
+		t.Fatalf("no signature_delta chunk in stream: %+v", chunks)
+	}
+}
+
+// TestAnthropicStreamServerToolAndAdvisorBlocksForwarded ports Python's
+// test_encrypted_advisor_stream_aggregate_replay (test_sonnet55.py:231):
+// server_tool_use and advisor_tool_result blocks forward whole (advisor
+// filtered to its documented keys, caller dropped) so the aggregated message
+// can replay mid-conversation server-tool turns.
+func TestAnthropicStreamServerToolAndAdvisorBlocksForwarded(t *testing.T) {
+	server := streamServer(
+		sse("message_start", streamMessageStart),
+		sse("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srvu_1","name":"advisor","input":{"q":"hi"}}}`),
+		sse("content_block_stop", `{"type":"content_block_stop","index":0}`),
+		sse("content_block_start", `{"type":"content_block_start","index":1,"content_block":{"type":"advisor_tool_result","tool_use_id":"srvu_1","content":[{"type":"text","text":"answer"}],"caller":{"ignored":true}}}`),
+		sse("content_block_stop", `{"type":"content_block_stop","index":1}`),
+		sse("message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}`),
+		sse("message_stop", `{"type":"message_stop"}`),
+	)
+	defer server.Close()
+
+	stream, _ := streamWithRecorder(t, server)
+	chunks := drainStream(t, stream)
+
+	var serverTool, advisor bool
+	for _, chunk := range chunks {
+		for _, block := range chunk.ContentBlocks {
+			if ns, ok := block.(messages.NonStandardContentBlock); ok {
+				switch ns.Type {
+				case "server_tool_use":
+					serverTool = true
+					if ns.Value["id"] != "srvu_1" || ns.Value["name"] != "advisor" || ns.Value["index"] != 0 {
+						t.Fatalf("server_tool_use block = %#v", ns.Value)
+					}
+				case "advisor_tool_result":
+					advisor = true
+					if ns.Value["tool_use_id"] != "srvu_1" || ns.Value["index"] != 1 {
+						t.Fatalf("advisor block = %#v", ns.Value)
+					}
+					if _, has := ns.Value["caller"]; has {
+						t.Fatalf("advisor block must drop caller: %#v", ns.Value)
+					}
+					if _, has := ns.Value["content"]; !has {
+						t.Fatalf("advisor block must keep content: %#v", ns.Value)
+					}
+				}
+			}
+		}
+	}
+	if !serverTool || !advisor {
+		t.Fatalf("forwarded blocks: server_tool_use=%v advisor=%v", serverTool, advisor)
+	}
+}
+
+// TestAnthropicStreamCitationsAndCompactionDeltas locks the forwarded shapes:
+// a citations_delta chunk carries citations=[citation] on a text block
+// (chat_models.py:2749-2758) and a compaction_delta a "compaction" block
+// (chat_models.py:2797-2806).
+func TestAnthropicStreamCitationsAndCompactionDeltas(t *testing.T) {
+	server := streamServer(
+		sse("message_start", streamMessageStart),
+		sse("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`),
+		sse("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"citations_delta","citation":{"type":"citation","cited_text":"doc"}}}`),
+		sse("content_block_stop", `{"type":"content_block_stop","index":0}`),
+		sse("content_block_start", `{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`),
+		sse("content_block_delta", `{"type":"content_block_delta","index":1,"delta":{"type":"compaction_delta","encrypted_content":"enc_1"}}`),
+		sse("content_block_stop", `{"type":"content_block_stop","index":1}`),
+		sse("message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}`),
+		sse("message_stop", `{"type":"message_stop"}`),
+	)
+	defer server.Close()
+
+	stream, _ := streamWithRecorder(t, server)
+	chunks := drainStream(t, stream)
+
+	var citationSeen, compactionSeen bool
+	for _, chunk := range chunks {
+		for _, block := range chunk.ContentBlocks {
+			switch b := block.(type) {
+			case messages.TextBlock:
+				if cits, ok := b.Extras["citations"].([]any); ok && len(cits) == 1 {
+					citationSeen = true
+					if cit, _ := cits[0].(map[string]any); cit["cited_text"] != "doc" {
+						t.Fatalf("citation = %#v", cits[0])
+					}
+				}
+			case messages.NonStandardContentBlock:
+				if b.Type == "compaction" {
+					compactionSeen = true
+					if b.Value["encrypted_content"] != "enc_1" {
+						t.Fatalf("compaction block = %#v", b.Value)
+					}
+				}
+			}
+		}
+	}
+	if !citationSeen || !compactionSeen {
+		t.Fatalf("citation=%v compaction=%v", citationSeen, compactionSeen)
 	}
 }

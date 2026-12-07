@@ -39,6 +39,11 @@ type InputTokenDetails struct {
 	CacheRead     int `json:"cache_read,omitzero"`
 	CacheCreation int `json:"cache_creation,omitzero"`
 	Audio         int `json:"audio,omitzero"`
+	// Extras carries provider-specific detail keys with no typed field —
+	// Python's pydantic InputTokenDetails accepts arbitrary keys (the
+	// service-tier prefixed cache_read/cache_creation spellings,
+	// base.py:4731-4739); the JSON codec folds them in and out.
+	Extras map[string]any `json:"-"`
 	// Ephemeral5mInputTokens and Ephemeral1hInputTokens carry Anthropic's
 	// TTL cache breakdown as independent keys; when a specific TTL count is
 	// reported, cache_creation stays 0 (upstream keeps the keys separate
@@ -50,8 +55,12 @@ type InputTokenDetails struct {
 // OutputTokenDetails breaks down output token counts. Mirrors Python's
 // OutputTokenDetails (langchain_core/messages/ai.py).
 type OutputTokenDetails struct {
-	Reasoning int `json:"reasoning,omitzero"`
-	Audio     int `json:"audio,omitzero"`
+	// Extras carries provider-specific detail keys with no typed field (the
+	// service-tier prefixed reasoning spelling and tier remainder,
+	// base.py:4744-4756).
+	Extras    map[string]any `json:"-"`
+	Reasoning int            `json:"reasoning,omitzero"`
+	Audio     int            `json:"audio,omitzero"`
 }
 
 // UsageMetadata contains token accounting returned by providers.
@@ -675,4 +684,182 @@ func cloneAny(value any) any {
 		return cloneMap(m)
 	}
 	return value
+}
+
+// MarshalJSON folds Extras into the typed detail keys (Python's pydantic
+// model serializes every key uniformly).
+func (d InputTokenDetails) MarshalJSON() ([]byte, error) {
+	m := map[string]any{}
+	for key, value := range d.Extras {
+		m[key] = value
+	}
+	m["cache_read"] = d.CacheRead
+	m["cache_creation"] = d.CacheCreation
+	m["audio"] = d.Audio
+	if d.Ephemeral5mInputTokens != 0 {
+		m["ephemeral_5m_input_tokens"] = d.Ephemeral5mInputTokens
+	}
+	if d.Ephemeral1hInputTokens != 0 {
+		m["ephemeral_1h_input_tokens"] = d.Ephemeral1hInputTokens
+	}
+	return json.Marshal(m)
+}
+
+// UnmarshalJSON decodes typed keys and collects unknown keys into Extras.
+func (d *InputTokenDetails) UnmarshalJSON(data []byte) error {
+	var raw map[string]any
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	delete(raw, "cache_read")
+	delete(raw, "cache_creation")
+	delete(raw, "audio")
+	delete(raw, "ephemeral_5m_input_tokens")
+	delete(raw, "ephemeral_1h_input_tokens")
+	type alias InputTokenDetails
+	var typed alias
+	if err := json.Unmarshal(data, &typed); err != nil {
+		return err
+	}
+	*d = InputTokenDetails(typed)
+	if len(raw) > 0 {
+		d.Extras = raw
+	}
+	return nil
+}
+
+// MarshalJSON folds Extras into the typed detail keys.
+func (d OutputTokenDetails) MarshalJSON() ([]byte, error) {
+	m := map[string]any{}
+	for key, value := range d.Extras {
+		m[key] = value
+	}
+	m["reasoning"] = d.Reasoning
+	m["audio"] = d.Audio
+	return json.Marshal(m)
+}
+
+// UnmarshalJSON decodes typed keys and collects unknown keys into Extras.
+func (d *OutputTokenDetails) UnmarshalJSON(data []byte) error {
+	var raw map[string]any
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	delete(raw, "reasoning")
+	delete(raw, "audio")
+	type alias OutputTokenDetails
+	var typed alias
+	if err := json.Unmarshal(data, &typed); err != nil {
+		return err
+	}
+	*d = OutputTokenDetails(typed)
+	if len(raw) > 0 {
+		d.Extras = raw
+	}
+	return nil
+}
+
+// AddUsage sums two usage metadata field-wise, mirroring Python's add_usage
+// (langchain_core/messages/ai.py:734-790) as applied by
+// add_ai_message_chunks: every count adds, and both detail structs merge by
+// summing; a nil detail side contributes nothing.
+func AddUsage(a, b UsageMetadata) UsageMetadata {
+	sum := UsageMetadata{
+		InputTokens:  a.InputTokens + b.InputTokens,
+		OutputTokens: a.OutputTokens + b.OutputTokens,
+		TotalTokens:  a.TotalTokens + b.TotalTokens,
+	}
+	if a.InputTokenDetails != nil || b.InputTokenDetails != nil {
+		details := &InputTokenDetails{}
+		if a.InputTokenDetails != nil {
+			*details = *a.InputTokenDetails
+		}
+		if b.InputTokenDetails != nil {
+			details.CacheRead += b.InputTokenDetails.CacheRead
+			details.CacheCreation += b.InputTokenDetails.CacheCreation
+			details.Audio += b.InputTokenDetails.Audio
+			details.Ephemeral5mInputTokens += b.InputTokenDetails.Ephemeral5mInputTokens
+			details.Ephemeral1hInputTokens += b.InputTokenDetails.Ephemeral1hInputTokens
+		}
+		sum.InputTokenDetails = details
+	}
+	if a.OutputTokenDetails != nil || b.OutputTokenDetails != nil {
+		details := &OutputTokenDetails{}
+		if a.OutputTokenDetails != nil {
+			*details = *a.OutputTokenDetails
+		}
+		if b.OutputTokenDetails != nil {
+			details.Reasoning += b.OutputTokenDetails.Reasoning
+			details.Audio += b.OutputTokenDetails.Audio
+		}
+		sum.OutputTokenDetails = details
+	}
+	return sum
+}
+
+// MergeDicts merges b into a following Python's merge_dicts semantics
+// (langchain_core/utils/_merge.py:33-64): missing keys fill in, string values
+// concatenate, nested maps recurse. Where Python raises TypeError on
+// unmergeable mismatches, a streaming aggregation cannot fail the whole
+// stream, so the later value wins.
+func MergeDicts(a, b map[string]any) map[string]any {
+	if a == nil {
+		return b
+	}
+	out := make(map[string]any, len(a)+len(b))
+	maps.Copy(out, a)
+	for key, value := range b {
+		existing, present := out[key]
+		if !present || existing == nil {
+			out[key] = value
+			continue
+		}
+		if value == nil {
+			continue
+		}
+		if left, ok := existing.(string); ok {
+			if right, ok := value.(string); ok {
+				out[key] = left + right
+				continue
+			}
+		}
+		if left, ok := existing.(map[string]any); ok {
+			if right, ok := value.(map[string]any); ok {
+				out[key] = MergeDicts(left, right)
+				continue
+			}
+		}
+		out[key] = value
+	}
+	return out
+}
+
+// PreferMessageChunkID applies Python's chunk-id precedence from
+// add_ai_message_chunks (langchain_core/messages/ai.py:696-717): the first
+// provider-meaningful id (no "lc_" prefix) wins outright; among generated
+// ids "lc_run-" outranks plain "lc_"; the first id within a rank wins.
+func PreferMessageChunkID(current, candidate string) string {
+	rank := func(id string) int {
+		switch {
+		case strings.HasPrefix(id, AutoIDPrefix+"run-"):
+			return 1
+		case strings.HasPrefix(id, AutoIDPrefix):
+			return 2
+		default:
+			return 0
+		}
+	}
+	if candidate == "" {
+		return current
+	}
+	if current == "" {
+		return candidate
+	}
+	if rank(current) == 0 {
+		return current
+	}
+	if rank(candidate) < rank(current) {
+		return candidate
+	}
+	return current
 }
