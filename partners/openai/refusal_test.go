@@ -212,34 +212,26 @@ func TestChatCompletionsStreamRefusalAccumulatesToDone(t *testing.T) {
 		}
 		chunks = append(chunks, chunk)
 	}
-	// 2 content chunks + 1 terminal [DONE] chunk; a refusal delta produces no chunk of its own.
+	// Python parity (base.py:5630, issue #1 policy): refusal deltas are not
+	// kept on the message chunk — the delta yields an empty chunk, its text
+	// never surfaces, and [DONE] is silent. 2 content chunks + 1 empty
+	// refusal-delta chunk.
 	if len(chunks) != 3 {
-		t.Fatalf("chunks = %d, want 3 (two content deltas + terminal): %+v", len(chunks), chunks)
+		t.Fatalf("chunks = %d, want 3 (two content deltas + empty refusal chunk): %+v", len(chunks), chunks)
 	}
 	if chunks[0].Content != "partial" || chunks[1].Content != " answer" {
 		t.Fatalf("content chunks = %q, %q", chunks[0].Content, chunks[1].Content)
 	}
-	// Refusal blocks are not emitted per delta: intermediate chunks must carry no RefusalBlock.
-	for i, c := range chunks[:len(chunks)-1] {
+	if chunks[2].Content != "" || len(chunks[2].ContentBlocks) != 0 {
+		t.Fatalf("refusal delta chunk must be empty: %+v", chunks[2])
+	}
+	// The refusal text never surfaces anywhere on the chunk stream.
+	for i, c := range chunks {
 		for _, b := range c.ContentBlocks {
 			if _, isRefusal := b.(messages.RefusalBlock); isRefusal {
-				t.Fatalf("chunk[%d] must not carry a per-delta RefusalBlock: %+v", i, c.ContentBlocks)
+				t.Fatalf("chunk[%d] must not carry a RefusalBlock: %+v", i, c.ContentBlocks)
 			}
 		}
-	}
-	// The terminal chunk carries a value-type RefusalBlock with the correct text.
-	final := chunks[len(chunks)-1]
-	var found bool
-	for _, b := range final.ContentBlocks {
-		if rb, isRefusal := b.(messages.RefusalBlock); isRefusal {
-			found = true
-			if rb.Refusal != "I can't help with that." {
-				t.Fatalf("refusal text = %q", rb.Refusal)
-			}
-		}
-	}
-	if !found {
-		t.Fatalf("terminal chunk must carry a RefusalBlock, got %+v", final.ContentBlocks)
 	}
 }
 

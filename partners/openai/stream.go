@@ -10,6 +10,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -74,8 +75,15 @@ func (m ChatModel) createResponseStream(
 		textBlocks:        make(map[int]*streamTextBlock),
 		reasoningBlocks:   make(map[int]*streamReasoningBlock),
 		itemOutputIndices: make(map[string]int),
-		chunkTimeout:      m.streamChunkTimeout,
-		model:             m.config.Model,
+		// base.py:1787-1789: counters start at -1 so the first block lands on
+		// index 0.
+		currentIndex:       -1,
+		currentOutputIndex: -1,
+		currentSubIndex:    -1,
+		toolIndexByID:      make(map[string]int),
+		toolArgsByID:       make(map[string]string),
+		chunkTimeout:       m.streamChunkTimeout,
+		model:              m.config.Model,
 	}, nil
 }
 
@@ -92,11 +100,25 @@ type responseStream struct {
 	textBlocks        map[int]*streamTextBlock
 	reasoningBlocks   map[int]*streamReasoningBlock
 	itemOutputIndices map[string]int
-	protocolStarted   bool
-	chunkTimeout      time.Duration
-	model             string
-	chunksReceived    int
-	guard             chunkTimeoutGuard
+	// currentIndex/currentOutputIndex/currentSubIndex port Python's running
+	// content-block counter (base.py:5729-5778): a multi-part item (shared
+	// output_index, several sub-indexes) yields one block per part, and every
+	// item transition bumps the counter — indices on streamed blocks are
+	// running content positions, not raw output_index values.
+	currentIndex       int
+	currentOutputIndex int
+	currentSubIndex    int
+	// toolIndexByID / toolArgsByID mirror Python's function_call_indices /
+	// function_call_arguments (base.py:5717-5718): item id → wire index and
+	// item id → streamed args, so response.completed can recover
+	// never-streamed argument tails from response.output (base.py:5867-5872).
+	toolIndexByID   map[string]int
+	toolArgsByID    map[string]string
+	protocolStarted bool
+	chunkTimeout    time.Duration
+	model           string
+	chunksReceived  int
+	guard           chunkTimeoutGuard
 }
 
 // Next arms the per-chunk timeout (stream_chunk_timeout, spec 4.6) around the
@@ -210,7 +232,8 @@ func (s *responseStream) consumeEvent(ctx context.Context) (messages.Message, bo
 		if event.Delta == "" {
 			return messages.Message{}, false, nil
 		}
-		if err := s.emitTextDelta(ctx, event.OutputIndex, event.Delta); err != nil {
+		idx := s.advance(cmp.Or(event.Item.ID, event.ItemID), event.OutputIndex, &event.ContentIndex)
+		if err := s.emitTextDelta(ctx, idx, event.Delta); err != nil {
 			return messages.Message{}, false, err
 		}
 		chunk := messages.AI(event.Delta)
@@ -219,87 +242,73 @@ func (s *responseStream) consumeEvent(ctx context.Context) (messages.Message, bo
 		}
 		return chunk, true, nil
 	case "response.output_text.done":
-		if err := s.finishTextBlock(ctx, event.OutputIndex); err != nil {
+		idx := s.advance(cmp.Or(event.Item.ID, event.ItemID), event.OutputIndex, &event.ContentIndex)
+		if err := s.finishTextBlock(ctx, idx); err != nil {
 			return messages.Message{}, false, err
 		}
-		return messages.Message{}, false, nil
+		// Python yields a chunk carrying the message-item id on an empty text
+		// block (base.py:5834-5843) — the mechanism that stamps item ids onto
+		// aggregated text blocks for round-tripping.
+		chunk := messages.AI("")
+		chunk.ContentBlocks = []messages.ContentBlock{messages.TextBlock{
+			ID:    event.ItemID,
+			Index: idx,
+		}}
+		if err := emitStream(ctx, s.cfg, chunk); err != nil {
+			return messages.Message{}, false, err
+		}
+		return chunk, true, nil
+	case "response.output_text.annotation.added":
+		// Python forwards each annotation as a text block chunk carrying
+		// annotations=[formatted] (base.py:5819-5833).
+		idx := s.advance(cmp.Or(event.Item.ID, event.ItemID), event.OutputIndex, &event.ContentIndex)
+		chunk := messages.AI("")
+		chunk.ContentBlocks = []messages.ContentBlock{messages.TextBlock{
+			Index: idx,
+			Extras: map[string]any{
+				"annotations": []any{event.Annotation},
+			},
+		}}
+		if err := emitStream(ctx, s.cfg, chunk); err != nil {
+			return messages.Message{}, false, err
+		}
+		return chunk, true, nil
+	case "response.created":
+		// Python yields a chunk carrying the response id (base.py:5844-5847)
+		// so aggregated messages keep the provider id.
+		chunk := messages.AI("")
+		chunk.ID = event.Response.ID
+		chunk.ResponseMetadata = map[string]any{"id": event.Response.ID}
+		if err := emitStream(ctx, s.cfg, chunk); err != nil {
+			return messages.Message{}, false, err
+		}
+		return chunk, true, nil
 	case "response.output_item.added":
 		if event.Item.Type != "function_call" {
-			if isProtocolOutputItem(event.Item.Type) {
-				if event.Item.Type == "reasoning" {
-					s.upsertReasoningBlock(event.OutputIndex).item = event.Item
-				}
-				return s.emitOutputItemStart(ctx, event.OutputIndex, event.Item)
-			}
-			return messages.Message{}, false, nil
-		}
-		call := s.upsertToolCall(event.OutputIndex)
-		call.ID = event.Item.CallID
-		call.Name = event.Item.Name
-		call.Arguments = event.Item.Arguments
-		if err := s.emitToolCallStart(ctx, event.OutputIndex, call); err != nil {
-			return messages.Message{}, false, err
-		}
-		chunk := messages.AI("")
-		chunk.ContentBlocks = []messages.ContentBlock{messages.NonStandardContentBlock{
-			Type: "function_call",
-			Value: map[string]any{
-				"id":        event.Item.ID,
-				"call_id":   event.Item.CallID,
-				"name":      event.Item.Name,
-				"arguments": event.Item.Arguments,
-				"index":     event.OutputIndex,
-			},
-		}}
-		if err := emitStream(ctx, s.cfg, chunk); err != nil {
-			return messages.Message{}, false, err
-		}
-		return chunk, true, nil
-	case "response.function_call_arguments.delta":
-		call := s.upsertToolCall(event.OutputIndex)
-		call.Arguments += event.Delta
-		if err := s.emitToolCallStart(ctx, event.OutputIndex, call); err != nil {
-			return messages.Message{}, false, err
-		}
-		if err := s.emitProtocol(ctx, streamevents.Event{
-			Event: streamevents.EventContentBlockDelta,
-			Index: event.OutputIndex,
-			Delta: messages.NonStandardContentBlock{
-				Type:  streamevents.ToolCallDeltaType,
-				Value: map[string]any{"args": event.Delta},
-			},
-		}); err != nil {
-			return messages.Message{}, false, err
-		}
-		chunk := messages.AI("")
-		chunk.ContentBlocks = []messages.ContentBlock{messages.NonStandardContentBlock{
-			Type: "function_call",
-			Value: map[string]any{
-				"arguments": event.Delta,
-				"index":     event.OutputIndex,
-			},
-		}}
-		if err := emitStream(ctx, s.cfg, chunk); err != nil {
-			return messages.Message{}, false, err
-		}
-		return chunk, true, nil
-	case "response.function_call_arguments.done":
-		call := s.upsertToolCall(event.OutputIndex)
-		if event.Name != "" {
-			call.Name = event.Name
-		}
-		if event.Arguments != "" {
-			call.Arguments = event.Arguments
-		}
-		return messages.Message{}, false, nil
-	case "response.output_item.done":
-		if event.Item.Type != "function_call" {
-			if isProtocolOutputItem(event.Item.Type) {
-				if err := s.emitOutputItemFinish(ctx, event.OutputIndex, event.Item); err != nil {
-					return messages.Message{}, false, err
-				}
+			// Python's added handling covers only message items (phase),
+			// function_call, and reasoning (base.py:5890-5911, 6002-6011);
+			// built-in tool items yield nothing until their done event.
+			switch {
+			case event.Item.Type == "reasoning":
+				idx := s.advance(event.Item.ID, event.OutputIndex, nil)
+				s.upsertReasoningBlock(idx).item = event.Item
+				// Python pops encrypted_content from the added item
+				// (base.py:6006-6011): it is only complete on the done
+				// event, and blocks sharing an index merge by
+				// concatenation — keeping it here doubles the string.
+				item := event.Item
+				item.deleteEncryptedContent()
+				return s.emitOutputItemStart(ctx, idx, item)
+			case event.Item.Type == "message" && event.Item.Phase != "":
+				// Python emits a phase-bearing empty text block for phased
+				// message items (base.py:5893-5902).
+				zero := 0
+				idx := s.advance(event.Item.ID, event.OutputIndex, &zero)
 				chunk := messages.AI("")
-				chunk.ContentBlocks = []messages.ContentBlock{contentBlockFromOutputItem(event.Item, event.OutputIndex)}
+				chunk.ContentBlocks = []messages.ContentBlock{messages.TextBlock{
+					Index:  idx,
+					Extras: map[string]any{"phase": event.Item.Phase},
+				}}
 				if err := emitStream(ctx, s.cfg, chunk); err != nil {
 					return messages.Message{}, false, err
 				}
@@ -307,23 +316,141 @@ func (s *responseStream) consumeEvent(ctx context.Context) (messages.Message, bo
 			}
 			return messages.Message{}, false, nil
 		}
-		call := s.upsertToolCall(event.OutputIndex)
+		idx := s.functionCallIndex(event.Item.ID, event.OutputIndex)
+		call := s.upsertToolCall(idx)
+		call.ID = event.Item.CallID
+		call.Name = event.Item.Name
+		call.Arguments = event.Item.Arguments
+		if event.Item.ID != "" {
+			s.toolArgsByID[event.Item.ID] = event.Item.Arguments
+		}
+		if err := s.emitToolCallStart(ctx, idx, call); err != nil {
+			return messages.Message{}, false, err
+		}
+		// Python parity (base.py:5905-5922): the added item forwards as a
+		// tool_call_chunk slice carrying id/name (and the item's arguments
+		// verbatim — usually empty here), never an assembled tool call.
+		chunk := messages.AI("")
+		chunk.ContentBlocks = []messages.ContentBlock{messages.ToolCallChunkBlock{
+			ID:    event.Item.CallID,
+			Name:  event.Item.Name,
+			Args:  event.Item.Arguments,
+			Index: idx,
+		}}
+		if err := emitStream(ctx, s.cfg, chunk); err != nil {
+			return messages.Message{}, false, err
+		}
+		return chunk, true, nil
+	case "response.function_call_arguments.delta":
+		idx := s.functionCallIndex(event.ItemID, event.OutputIndex)
+		call := s.upsertToolCall(idx)
+		call.Arguments += event.Delta
+		if event.ItemID != "" {
+			s.toolArgsByID[event.ItemID] += event.Delta
+		}
+		if err := s.emitToolCallStart(ctx, idx, call); err != nil {
+			return messages.Message{}, false, err
+		}
+		if err := s.emitProtocol(ctx, streamevents.Event{
+			Event: streamevents.EventContentBlockDelta,
+			Index: idx,
+			Delta: messages.NonStandardContentBlock{
+				Type:  streamevents.ToolCallDeltaType,
+				Value: map[string]any{"args": event.Delta},
+			},
+		}); err != nil {
+			return messages.Message{}, false, err
+		}
+		// Python parity (base.py:5985-5996): an args delta forwards as a
+		// tool_call_chunk slice carrying only the delta.
+		chunk := messages.AI("")
+		chunk.ContentBlocks = []messages.ContentBlock{messages.ToolCallChunkBlock{
+			Args:  event.Delta,
+			Index: idx,
+		}}
+		if err := emitStream(ctx, s.cfg, chunk); err != nil {
+			return messages.Message{}, false, err
+		}
+		return chunk, true, nil
+	case "response.function_call_arguments.done":
+		call := s.upsertToolCall(s.functionCallIndex(event.ItemID, event.OutputIndex))
+		if event.Name != "" {
+			call.Name = event.Name
+		}
+		streamed := s.argsByID(event.ItemID, call.Arguments)
+		if event.Arguments != "" {
+			call.Arguments = event.Arguments
+		}
+		s.recordArgsByID(event.ItemID, event.Arguments)
+		idx := s.functionCallIndex(event.ItemID, event.OutputIndex)
+		return s.remainingArgsTail(ctx, idx, streamed, event.Arguments)
+	case "response.output_item.done":
+		if event.Item.Type != "function_call" {
+			if isProtocolOutputItem(event.Item.Type) {
+				idx := s.advance(event.Item.ID, event.OutputIndex, nil)
+				if err := s.emitOutputItemFinish(ctx, idx, event.Item); err != nil {
+					return messages.Message{}, false, err
+				}
+				// Python yields a chunk for a done reasoning item only when
+				// it carries encrypted_content, synthesized as
+				// {type,id,summary:[],encrypted_content,index}
+				// (base.py:6012-6026); without it the item yields nothing —
+				// emitting anyway would add an empty chunk per reasoning item
+				// (test_responses_stream.py:820-848).
+				if event.Item.Type == "reasoning" {
+					encrypted, _ := event.Item.Raw["encrypted_content"].(string)
+					if encrypted == "" {
+						return messages.Message{}, false, nil
+					}
+					chunk := messages.AI("")
+					chunk.ContentBlocks = []messages.ContentBlock{messages.ReasoningBlock{
+						ID:     event.Item.ID,
+						Extras: map[string]any{"encrypted_content": encrypted},
+						Index:  idx,
+					}}
+					if err := emitStream(ctx, s.cfg, chunk); err != nil {
+						return messages.Message{}, false, err
+					}
+					return chunk, true, nil
+				}
+				chunk := messages.AI("")
+				chunk.ContentBlocks = []messages.ContentBlock{contentBlockFromOutputItem(event.Item, idx)}
+				// Python appends a tool_call_chunk carrying the custom tool's
+				// text input as __arg1 (base.py:5976-5984) so the streamed
+				// call reaches consumers like an assembled one.
+				if event.Item.Type == "custom_tool_call" {
+					chunk.ContentBlocks = append(chunk.ContentBlocks, messages.ToolCallChunkBlock{
+						ID:    event.Item.CallID,
+						Name:  event.Item.Name,
+						Args:  fmt.Sprintf(`{"__arg1":%s}`, strconv.Quote(event.Item.Input)),
+						Index: idx,
+					})
+				}
+				if err := emitStream(ctx, s.cfg, chunk); err != nil {
+					return messages.Message{}, false, err
+				}
+				return chunk, true, nil
+			}
+			return messages.Message{}, false, nil
+		}
+		idx := s.functionCallIndex(event.Item.ID, event.OutputIndex)
+		call := s.upsertToolCall(idx)
 		if event.Item.CallID != "" {
 			call.ID = event.Item.CallID
 		}
 		if event.Item.Name != "" {
 			call.Name = event.Item.Name
 		}
+		streamed := s.argsByID(event.Item.ID, call.Arguments)
 		if event.Item.Arguments != "" {
 			call.Arguments = event.Item.Arguments
 		}
-		chunk := messages.AI("")
+		s.recordArgsByID(event.Item.ID, event.Item.Arguments)
 		toolCall, ok := call.toToolCall()
 		if ok {
-			chunk.ToolCalls = []messages.ToolCall{toolCall}
 			if err := s.emitProtocol(ctx, streamevents.Event{
 				Event: streamevents.EventContentBlockFinish,
-				Index: event.OutputIndex,
+				Index: idx,
 				Content: messages.ToolCallBlock{
 					ID:   toolCall.ID,
 					Name: toolCall.Name,
@@ -333,13 +460,9 @@ func (s *responseStream) consumeEvent(ctx context.Context) (messages.Message, bo
 				return messages.Message{}, false, err
 			}
 		} else {
-			chunk.InvalidToolCalls = []messages.ToolCall{{
-				ID:   call.ID,
-				Name: call.Name,
-			}}
 			if err := s.emitProtocol(ctx, streamevents.Event{
 				Event: streamevents.EventContentBlockFinish,
-				Index: event.OutputIndex,
+				Index: idx,
 				Content: messages.NonStandardContentBlock{
 					Type:  "invalid_tool_call",
 					Value: map[string]any{"id": call.ID, "name": call.Name},
@@ -348,16 +471,17 @@ func (s *responseStream) consumeEvent(ctx context.Context) (messages.Message, bo
 				return messages.Message{}, false, err
 			}
 		}
-		if err := emitStream(ctx, s.cfg, chunk); err != nil {
-			return messages.Message{}, false, err
-		}
-		return chunk, true, nil
+		// Python parity (base.py:5941-5948): the done item never re-emits the
+		// assembled call on the chunk stream — only the never-streamed tail
+		// of its arguments, if any (issue #1).
+		return s.remainingArgsTail(ctx, idx, streamed, event.Item.Arguments)
 	case "response.reasoning_summary_text.delta":
-		block := s.upsertReasoningBlock(event.OutputIndex)
+		idx := s.advance(cmp.Or(event.Item.ID, event.ItemID), event.OutputIndex, nil)
+		block := s.upsertReasoningBlock(idx)
 		block.text += event.Delta
 		if err := s.emitProtocol(ctx, streamevents.Event{
 			Event: streamevents.EventContentBlockDelta,
-			Index: event.OutputIndex,
+			Index: idx,
 			Delta: messages.NonStandardContentBlock{
 				Type:  "reasoning-delta",
 				Value: map[string]any{"reasoning": event.Delta},
@@ -368,20 +492,20 @@ func (s *responseStream) consumeEvent(ctx context.Context) (messages.Message, bo
 		chunk := messages.AI("")
 		chunk.ContentBlocks = []messages.ContentBlock{messages.ReasoningBlock{
 			Reasoning: event.Delta,
-			Index:     event.OutputIndex,
+			Index:     idx,
 		}}
 		if err := emitStream(ctx, s.cfg, chunk); err != nil {
 			return messages.Message{}, false, err
 		}
 		return chunk, true, nil
 	case "response.reasoning_summary_text.done":
-		block := s.upsertReasoningBlock(event.OutputIndex)
+		block := s.upsertReasoningBlock(s.advance(cmp.Or(event.Item.ID, event.ItemID), event.OutputIndex, nil))
 		if event.Text != "" {
 			block.text = event.Text
 		}
 		return messages.Message{}, false, nil
 	case "response.reasoning_summary_part.done":
-		block := s.upsertReasoningBlock(event.OutputIndex)
+		block := s.upsertReasoningBlock(s.advance(cmp.Or(event.Item.ID, event.ItemID), event.OutputIndex, nil))
 		if event.Part.Text != "" {
 			block.text = event.Part.Text
 		}
@@ -411,25 +535,54 @@ func (s *responseStream) consumeEvent(ctx context.Context) (messages.Message, bo
 		}); err != nil {
 			return messages.Message{}, false, err
 		}
-		// Surface response.completed's usage as a final usage-only chunk
-		// (Python's _stream_responses yields the same tail chunk). Streams
-		// without usage data (usage omitted or all-zero) yield nothing extra.
-		var usageChunk *messages.Message
-		if output.UsageMetadata != (messages.UsageMetadata{}) {
-			chunk := messages.AI("")
-			chunk.UsageMetadata = output.UsageMetadata
-			if err := emitStream(ctx, s.cfg, chunk); err != nil {
-				return messages.Message{}, false, err
+		// Recover never-streamed argument tails from response.output
+		// (base.py:5867-5872): when both done events were swallowed, the
+		// full tool arguments still reach the chunk stream through the
+		// final chunk. Python rides the tails on the same final chunk as
+		// the usage; Go merges them the same way.
+		var tailBlocks []messages.ContentBlock
+		if event.Response != nil {
+			for _, item := range event.Response.Output {
+				if item.Type != "function_call" {
+					continue
+				}
+				index, tracked := s.toolIndexByID[item.ID]
+				if !tracked {
+					continue
+				}
+				streamed := s.toolArgsByID[item.ID]
+				if strings.HasPrefix(item.Arguments, streamed) {
+					if tail := item.Arguments[len(streamed):]; tail != "" {
+						tailBlocks = append(tailBlocks, messages.ToolCallChunkBlock{
+							Args:  tail,
+							Index: index,
+						})
+					}
+					s.toolArgsByID[item.ID] = item.Arguments
+				}
 			}
-			usageChunk = &chunk
 		}
+		// Python's final chunk is unconditional (base.py:5865-5889 →
+		// 6070-6078): empty content plus the recovered argument tails, the
+		// usage, and the assembled message's response_metadata minus the id.
+		// (Python also carries structured-output `parsed`; Go's streaming
+		// structured output runs through a separate path.) This is the
+		// stream's terminal chunk.
+		chunk := messages.AI("")
+		chunk.ContentBlocks = tailBlocks
+		chunk.UsageMetadata = output.UsageMetadata
+		finalMetadata := make(map[string]any, len(output.ResponseMetadata))
+		maps.Copy(finalMetadata, output.ResponseMetadata)
+		delete(finalMetadata, "id")
+		chunk.ResponseMetadata = finalMetadata
+		if err := emitStream(ctx, s.cfg, chunk); err != nil {
+			return messages.Message{}, false, err
+		}
+		finalChunk := chunk
 		if err := emit(ctx, s.cfg, callbacks.EventChatModelEnd, nil, output, nil); err != nil {
 			return messages.Message{}, false, err
 		}
-		if usageChunk != nil {
-			return *usageChunk, true, nil
-		}
-		return messages.Message{}, false, nil
+		return finalChunk, true, nil
 	case "error", "response.failed":
 		// A transient server-error code is retryable like an HTTP 5xx
 		// (#41952); other in-band errors stay plain errors with the
@@ -460,8 +613,97 @@ func (s *responseStream) consumeEvent(ctx context.Context) (messages.Message, bo
 	}
 }
 
+// advance ports Python's _advance (base.py:5729-5778): identifies updates in
+// output or sub-indexes and increments the running content-block counter
+// accordingly. A nil subIdx tracks item-level blocks; an int subIdx tracks
+// sub-blocks inside one item (each part of a multi-part message gets its own
+// block).
+func (s *responseStream) advance(itemID string, outputIdx int, subIdx *int) int {
+	if pinned, ok := s.itemOutputIndices[itemID]; ok {
+		outputIdx = pinned
+	}
+	if subIdx == nil {
+		if s.currentOutputIndex != outputIdx {
+			s.currentIndex++
+		}
+	} else {
+		if s.currentOutputIndex != outputIdx || s.currentSubIndex != *subIdx {
+			s.currentIndex++
+		}
+		s.currentSubIndex = *subIdx
+	}
+	s.currentOutputIndex = outputIdx
+	return s.currentIndex
+}
+
+// functionCallIndex ports Python's _function_call_index (base.py:5780-5784):
+// a known item keeps the content index it started on; an unknown one
+// advances the counter and pins it.
+func (s *responseStream) functionCallIndex(itemID string, outputIdx int) int {
+	if index, ok := s.toolIndexByID[itemID]; ok {
+		return index
+	}
+	index := s.advance(itemID, outputIdx, nil)
+	if itemID != "" {
+		s.toolIndexByID[itemID] = index
+	}
+	return index
+}
+
 func (s *responseStream) emitError(ctx context.Context, err error) error {
 	return emit(ctx, s.cfg, callbacks.EventChatModelError, nil, nil, err)
+}
+
+// argsByID returns the streamed args accumulation for the item id, falling
+// back to the per-index accumulation when the stream carries no item ids.
+func (s *responseStream) argsByID(itemID, fallback string) string {
+	if itemID == "" {
+		return fallback
+	}
+	if args, ok := s.toolArgsByID[itemID]; ok {
+		return args
+	}
+	return fallback
+}
+
+// recordArgsByID applies Python's _remaining_function_call_arguments state
+// update (base.py:5696-5705): the accumulation advances to the full
+// arguments only when they extend what was streamed (a prefix); a divergent
+// payload corrects nothing.
+func (s *responseStream) recordArgsByID(itemID, full string) {
+	if itemID == "" {
+		return
+	}
+	streamed := s.toolArgsByID[itemID]
+	if strings.HasPrefix(full, streamed) {
+		s.toolArgsByID[itemID] = full
+	}
+}
+
+// remainingArgsTail forwards the missing suffix of a completed function
+// call's arguments as one final slice, mirroring Python's
+// _remaining_function_call_arguments (base.py:5696-5705): the done event
+// carries the full arguments, but re-sending them whole would double the
+// merged args — only the never-streamed tail goes out, and assembly stays
+// the consumer's job (issue #1). A done payload that diverges from what was
+// streamed (not a prefix) corrects nothing, like Python returning "".
+func (s *responseStream) remainingArgsTail(ctx context.Context, index int, streamed, full string) (messages.Message, bool, error) {
+	if full == "" || !strings.HasPrefix(full, streamed) {
+		return messages.Message{}, false, nil
+	}
+	remaining := full[len(streamed):]
+	if remaining == "" {
+		return messages.Message{}, false, nil
+	}
+	chunk := messages.AI("")
+	chunk.ContentBlocks = []messages.ContentBlock{messages.ToolCallChunkBlock{
+		Args:  remaining,
+		Index: index,
+	}}
+	if err := emitStream(ctx, s.cfg, chunk); err != nil {
+		return messages.Message{}, false, err
+	}
+	return chunk, true, nil
 }
 
 func emitStream(ctx context.Context, cfg runnables.Config, chunk messages.Message) error {
@@ -469,9 +711,11 @@ func emitStream(ctx context.Context, cfg runnables.Config, chunk messages.Messag
 }
 
 type streamEvent struct {
-	Type         string           `json:"type"`
-	Delta        string           `json:"delta"`
-	Text         string           `json:"text"`
+	Type  string `json:"type"`
+	Delta string `json:"delta"`
+	Text  string `json:"text"`
+	// Annotation rides response.output_text.annotation.added.
+	Annotation   map[string]any   `json:"annotation"`
 	OutputIndex  int              `json:"output_index"`
 	ContentIndex int              `json:"content_index"`
 	SummaryIndex int              `json:"summary_index"`

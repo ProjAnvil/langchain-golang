@@ -140,7 +140,9 @@ func TestStreamStopChunkEmittedWithoutStreamUsage(t *testing.T) {
 }
 
 // TestStreamStopChunkWithStreamUsage is the streamUsage=true contrast: the
-// terminal chunk carries both the stop reason and the merged usage.
+// terminal chunk carries the stop reason and the delta-event usage — for an
+// old-shape gateway that is output-only (chat_models.py:2810-2812 computes
+// from the delta alone; message_start usage never merges in).
 func TestStreamStopChunkWithStreamUsage(t *testing.T) {
 	server := streamUsageServer(t, `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}`)
 	defer server.Close()
@@ -158,8 +160,8 @@ func TestStreamStopChunkWithStreamUsage(t *testing.T) {
 		t.Fatalf("stop chunks: got %d want 1 (chunks: %+v)", len(stopChunks), chunks)
 	}
 	u := stopChunks[0].UsageMetadata
-	if u.InputTokens != 175 || u.OutputTokens != 5 {
-		t.Fatalf("stop chunk usage: input=%d output=%d", u.InputTokens, u.OutputTokens)
+	if u.InputTokens != 0 || u.OutputTokens != 5 {
+		t.Fatalf("stop chunk usage must be delta-only: input=%d output=%d", u.InputTokens, u.OutputTokens)
 	}
 }
 
@@ -180,26 +182,19 @@ func TestStreamRefusalProducesBlock(t *testing.T) {
 	_ = drainStream(t, stream)
 	out := finalOutput(t, recorder)
 
-	var rb *messages.RefusalBlock
+	// Python derives the refusal block downstream from response_metadata
+	// (test_refusal.py:92-99) — the message_delta never appends one, and the
+	// refusal text lives in stop_details.explanation.
 	for _, b := range out.ContentBlocks {
-		if r, ok := b.(messages.RefusalBlock); ok {
-			cpy := r
-			rb = &cpy
+		if _, ok := b.(messages.RefusalBlock); ok {
+			t.Fatalf("message_delta must not append a RefusalBlock: %+v", out.ContentBlocks)
 		}
-	}
-	if rb == nil {
-		t.Fatalf("no RefusalBlock in %v", out.ContentBlocks)
-	}
-	if rb.Refusal != "Cannot help." {
-		t.Fatalf("refusal text = %q", rb.Refusal)
-	}
-	if rb.Extras["category"] != "safety" {
-		t.Fatalf("extras = %v", rb.Extras)
 	}
 	if out.ResponseMetadata["stop_reason"] != "refusal" {
 		t.Fatalf("metadata = %v", out.ResponseMetadata)
 	}
-	if out.ResponseMetadata["stop_details"] == nil {
-		t.Fatal("stop_details must be captured in stream metadata")
+	details, _ := out.ResponseMetadata["stop_details"].(map[string]any)
+	if details == nil || details["category"] != "safety" || details["explanation"] != "Cannot help." {
+		t.Fatalf("stop_details = %v", out.ResponseMetadata["stop_details"])
 	}
 }

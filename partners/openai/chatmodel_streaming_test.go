@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -296,8 +297,10 @@ func TestResponseStreamIgnoredEvents(t *testing.T) {
 		}
 		chunks = append(chunks, chunk)
 	}
-	if len(chunks) != 1 || chunks[0].Content != "real" {
-		t.Fatalf("chunks = %#v, want a single 'real' chunk", chunks)
+	// Python parity: response.completed yields an unconditional terminal
+	// chunk (base.py:5865-5889), so 'real' + the empty terminal chunk.
+	if len(chunks) != 2 || chunks[0].Content != "real" || chunks[1].Content != "" {
+		t.Fatalf("chunks = %#v, want 'real' + terminal chunk", chunks)
 	}
 }
 
@@ -355,6 +358,12 @@ func TestResponseStreamCompletedWithoutResponse(t *testing.T) {
 	if err != nil || !ok || chunk.Content != "hi" {
 		t.Fatalf("chunk = %+v ok=%v err=%v", chunk, ok, err)
 	}
+	// Python parity: completed yields the terminal chunk even without a
+	// response payload or usage (base.py:5865-5889).
+	terminal, ok, err := stream.Next(t.Context())
+	if err != nil || !ok || terminal.Content != "" {
+		t.Fatalf("terminal chunk = %+v ok=%v err=%v", terminal, ok, err)
+	}
 	if _, ok, err := stream.Next(t.Context()); err != nil || ok {
 		t.Fatalf("expected stream end, ok=%v err=%v", ok, err)
 	}
@@ -388,7 +397,10 @@ func TestResponseStreamFunctionCallWithoutArguments(t *testing.T) {
 	}
 	defer stream.Close()
 
-	var last messages.Message
+	// Python parity (issue #1): a no-args call forwards as its start slice
+	// only — the done item re-emits nothing (empty tail), assembly is the
+	// consumer's merge job.
+	var chunks []messages.Message
 	for {
 		chunk, ok, err := stream.Next(t.Context())
 		if err != nil {
@@ -397,13 +409,14 @@ func TestResponseStreamFunctionCallWithoutArguments(t *testing.T) {
 		if !ok {
 			break
 		}
-		last = chunk
+		chunks = append(chunks, chunk)
 	}
-	if len(last.ToolCalls) != 1 {
-		t.Fatalf("tool calls = %#v", last.ToolCalls)
+	if len(chunks) != 2 {
+		t.Fatalf("chunks = %d, want 2 (start slice + terminal): %+v", len(chunks), chunks)
 	}
-	if last.ToolCalls[0].ID != "call_1" || last.ToolCalls[0].Name != "noop" || last.ToolCalls[0].Args != nil {
-		t.Fatalf("tool call = %#v", last.ToolCalls[0])
+	slice := messages.BlockToMap(chunks[0].ContentBlocks[0])
+	if slice["type"] != "tool_call_chunk" || slice["id"] != "call_1" || slice["name"] != "noop" {
+		t.Fatalf("start slice = %#v", slice)
 	}
 }
 
@@ -474,23 +487,19 @@ func TestChatCompletionsStreamInvalidToolCallArguments(t *testing.T) {
 	}
 	defer stream.Close()
 
-	// The unparseable args slice is forwarded incrementally first (#41257)...
+	// The unparseable args slice is forwarded incrementally (#41257); the
+	// stream ends there — flagging the args as an invalid tool call is the
+	// consumer's parse job (Python's parse_partial_json in init_tool_calls),
+	// never a re-assembly on [DONE] (issue #1).
 	chunk, ok, err := stream.Next(t.Context())
 	if err != nil || !ok {
 		t.Fatalf("Next: ok=%v err=%v", ok, err)
 	}
-	if block := messages.BlockToMap(chunk.ContentBlocks[0]); block["id"] != "call_1" {
+	if block := messages.BlockToMap(chunk.ContentBlocks[0]); block["id"] != "call_1" || block["args"] != "{bad json}" {
 		t.Fatalf("slice block = %#v", block)
 	}
-	// ...then the terminal [DONE] chunk carries the invalid call.
-	if chunk, ok, err = stream.Next(t.Context()); err != nil || !ok {
-		t.Fatalf("Next: ok=%v err=%v", ok, err)
-	}
-	if len(chunk.ToolCalls) != 0 || len(chunk.InvalidToolCalls) != 1 {
-		t.Fatalf("tool calls = %#v invalid = %#v", chunk.ToolCalls, chunk.InvalidToolCalls)
-	}
-	if chunk.InvalidToolCalls[0].ID != "call_1" || chunk.InvalidToolCalls[0].Name != "search" {
-		t.Fatalf("invalid tool call = %#v", chunk.InvalidToolCalls[0])
+	if _, ok, err = stream.Next(t.Context()); err != nil || ok {
+		t.Fatalf("expected stream end, ok=%v err=%v", ok, err)
 	}
 }
 
@@ -518,6 +527,13 @@ func TestChatCompletionsStreamEOFWithoutDone(t *testing.T) {
 	}
 	defer stream.Close()
 
+	// Python yields an empty chunk for every choices-less event (base.py:
+	// 1698-1714) — the keepalive comment stays skipped, the {"choices":[]}
+	// event yields an empty chunk, then the content chunk.
+	empty, ok, err := stream.Next(t.Context())
+	if err != nil || !ok || empty.Content != "" {
+		t.Fatalf("empty chunk = %+v ok=%v err=%v", empty, ok, err)
+	}
 	chunk, ok, err := stream.Next(t.Context())
 	if err != nil || !ok || chunk.Content != "hi" {
 		t.Fatalf("chunk = %+v ok=%v err=%v", chunk, ok, err)
@@ -809,7 +825,14 @@ func TestResponseStreamOutputIndexDriftToolCalls(t *testing.T) {
 	}
 	defer stream.Close()
 
-	var toolCalls []messages.ToolCall
+	// Python parity (issue #1): the chunk stream is slice-only, so the test
+	// plays the consumer — merging tool_call_chunk slices per index and
+	// parsing the concatenated args — and asserts each item's call keeps its
+	// own id and arguments despite the index drift on the done events.
+	type mergedCall struct {
+		id, name, args string
+	}
+	merged := make(map[int]*mergedCall)
 	for {
 		chunk, ok, err := stream.Next(t.Context())
 		if err != nil {
@@ -818,9 +841,48 @@ func TestResponseStreamOutputIndexDriftToolCalls(t *testing.T) {
 		if !ok {
 			break
 		}
-		toolCalls = append(toolCalls, chunk.ToolCalls...)
+		if len(chunk.ToolCalls) != 0 {
+			t.Fatalf("chunk must not carry assembled tool calls: %+v", chunk.ToolCalls)
+		}
+		for i, block := range chunk.ContentBlocks {
+			m := messages.BlockToMap(block)
+			if m["type"] != "tool_call_chunk" {
+				continue
+			}
+			index := i
+			switch v := m["index"].(type) {
+			case int:
+				index = v
+			case float64:
+				index = int(v)
+			}
+			call := merged[index]
+			if call == nil {
+				call = &mergedCall{}
+				merged[index] = call
+			}
+			if id, _ := m["id"].(string); id != "" && call.id == "" {
+				call.id = id
+			}
+			if name, _ := m["name"].(string); name != "" && call.name == "" {
+				call.name = name
+			}
+			if args, _ := m["args"].(string); args != "" {
+				call.args += args
+			}
+		}
 	}
-	// Each item's assembled tool call keeps its own id and arguments.
+	var toolCalls []messages.ToolCall
+	for _, index := range slices.Sorted(maps.Keys(merged)) {
+		call := merged[index]
+		parsed := messages.ToolCall{ID: call.id, Name: call.name, Args: map[string]any{}}
+		if call.args != "" {
+			if err := json.Unmarshal([]byte(call.args), &parsed.Args); err != nil {
+				t.Fatalf("merge args %q: %v", call.args, err)
+			}
+		}
+		toolCalls = append(toolCalls, parsed)
+	}
 	if len(toolCalls) != 2 {
 		t.Fatalf("tool calls = %#v, want 2", toolCalls)
 	}
@@ -905,9 +967,10 @@ func TestResponseStreamOutputIndexDriftReasoning(t *testing.T) {
 		t.Fatalf("streamed text = %q", text)
 	}
 
-	// Both reasoning item chunks (added + done) carry a "summary" key; both must
-	// stay on index 0, and the done chunk must attach the summary text
-	// accumulated before the drifted done event.
+	// Python parity: only the ADDED reasoning item carries a "summary" key —
+	// a done item without encrypted_content yields no chunk
+	// (base.py:6012-6026, test_responses_stream.py:820-848) — and it stays
+	// on index 0 despite the drifted done event.
 	var itemBlocks []map[string]any
 	for _, chunk := range chunks {
 		for _, block := range chunk.ContentBlocks {
@@ -917,8 +980,8 @@ func TestResponseStreamOutputIndexDriftReasoning(t *testing.T) {
 			}
 		}
 	}
-	if len(itemBlocks) != 2 {
-		t.Fatalf("reasoning item blocks = %d, want 2 (added + done): %+v", len(itemBlocks), itemBlocks)
+	if len(itemBlocks) != 1 {
+		t.Fatalf("reasoning item blocks = %d, want 1 (added only): %+v", len(itemBlocks), itemBlocks)
 	}
 	for i, m := range itemBlocks {
 		if m["index"] != 0 {
@@ -946,5 +1009,416 @@ func TestResponseStreamOutputIndexDriftReasoning(t *testing.T) {
 	}
 	if got := messages.BlockToMap(reasoningFinish.Content)["reasoning"]; got != "thinking" {
 		t.Fatalf("reasoning finish text = %v, want %q (summary text must attach to the pinned block)", got, "thinking")
+	}
+}
+
+// TestResponseStreamArgsOnlyOnDoneForwardedAsTail locks the Python-parity
+// reconciliation (base.py:5696-5705, 5941-5948): when a function call's args
+// never streamed as deltas, the done event forwards the full arguments as one
+// tail slice — never an assembled tool call — and a done payload that
+// diverges from what was streamed (not a prefix) corrects nothing.
+func TestResponseStreamArgsOnlyOnDoneForwardedAsTail(t *testing.T) {
+	t.Run("no deltas forwards full args as one slice", func(t *testing.T) {
+		server := sseServer(t,
+			`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"echo","arguments":""}}`+"\n\n"+
+				`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"echo","arguments":"{\"x\":1}"}}`+"\n\n"+
+				sseCompleted,
+		)
+		model := NewChatModel(
+			modelconfig.WithBaseURL(server.URL),
+			modelconfig.WithModel("gpt-test"),
+		)
+		stream, err := model.Stream(t.Context(), []messages.Message{messages.Human("hi")})
+		if err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		defer stream.Close()
+
+		var chunks []messages.Message
+		for {
+			chunk, ok, err := stream.Next(t.Context())
+			if err != nil {
+				t.Fatalf("Next: %v", err)
+			}
+			if !ok {
+				break
+			}
+			chunks = append(chunks, chunk)
+		}
+		// start slice + full-args tail + the unconditional completed
+		// terminal chunk
+		if len(chunks) != 3 {
+			t.Fatalf("chunks = %d, want 3: %+v", len(chunks), chunks)
+		}
+		if start := messages.BlockToMap(chunks[0].ContentBlocks[0]); start["id"] != "call_1" || start["name"] != "echo" {
+			t.Fatalf("start slice = %#v", start)
+		}
+		tail := messages.BlockToMap(chunks[1].ContentBlocks[0])
+		if tail["type"] != "tool_call_chunk" || tail["args"] != `{"x":1}` {
+			t.Fatalf("tail slice = %#v", tail)
+		}
+	})
+
+	t.Run("divergent done payload corrects nothing", func(t *testing.T) {
+		server := sseServer(t,
+			`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"echo","arguments":""}}`+"\n\n"+
+				`data: {"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":"{\"x\":"}`+"\n\n"+
+				`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"echo","arguments":"totally different"}}`+"\n\n"+
+				sseCompleted,
+		)
+		model := NewChatModel(
+			modelconfig.WithBaseURL(server.URL),
+			modelconfig.WithModel("gpt-test"),
+		)
+		stream, err := model.Stream(t.Context(), []messages.Message{messages.Human("hi")})
+		if err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		defer stream.Close()
+
+		var chunks []messages.Message
+		for {
+			chunk, ok, err := stream.Next(t.Context())
+			if err != nil {
+				t.Fatalf("Next: %v", err)
+			}
+			if !ok {
+				break
+			}
+			chunks = append(chunks, chunk)
+		}
+		// start slice + delta + the unconditional completed terminal chunk
+		if len(chunks) != 3 {
+			t.Fatalf("chunks = %d, want 3: %+v", len(chunks), chunks)
+		}
+	})
+}
+
+// TestResponseStreamCompletedRecoversNeverStreamedArgs ports Python's
+// test_responses_stream_function_call_arguments_done final_event="
+// response.completed" parametrization (test_responses_stream.py:1369-1385):
+// when both done events are stripped, the full tool arguments still reach
+// the chunk stream through the final chunk's tail slices.
+func TestResponseStreamCompletedRecoversNeverStreamedArgs(t *testing.T) {
+	server := sseServer(t,
+		`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"echo","arguments":""}}`+"\n\n"+
+			`data: {"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":"{\"x\":"}`+"\n\n"+
+			`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"echo","arguments":""}}`+"\n\n"+
+			`data: {"type":"response.completed","response":{"id":"resp_1","model":"gpt-test","output":[{"id":"fc_1","type":"function_call","call_id":"call_1","name":"echo","arguments":"{\"x\":1}"}],"usage":{}}}`+"\n\n",
+	)
+	model := NewChatModel(
+		modelconfig.WithBaseURL(server.URL),
+		modelconfig.WithModel("gpt-test"),
+	)
+	stream, err := model.Stream(t.Context(), []messages.Message{messages.Human("hi")})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	defer stream.Close()
+
+	var chunks []messages.Message
+	for {
+		chunk, ok, err := stream.Next(t.Context())
+		if err != nil {
+			t.Fatalf("Next: %v", err)
+		}
+		if !ok {
+			break
+		}
+		chunks = append(chunks, chunk)
+	}
+	if len(chunks) != 3 {
+		t.Fatalf("chunks = %d, want 3 (start slice + delta + completed tail): %+v", len(chunks), chunks)
+	}
+	tail := messages.BlockToMap(chunks[2].ContentBlocks[0])
+	if tail["type"] != "tool_call_chunk" || tail["args"] != `1}` || tail["index"] != 0 {
+		t.Fatalf("completed tail = %#v", tail)
+	}
+}
+
+// TestResponseStreamCreatedCarriesResponseID ports Python's shape
+// (base.py:5844-5847, test_responses_stream.py:764): response.created yields
+// a chunk carrying the provider id so aggregated messages keep it.
+func TestResponseStreamCreatedCarriesResponseID(t *testing.T) {
+	server := sseServer(t,
+		`data: {"type":"response.created","response":{"id":"resp_9","model":"gpt-test"}}`+"\n\n"+
+			`data: {"type":"response.output_text.delta","output_index":0,"delta":"hi"}`+"\n\n"+
+			sseCompleted,
+	)
+	model := NewChatModel(modelconfig.WithBaseURL(server.URL), modelconfig.WithModel("gpt-test"))
+	stream, err := model.Stream(t.Context(), []messages.Message{messages.Human("hi")})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	defer stream.Close()
+
+	chunk, ok, err := stream.Next(t.Context())
+	if err != nil || !ok {
+		t.Fatalf("Next: ok=%v err=%v", ok, err)
+	}
+	if chunk.ID != "resp_9" || chunk.ResponseMetadata["id"] != "resp_9" {
+		t.Fatalf("created chunk = %+v (id=%q)", chunk.ResponseMetadata, chunk.ID)
+	}
+}
+
+// TestResponseStreamAnnotationAddedForwarded ports Python's shape
+// (base.py:5819-5833): each output_text.annotation.added yields a text block
+// chunk carrying the formatted annotation.
+func TestResponseStreamAnnotationAddedForwarded(t *testing.T) {
+	server := sseServer(t,
+		`data: {"type":"response.output_text.annotation.added","output_index":0,"annotation":{"type":"url_citation","url":"https://x"}}`+"\n\n"+
+			sseCompleted,
+	)
+	model := NewChatModel(modelconfig.WithBaseURL(server.URL), modelconfig.WithModel("gpt-test"))
+	stream, err := model.Stream(t.Context(), []messages.Message{messages.Human("hi")})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	defer stream.Close()
+
+	chunk, ok, err := stream.Next(t.Context())
+	if err != nil || !ok {
+		t.Fatalf("Next: ok=%v err=%v", ok, err)
+	}
+	block := messages.BlockToMap(chunk.ContentBlocks[0])
+	if block["type"] != "text" {
+		t.Fatalf("annotation block = %#v", block)
+	}
+	annotations, _ := block["annotations"].([]any)
+	if len(annotations) != 1 {
+		t.Fatalf("annotations = %#v", block["annotations"])
+	}
+	if ann, _ := annotations[0].(map[string]any); ann["url"] != "https://x" {
+		t.Fatalf("annotation = %#v", annotations[0])
+	}
+}
+
+// TestResponseStreamCustomToolCallEmitsArg1Slice ports Python's shape
+// (base.py:5976-5984): a custom_tool_call done item appends a tool_call_chunk
+// carrying the text input wrapped as {"__arg1": ...}.
+func TestResponseStreamCustomToolCallEmitsArg1Slice(t *testing.T) {
+	server := sseServer(t,
+		`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"ct_1","type":"custom_tool_call","call_id":"call_ct","name":"grammar","input":"abc"}}`+"\n\n"+
+			sseCompleted,
+	)
+	model := NewChatModel(modelconfig.WithBaseURL(server.URL), modelconfig.WithModel("gpt-test"))
+	stream, err := model.Stream(t.Context(), []messages.Message{messages.Human("hi")})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	defer stream.Close()
+
+	chunk, ok, err := stream.Next(t.Context())
+	if err != nil || !ok {
+		t.Fatalf("Next: ok=%v err=%v", ok, err)
+	}
+	var sawArg1 bool
+	for _, block := range chunk.ContentBlocks {
+		m := messages.BlockToMap(block)
+		if m["type"] == "tool_call_chunk" {
+			if m["id"] != "call_ct" || m["args"] != `{"__arg1":"abc"}` {
+				t.Fatalf("__arg1 slice = %#v", m)
+			}
+			sawArg1 = true
+		}
+	}
+	if !sawArg1 {
+		t.Fatalf("no __arg1 slice on chunk: %+v", chunk.ContentBlocks)
+	}
+}
+
+// TestResponseStreamEncryptedReasoningShapes ports both encrypted-content
+// rules: the added item pops encrypted_content (base.py:6006-6011 — keeping it
+// doubles the merged string), and the done item synthesizes
+// {id, summary:[], encrypted_content} (base.py:6012-6026).
+func TestResponseStreamEncryptedReasoningShapes(t *testing.T) {
+	server := sseServer(t,
+		`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"rs_1","type":"reasoning","summary":[],"encrypted_content":"enc"}}`+"\n\n"+
+			`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"rs_1","type":"reasoning","summary":[{"type":"summary_text","text":"t"}],"encrypted_content":"enc"}}`+"\n\n"+
+			sseCompleted,
+	)
+	model := NewChatModel(modelconfig.WithBaseURL(server.URL), modelconfig.WithModel("gpt-test"))
+	stream, err := model.Stream(t.Context(), []messages.Message{messages.Human("hi")})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	defer stream.Close()
+
+	added, ok, err := stream.Next(t.Context())
+	if err != nil || !ok {
+		t.Fatalf("added chunk: ok=%v err=%v", ok, err)
+	}
+	addedBlock := messages.BlockToMap(added.ContentBlocks[0])
+	if _, has := addedBlock["encrypted_content"]; has {
+		t.Fatalf("added reasoning must drop encrypted_content: %#v", addedBlock)
+	}
+
+	done, ok, err := stream.Next(t.Context())
+	if err != nil || !ok {
+		t.Fatalf("done chunk: ok=%v err=%v", ok, err)
+	}
+	doneBlock := messages.BlockToMap(done.ContentBlocks[0])
+	if doneBlock["id"] != "rs_1" || doneBlock["encrypted_content"] != "enc" {
+		t.Fatalf("done reasoning block = %#v", doneBlock)
+	}
+	if summary, _ := doneBlock["summary"].([]any); len(summary) != 0 {
+		t.Fatalf("done reasoning must synthesize summary []: %#v", doneBlock)
+	}
+}
+
+// TestResponseStreamBuiltInToolAddedYieldsNothing locks the added-event rule
+// (base.py:5890-5911): only message/function_call/reasoning items yield on
+// added; built-in tool items yield nothing until their done event.
+func TestResponseStreamBuiltInToolAddedYieldsNothing(t *testing.T) {
+	server := sseServer(t,
+		`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"ws_1","type":"web_search_call","status":"in_progress"}}`+"\n\n"+
+			`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"ws_1","type":"web_search_call","status":"completed"}}`+"\n\n"+
+			sseCompleted,
+	)
+	model := NewChatModel(modelconfig.WithBaseURL(server.URL), modelconfig.WithModel("gpt-test"))
+	stream, err := model.Stream(t.Context(), []messages.Message{messages.Human("hi")})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	defer stream.Close()
+
+	// First chunk is the done item's raw dump, not an added skeleton.
+	chunk, ok, err := stream.Next(t.Context())
+	if err != nil || !ok {
+		t.Fatalf("Next: ok=%v err=%v", ok, err)
+	}
+	block := messages.BlockToMap(chunk.ContentBlocks[0])
+	if block["type"] != "web_search_call" || block["status"] != "completed" {
+		t.Fatalf("first chunk must be the done dump: %#v", block)
+	}
+}
+
+// TestResponseStreamMultiPartTextSplitsBlocks ports Python's multi-part
+// shape (base.py:5760-5778 docstring, test_responses_stream.py:673-679): one
+// message item with two output_text parts yields TWO text blocks on running
+// indexes — content_index drives the sub-block counter — and the parts do
+// not concatenate into one block.
+func TestResponseStreamMultiPartTextSplitsBlocks(t *testing.T) {
+	server := sseServer(t,
+		`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant"}}`+"\n\n"+
+			`data: {"type":"response.output_text.delta","output_index":0,"content_index":0,"item_id":"msg_1","delta":"text block one"}`+"\n\n"+
+			`data: {"type":"response.output_text.done","output_index":0,"content_index":0,"item_id":"msg_1","text":"text block one"}`+"\n\n"+
+			`data: {"type":"response.output_text.delta","output_index":0,"content_index":1,"item_id":"msg_1","delta":"another text block"}`+"\n\n"+
+			`data: {"type":"response.output_text.done","output_index":0,"content_index":1,"item_id":"msg_1","text":"another text block"}`+"\n\n"+
+			sseCompleted,
+	)
+	model := NewChatModel(modelconfig.WithBaseURL(server.URL), modelconfig.WithModel("gpt-test"))
+	stream, err := model.Stream(t.Context(), []messages.Message{messages.Human("hi")})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	defer stream.Close()
+
+	type part struct {
+		index int
+		id    any
+	}
+	var parts []part
+	for {
+		chunk, ok, err := stream.Next(t.Context())
+		if err != nil {
+			t.Fatalf("Next: %v", err)
+		}
+		if !ok {
+			break
+		}
+		for _, block := range chunk.ContentBlocks {
+			m := messages.BlockToMap(block)
+			if m["type"] == "text" {
+				parts = append(parts, part{index: m["index"].(int), id: m["id"]})
+			}
+		}
+	}
+	// The two done chunks each stamp their part: running indexes 0 and 1
+	// (the first content block of the stream), both carrying msg_1.
+	if len(parts) != 2 {
+		t.Fatalf("text parts = %+v, want 2 (one per sub-block)", parts)
+	}
+	if parts[0].id != "msg_1" || parts[1].id != "msg_1" {
+		t.Fatalf("part ids = %+v", parts)
+	}
+}
+
+// TestResponseStreamMessagePhaseAddedBlock ports Python's phase handling
+// (base.py:5893-5902): a phased message item yields an empty text block
+// carrying the phase on its running index.
+func TestResponseStreamMessagePhaseAddedBlock(t *testing.T) {
+	server := sseServer(t,
+		`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","phase":"reasoning"}}`+"\n\n"+
+			sseCompleted,
+	)
+	model := NewChatModel(modelconfig.WithBaseURL(server.URL), modelconfig.WithModel("gpt-test"))
+	stream, err := model.Stream(t.Context(), []messages.Message{messages.Human("hi")})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	defer stream.Close()
+
+	chunk, ok, err := stream.Next(t.Context())
+	if err != nil || !ok {
+		t.Fatalf("phase chunk: ok=%v err=%v", ok, err)
+	}
+	block := messages.BlockToMap(chunk.ContentBlocks[0])
+	if block["type"] != "text" || block["phase"] != "reasoning" || block["index"] != 0 {
+		t.Fatalf("phase block = %#v", block)
+	}
+}
+
+// TestResponseStreamCompletedSkipsUnknownFunctionCallItems covers the
+// completed-recovery guard (base.py:5869-5870): function_call items the
+// stream never saw (no added event) recover nothing, and an output_item.done
+// carrying an untracked item id falls back to the per-index accumulation.
+func TestResponseStreamCompletedSkipsUnknownFunctionCallItems(t *testing.T) {
+	server := sseServer(t,
+		`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"echo","arguments":""}}`+"\n\n"+
+			`data: {"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":"{\"x\":"}`+"\n\n"+
+			// A done event for an item the added map never saw exercises the
+			// argsByID fallback.
+			`data: {"type":"response.output_item.done","output_index":1,"item":{"id":"fc_unknown","type":"function_call","call_id":"call_2","name":"other","arguments":"{}"}}`+"\n\n"+
+			// The completed payload carries an unknown function_call plus a
+			// non-function item; neither recovers a tail.
+			`data: {"type":"response.completed","response":{"id":"resp_1","model":"gpt-test","output":[{"id":"fc_other","type":"function_call","call_id":"call_9","name":"x","arguments":"{\"z\":1}"},{"id":"m_1","type":"message","role":"assistant"}],"usage":{}}}`+"\n\n",
+	)
+	model := NewChatModel(modelconfig.WithBaseURL(server.URL), modelconfig.WithModel("gpt-test"))
+	stream, err := model.Stream(t.Context(), []messages.Message{messages.Human("hi")})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	defer stream.Close()
+
+	var tailArgs []string
+	for {
+		chunk, ok, err := stream.Next(t.Context())
+		if err != nil {
+			t.Fatalf("Next: %v", err)
+		}
+		if !ok {
+			break
+		}
+		for _, block := range chunk.ContentBlocks {
+			m := messages.BlockToMap(block)
+			if m["type"] == "tool_call_chunk" {
+				if args, _ := m["args"].(string); args != "" {
+					tailArgs = append(tailArgs, args)
+				}
+			}
+		}
+	}
+	// Only fc_1's streamed delta and fc_unknown's full-args tail (untracked
+	// id → fallback to the per-index accumulation, which was empty) appear;
+	// fc_other recovers nothing (unknown id at completed).
+	want := []string{`{"x":`, `{}`}
+	if len(tailArgs) != len(want) {
+		t.Fatalf("tail args = %v, want %v", tailArgs, want)
+	}
+	for i := range want {
+		if tailArgs[i] != want[i] {
+			t.Fatalf("tail args = %v, want %v", tailArgs, want)
+		}
 	}
 }

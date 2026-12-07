@@ -269,8 +269,10 @@ func (s *ChatModelStream) finishBlock(index int, block messages.ContentBlock) {
 		s.blocks[index] = m
 	case "tool_call":
 		call := toolCallFromMap(m)
-		s.toolCalls = append(s.toolCalls, call)
-		delete(s.toolChunks, index)
+		if !s.hasToolCallID(call.ID) {
+			s.toolCalls = append(s.toolCalls, call)
+		}
+		s.dropToolChunksByID(call.ID, index)
 		s.blocks[index] = m
 	case "invalid_tool_call":
 		call := toolCallFromMap(m)
@@ -311,10 +313,50 @@ func (s *ChatModelStream) finish(output messages.Message) {
 	s.done = true
 }
 
+// hasToolCallID reports whether a call with the id was already finalized.
+// Anonymous calls (empty id) can never match, mirroring Python's v1
+// dedupe-by-id (ai.py init_tool_calls), which leaves index-less chunks alone.
+func (s *ChatModelStream) hasToolCallID(id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, call := range s.toolCalls {
+		if call.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// dropToolChunksByID retires the slice-accumulated chunk for an assembled
+// call: an id-bearing finish closes every toolChunk with that id (at any
+// index, so a finish arriving under a different wire index cannot leave a
+// duplicate for sweepToolChunks), and drops its stale block. Anonymous calls
+// only close the chunk at the finishing index.
+func (s *ChatModelStream) dropToolChunksByID(id string, index int) {
+	delete(s.toolChunks, index)
+	delete(s.blocks, index)
+	if id == "" {
+		return
+	}
+	for chunkIndex, chunk := range s.toolChunks {
+		if chunk.ID == id {
+			delete(s.toolChunks, chunkIndex)
+			delete(s.blocks, chunkIndex)
+		}
+	}
+}
+
 func (s *ChatModelStream) sweepToolChunks() {
 	indexes := slices.Sorted(maps.Keys(s.toolChunks))
 	for _, index := range indexes {
 		chunk := s.toolChunks[index]
+		// An id already finalized by an assembled finish must not sweep back
+		// in (Python's v1 id dedupe); anonymous chunks always sweep.
+		if s.hasToolCallID(chunk.ID) {
+			delete(s.toolChunks, index)
+			continue
+		}
 		call := messages.ToolCall{ID: chunk.ID, Name: chunk.Name}
 		if chunk.Args != "" {
 			if err := json.Unmarshal([]byte(chunk.Args), &call.Args); err != nil {

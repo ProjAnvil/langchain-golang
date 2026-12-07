@@ -35,6 +35,9 @@ type ChatModel struct {
 	parallelToolCalls  *bool
 	responseFormat     map[string]any
 	streamChunkTimeout time.Duration
+	// streamUsage mirrors Python's stream_usage (base.py:936): nil defers to
+	// the default resolution in shouldStreamUsage; WithStreamUsage pins it.
+	streamUsage *bool
 	// Sampling knobs mirroring Python BaseChatOpenAI's optional fields
 	// (chat_models/base.py:753-781, 963). All are sent on the Chat
 	// Completions API; only top_p also applies to the Responses API
@@ -330,6 +333,33 @@ func (m ChatModel) WithStreamChunkTimeout(d time.Duration) ChatModel {
 	}
 	next.streamChunkTimeout = d
 	return next
+}
+
+// WithStreamUsage returns a copy of the model with stream_usage pinned,
+// mirroring Python ChatOpenAI(stream_usage=...): when true the Chat
+// Completions stream sends stream_options.include_usage; when false it never
+// does. Unset (the default) defers to shouldStreamUsage's resolution.
+func (m ChatModel) WithStreamUsage(enabled bool) ChatModel {
+	next := m
+	next.streamUsage = &enabled
+	return next
+}
+
+// shouldStreamUsage resolves the stream_usage default for the Chat
+// Completions stream. Python defaults it on only when no custom base URL or
+// client is configured (base.py:1489-1508); an unset value then still opts
+// in for Azure endpoints (base.py:1917-1934). Go cannot distinguish an
+// explicitly-set default URL from an unset one, so a URL equal to the SDK
+// default counts as default-eligible.
+func (m ChatModel) shouldStreamUsage() bool {
+	if m.streamUsage != nil {
+		return *m.streamUsage
+	}
+	base := strings.TrimRight(m.config.BaseURL, "/")
+	if strings.Contains(base, "azure.com") {
+		return true
+	}
+	return m.config.HTTPClient == nil && base == defaultBaseURL
 }
 
 // WithStructuredOutput returns a copy of the model configured for provider-native
@@ -651,6 +681,9 @@ type responsePayload struct {
 	Model  string       `json:"model"`
 	Output []outputItem `json:"output"`
 	Usage  usagePayload `json:"usage"`
+	// ServiceTier rides the response and drives the tier-prefixed usage
+	// detail keys (base.py:4779-4802).
+	ServiceTier string `json:"service_tier,omitempty"`
 	// Status and IncompleteDetails come from Responses API payloads
 	// ("completed", "incomplete", "failed"; incomplete_details.reason).
 	Status            string         `json:"status,omitempty"`
@@ -675,6 +708,14 @@ type outputItem struct {
 	Arguments string          `json:"arguments"`
 	Input     string          `json:"input"`
 	Raw       map[string]any  `json:"-"`
+}
+
+// deleteEncryptedContent drops the encrypted_content key from the item's raw
+// map: Python pops it on the added event because it is only complete on the
+// done event, and blocks sharing an index merge by concatenation
+// (base.py:6006-6011).
+func (o outputItem) deleteEncryptedContent() {
+	delete(o.Raw, "encrypted_content")
 }
 
 func (o *outputItem) UnmarshalJSON(data []byte) error {
@@ -810,14 +851,17 @@ func (r responsePayload) toMessage() messages.Message {
 			message.ResponseMetadata[key] = value
 		}
 	}
-	message.UsageMetadata = r.Usage.toUsageMetadata()
+	message.UsageMetadata = r.Usage.toUsageMetadata(r.ServiceTier)
 	return message
 }
 
-// toUsageMetadata converts a Responses-shaped usage payload (also produced by
-// normalizing Chat Completions usage) into the core UsageMetadata, including
-// cached-input and reasoning-output details when the payload carries them.
-func (u usagePayload) toUsageMetadata() messages.UsageMetadata {
+// toUsageMetadata converts a Responses-shaped usage payload into the core
+// UsageMetadata, mirroring Python's _create_usage_metadata_responses
+// (base.py:4770-4813): cached-input and reasoning-output details ride along,
+// and a priority/flex service_tier renames the detail keys with the tier
+// prefix plus a tier remainder count (tier-priced tokens are counted
+// separately). The Responses mapping never reads audio tokens.
+func (u usagePayload) toUsageMetadata(serviceTier string) messages.UsageMetadata {
 	total := u.TotalTokens
 	if total == 0 {
 		// Gateways omit the total; core's convention (and base.py:4611)
@@ -829,20 +873,46 @@ func (u usagePayload) toUsageMetadata() messages.UsageMetadata {
 		OutputTokens: u.OutputTokens,
 		TotalTokens:  total,
 	}
+	prefix, tiered := serviceTierPrefix(serviceTier)
 	if details := u.InputTokensDetails; details != nil {
 		md.InputTokenDetails = &messages.InputTokenDetails{
 			CacheRead:     details.CachedTokens,
 			CacheCreation: details.CacheWriteTokens,
-			Audio:         details.AudioTokens,
+		}
+		if tiered {
+			// Tier-priced tokens get their own counts; the shared keys move
+			// under the tier prefix (base.py:4787-4802).
+			md.InputTokenDetails.CacheRead = 0
+			md.InputTokenDetails.CacheCreation = 0
+			md.InputTokenDetails.Extras = map[string]any{
+				prefix + "cache_read":     details.CachedTokens,
+				prefix + "cache_creation": details.CacheWriteTokens,
+				serviceTier:               u.InputTokens - details.CachedTokens,
+			}
 		}
 	}
-	if details := u.OutputTokensDetails; details != nil && (details.ReasoningTokens > 0 || details.AudioTokens > 0) {
+	if details := u.OutputTokensDetails; details != nil {
 		md.OutputTokenDetails = &messages.OutputTokenDetails{
 			Reasoning: details.ReasoningTokens,
-			Audio:     details.AudioTokens,
+		}
+		if tiered {
+			md.OutputTokenDetails.Reasoning = 0
+			md.OutputTokenDetails.Extras = map[string]any{
+				prefix + "reasoning": details.ReasoningTokens,
+				serviceTier:          u.OutputTokens - details.ReasoningTokens,
+			}
 		}
 	}
 	return md
+}
+
+// serviceTierPrefix mirrors Python's tier gating (base.py:4729-4731): only
+// priority/flex tiers rename the usage detail keys.
+func serviceTierPrefix(serviceTier string) (prefix string, tiered bool) {
+	if serviceTier != "priority" && serviceTier != "flex" {
+		return "", false
+	}
+	return serviceTier + "_", true
 }
 
 func emit(

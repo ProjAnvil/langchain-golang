@@ -42,7 +42,11 @@ func usageCarryingChunks(chunks []messages.Message) []messages.Message {
 // usage_metadata and stop_reason, so consumers aggregating over chunks see the
 // token counts without touching callbacks.
 func TestStreamYieldsUsageChunk(t *testing.T) {
-	server := streamUsageServer(t, `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}`)
+	// Python computes the chunk's usage from the message_delta event alone
+	// (chat_models.py:2810-2812): the current API reports the COMPLETE usage
+	// there (input tokens + cache breakdown), and message_start's chunk
+	// deliberately carries no usage (chat_models.py:2649-2650).
+	server := streamUsageServer(t, `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":25,"cache_read_input_tokens":100,"cache_creation_input_tokens":50,"output_tokens":5}}`)
 	defer server.Close()
 
 	stream, _ := streamWithRecorder(t, server)
@@ -53,10 +57,11 @@ func TestStreamYieldsUsageChunk(t *testing.T) {
 		t.Fatalf("usage chunks: got %d want 1 (chunks: %+v)", len(usageChunks), chunks)
 	}
 	u := usageChunks[0].UsageMetadata
-	// message_start input 25 + cache_read 100 + cache_creation 50 = 175;
-	// message_delta merges output 1 -> 5.
-	if u.InputTokens != 175 || u.OutputTokens != 5 {
-		t.Fatalf("usage: input=%d output=%d", u.InputTokens, u.OutputTokens)
+	// Anthropic's input_tokens excludes cached tokens; the true total adds
+	// cache_read + cache_creation back (chat_models.py:3704-3711): 25 + 100
+	// + 50 = 175.
+	if u.InputTokens != 175 || u.OutputTokens != 5 || u.TotalTokens != 180 {
+		t.Fatalf("usage: %+v", u)
 	}
 	if u.InputTokenDetails == nil ||
 		u.InputTokenDetails.CacheRead != 100 ||
@@ -69,11 +74,39 @@ func TestStreamYieldsUsageChunk(t *testing.T) {
 	if got := usageChunks[0].ResponseMetadata["stop_reason"]; got != "end_turn" {
 		t.Fatalf("usage chunk stop_reason: %v", got)
 	}
-	// Text deltas keep zero usage so input tokens appear in at most one chunk.
-	for _, c := range chunks {
+	// The message_start chunk carries model identity but no usage; text
+	// deltas keep zero usage too.
+	for i, c := range chunks {
+		if i == 0 && (c.UsageMetadata.InputTokens != 0 || c.UsageMetadata.OutputTokens != 0) {
+			t.Fatalf("message_start chunk must not carry usage: %+v", c.UsageMetadata)
+		}
 		if c.Content == "Hi" && (c.UsageMetadata.InputTokens != 0 || c.UsageMetadata.OutputTokens != 0) {
 			t.Fatalf("text chunk carries usage: %+v", c.UsageMetadata)
 		}
+	}
+}
+
+// TestStreamOldShapeDeltaUsageStaysDeltaOnly locks Python's old-shape
+// behavior (chat_models.py:2810-2812): a message_delta carrying only
+// output_tokens reports input_tokens 0 on the chunk — the provider never
+// merges message_start usage into it.
+func TestStreamOldShapeDeltaUsageStaysDeltaOnly(t *testing.T) {
+	server := streamUsageServer(t, `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}`)
+	defer server.Close()
+
+	stream, _ := streamWithRecorder(t, server)
+	chunks := drainStream(t, stream)
+
+	usageChunks := usageCarryingChunks(chunks)
+	if len(usageChunks) != 1 {
+		t.Fatalf("usage chunks: got %d want 1", len(usageChunks))
+	}
+	u := usageChunks[0].UsageMetadata
+	if u.InputTokens != 0 || u.OutputTokens != 5 {
+		t.Fatalf("old-shape usage must stay delta-only: %+v", u)
+	}
+	if d := u.InputTokenDetails; d != nil && (d.CacheRead != 0 || d.CacheCreation != 0) {
+		t.Fatalf("old-shape usage must not fabricate cache details: %+v", d)
 	}
 }
 

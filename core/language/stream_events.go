@@ -88,6 +88,15 @@ type chunkProtocolBridge struct {
 	wireIndices map[string]int
 	takenWires  map[int]bool
 	nextWire    int
+	// reasoning accumulates streamed reasoning text per wire index so each
+	// slice's finish carries the accumulated block, not just that slice.
+	reasoning map[int]string
+	// usage/additionalKwargs/messageID accumulate what Python's chunk merge
+	// preserves (add_ai_message_chunks) — the bridge's message-finish output
+	// lost all three before.
+	usage            messages.UsageMetadata
+	additionalKwargs map[string]any
+	messageID        string
 	// finishMetadata accumulates chunk response_metadata for the
 	// message-finish output (#41926): chunk-only streams surface the
 	// provider's finish fields through the bridge, with core's corrections
@@ -105,6 +114,7 @@ func newChunkProtocolBridge(
 		wireIndices: make(map[string]int),
 		takenWires:  make(map[int]bool),
 		nextWire:    1, // 0 is reserved for the text block
+		reasoning:   make(map[int]string),
 	}
 }
 
@@ -118,6 +128,11 @@ func (b *chunkProtocolBridge) Push(chunk messages.Message) {
 		}
 		maps.Copy(b.finishMetadata, chunk.ResponseMetadata)
 	}
+	b.usage = messages.AddUsage(b.usage, chunk.UsageMetadata)
+	if len(chunk.AdditionalKwargs) > 0 {
+		b.additionalKwargs = messages.MergeDicts(b.additionalKwargs, chunk.AdditionalKwargs)
+	}
+	b.messageID = messages.PreferMessageChunkID(b.messageID, chunk.ID)
 	b.ensureStarted()
 	if chunk.Content != "" {
 		b.ensureTextStarted()
@@ -179,6 +194,9 @@ func (b *chunkProtocolBridge) Finish() {
 	}
 	output := messages.AI(b.text)
 	output.ResponseMetadata = b.finishMetadata
+	output.UsageMetadata = b.usage
+	output.AdditionalKwargs = b.additionalKwargs
+	output.ID = b.messageID
 	b.stream.Dispatch(streamevents.Event{
 		Event:  streamevents.EventMessageFinish,
 		Output: output,
@@ -225,8 +243,15 @@ func (b *chunkProtocolBridge) pushBlock(block messages.ContentBlock, position in
 			})
 		}
 	case "reasoning":
-		if reasoning, _ := m["reasoning"].(string); reasoning != "" {
-			index := b.wireIndex(m, position)
+		// Accumulate per-index like the consumer-side merge: each streamed
+		// slice is a delta, and the finish carries the accumulated text plus
+		// any extras the slices carried (a signature rides a slice of its
+		// own — chat_models.py:2761-2767). A finish built from the last
+		// slice alone would drop every earlier slice and the signature.
+		index := b.wireIndex(m, position)
+		reasoning, _ := m["reasoning"].(string)
+		if reasoning != "" {
+			b.reasoning[index] += reasoning
 			b.stream.Dispatch(streamevents.Event{
 				Event: streamevents.EventContentBlockDelta,
 				Index: index,
@@ -235,12 +260,21 @@ func (b *chunkProtocolBridge) pushBlock(block messages.ContentBlock, position in
 					Value: map[string]any{"reasoning": reasoning},
 				},
 			})
+		}
+		if reasoning != "" || len(m) > 2 { // extras beyond type/reasoning ride the finish
+			finish := messages.ReasoningBlock{Reasoning: b.reasoning[index]}
+			for key, value := range m {
+				if key != "type" && key != "reasoning" && key != "index" {
+					if finish.Extras == nil {
+						finish.Extras = map[string]any{}
+					}
+					finish.Extras[key] = value
+				}
+			}
 			b.stream.Dispatch(streamevents.Event{
-				Event: streamevents.EventContentBlockFinish,
-				Index: index,
-				Content: messages.ReasoningBlock{
-					Reasoning: reasoning,
-				},
+				Event:   streamevents.EventContentBlockFinish,
+				Index:   index,
+				Content: finish,
 			})
 		}
 	case "tool_call_chunk":

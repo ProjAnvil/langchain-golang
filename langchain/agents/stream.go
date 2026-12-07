@@ -347,10 +347,26 @@ type streamChunkBridge struct {
 	// index another block claimed.
 	wireIndices map[string]int
 	takenWires  map[int]bool
+	// reasoning accumulates streamed reasoning text per wire index so each
+	// slice's finish carries the accumulated block, not just that slice
+	// (mirrors core/language's chunkProtocolBridge).
+	reasoning map[int]string
+	// usage/additionalKwargs/messageID accumulate what Python's chunk merge
+	// preserves (add_ai_message_chunks): per-chunk usage sums field-wise,
+	// additional_kwargs merge dict-wise, and the first meaningful chunk id
+	// wins. Without these the assembled model message lost all three.
+	usage            messages.UsageMetadata
+	additionalKwargs map[string]any
+	messageID        string
 }
 
 func (b *streamChunkBridge) push(chunk messages.Message) {
 	b.ensureStarted()
+	b.usage = messages.AddUsage(b.usage, chunk.UsageMetadata)
+	if len(chunk.AdditionalKwargs) > 0 {
+		b.additionalKwargs = messages.MergeDicts(b.additionalKwargs, chunk.AdditionalKwargs)
+	}
+	b.messageID = messages.PreferMessageChunkID(b.messageID, chunk.ID)
 	if chunk.Content != "" {
 		b.ensureTextStarted()
 		b.text += chunk.Content
@@ -399,9 +415,13 @@ func (b *streamChunkBridge) finish() {
 			Content: messages.TextBlock{Text: b.text},
 		})
 	}
+	output := messages.AI(b.text)
+	output.UsageMetadata = b.usage
+	output.AdditionalKwargs = b.additionalKwargs
+	output.ID = b.messageID
 	b.dispatch(streamevents.Event{
 		Event:  streamevents.EventMessageFinish,
-		Output: messages.AI(b.text),
+		Output: output,
 	})
 }
 
@@ -437,6 +457,41 @@ func (b *streamChunkBridge) pushBlock(block messages.ContentBlock, position int)
 				Event: streamevents.EventContentBlockDelta,
 				Index: 0,
 				Delta: messages.NonStandardContentBlock{Type: "text-delta", Value: map[string]any{"text": text}},
+			})
+		}
+	case "reasoning":
+		// Accumulate per-index like core/language's chunkProtocolBridge: each
+		// streamed slice is a delta, the finish carries the accumulated text
+		// plus extras (a signature rides its own slice — chat_models.py:2761-
+		// 2767). The default branch's per-slice finish would keep only the
+		// last slice.
+		index, _ := b.toolWireIndex(m, position)
+		reasoning, _ := m["reasoning"].(string)
+		if reasoning != "" {
+			b.reasoning[index] += reasoning
+			b.dispatch(streamevents.Event{
+				Event: streamevents.EventContentBlockDelta,
+				Index: index,
+				Delta: messages.NonStandardContentBlock{
+					Type:  "reasoning-delta",
+					Value: map[string]any{"reasoning": reasoning},
+				},
+			})
+		}
+		if reasoning != "" || len(m) > 2 {
+			finish := messages.ReasoningBlock{Reasoning: b.reasoning[index]}
+			for key, value := range m {
+				if key != "type" && key != "reasoning" && key != "index" {
+					if finish.Extras == nil {
+						finish.Extras = map[string]any{}
+					}
+					finish.Extras[key] = value
+				}
+			}
+			b.dispatch(streamevents.Event{
+				Event:   streamevents.EventContentBlockFinish,
+				Index:   index,
+				Content: finish,
 			})
 		}
 	case "tool_call_chunk":
