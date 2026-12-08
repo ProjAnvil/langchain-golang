@@ -29,7 +29,9 @@ func TestMessagesDeltaTaskWritesIDsSurviveSQLRoundTrip(t *testing.T) {
 		t.Fatalf("sqlite.New() error = %v", err)
 	}
 
-	orig := []messages.Message{messages.Human("hi")}
+	// A literal without an ID: the constructors mint lc_ ids since the
+	// 1.5.2 parity wave, but this test pins the empty-ID task-write path.
+	orig := []messages.Message{{Role: messages.RoleHuman, Content: "hi"}}
 	g := graph.NewStateGraph()
 	g.AddChannel("messages",
 		channels.NewMessagesDeltaChannel(func() any { return []messages.Message{} }, 100))
