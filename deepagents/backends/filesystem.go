@@ -304,9 +304,10 @@ func splitLinesKeepEnds(s string) []string {
 // Write writes content to the file at path, creating parent directories and
 // creating or overwriting the file, mirroring write() in the Python
 // reference, deepagents/backends/filesystem.py (mode 0644, UTF-8). Content
-// is stored verbatim — the reference opens with newline="", which converts
-// in neither direction, so CRLF input is preserved on disk and Read
-// normalizes on the way in.
+// is stored verbatim apart from EncodableText's UTF-8 sanitization (#7972),
+// mirroring create_file_data in deepagents/backends/utils.py. The reference
+// opens with newline="", which converts in neither direction, so CRLF input
+// is preserved on disk and Read normalizes on the way in.
 func (b *FilesystemBackend) Write(ctx context.Context, vpath string, content string) (WriteResult, error) {
 	full, err := b.resolvePath(vpath)
 	if err != nil {
@@ -315,7 +316,7 @@ func (b *FilesystemBackend) Write(ctx context.Context, vpath string, content str
 	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 		return WriteResult{}, osError(fmt.Sprintf("Error writing file '%s'", vpath), err)
 	}
-	if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+	if err := os.WriteFile(full, []byte(EncodableText(content)), 0o644); err != nil {
 		return WriteResult{}, osError(fmt.Sprintf("Error writing file '%s'", vpath), err)
 	}
 	return WriteResult{Path: vpath}, nil
@@ -360,7 +361,8 @@ func (b *FilesystemBackend) Edit(ctx context.Context, vpath string, oldString, n
 	if err != nil {
 		return EditResult{}, err
 	}
-	if err := os.WriteFile(full, []byte(newContent), 0o644); err != nil {
+	// update_file_data applies _encodable_text to the new content (#7972).
+	if err := os.WriteFile(full, []byte(EncodableText(newContent)), 0o644); err != nil {
 		return EditResult{}, osError(fmt.Sprintf("Error editing file '%s'", vpath), err)
 	}
 	return EditResult{Replaced: occurrences}, nil

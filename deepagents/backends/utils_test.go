@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestNormalizePath(t *testing.T) {
@@ -81,6 +82,51 @@ func TestNormalizeReadBounds(t *testing.T) {
 			if start != tt.wantStart || count != tt.wantCount {
 				t.Errorf("NormalizeReadBounds(%d, %d) = (%d, %d), want (%d, %d)",
 					tt.offset, tt.limit, start, count, tt.wantStart, tt.wantCount)
+			}
+		})
+	}
+}
+
+// WTF-8 byte sequences encoding UTF-16 surrogates, as JavaScript strings
+// can hold. Python's str stores these as lone surrogates; Go stores them as
+// invalid UTF-8 bytes. See _encodable_text in deepagents/backends/utils.py
+// (#7972).
+const (
+	wtf8HighD83D = "\xed\xa0\xbd" // U+D83D, high half of U+1F600
+	wtf8LowDE00  = "\xed\xb8\x80" // U+DE00, low half of U+1F600
+	wtf8LoneD800 = "\xed\xa0\x80" // U+D800, lone high surrogate
+)
+
+// TestEncodableText mirrors
+// test_state_backend_stores_lone_surrogates_as_replacement_characters in
+// deepagents/tests/unit_tests/backends/test_state_backend.py (#7972): split
+// surrogate pairs rejoin, lone surrogates become U+FFFD, and the result is
+// always valid UTF-8.
+func TestEncodableText(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"ascii is unchanged", "hello world", "hello world"},
+		{"valid UTF-8 is unchanged", "\U0001f600 café", "\U0001f600 café"},
+		{"valid U+FFFD is unchanged", "a\ufffdb", "a\ufffdb"},
+		{"surrogate pair rejoined", wtf8HighD83D + wtf8LowDE00, "\U0001f600"},
+		{"lone low surrogate replaced", wtf8LowDE00 + " hi", "\ufffd hi"},
+		{"lone high surrogate replaced", wtf8LoneD800 + " hi", "\ufffd hi"},
+		{"pair plus lone surrogate", wtf8HighD83D + wtf8LowDE00 + " " + wtf8LoneD800, "\U0001f600 \ufffd"},
+		{"reversed pair gives two replacements", wtf8LowDE00 + wtf8HighD83D, "\ufffd\ufffd"},
+		{"invalid byte run collapses to one replacement", "a\xff\xfeb", "a\ufffdb"},
+		{"invalid bytes around a lone surrogate", "\xff" + wtf8LoneD800 + "\xff", "\ufffd\ufffd\ufffd"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := EncodableText(tt.in)
+			if got != tt.want {
+				t.Errorf("EncodableText(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+			if !utf8.ValidString(got) {
+				t.Errorf("EncodableText(%q) = %q is not valid UTF-8", tt.in, got)
 			}
 		})
 	}

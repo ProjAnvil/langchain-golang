@@ -46,6 +46,58 @@ func TestMatchGlob(t *testing.T) {
 	}
 }
 
+// TestMatchPermissionGlob mirrors TestHiddenPathPermissions in
+// deepagents/tests/unit_tests/test_permissions.py (#8066). Permission rules
+// use wcmatch with DOTGLOB, so '*' and '**' cover hidden path components.
+func TestMatchPermissionGlob(t *testing.T) {
+	tests := []struct {
+		name    string
+		pattern string
+		path    string
+		want    bool
+	}{
+		{"globstar covers hidden root file", "/**", "/.hidden.txt", true},
+		{"globstar covers hidden nested file", "/**", "/secrets/.env", true},
+		{"globstar covers hidden directory", "/**", "/.private/key.txt", true},
+		{"globstar covers dot segments at depth", "/**", "/a/.b/.c/d.txt", true},
+		{"star matches hidden basename", "/*", "/.env", true},
+		{"star matches hidden basename in subdir", "/secrets/*", "/secrets/.env", true},
+		{"globstar descends into dot directory", "/secrets/**", "/secrets/.ssh/id_rsa", true},
+		{"globstar plus suffix matches hidden dir", "/**/*.txt", "/.private/key.txt", true},
+		{"globstar plus literal matches hidden dir", "/**/key.txt", "/.private/key.txt", true},
+		{"hidden path outside rule does not match", "/secrets/**", "/workspace/.env", false},
+		{"explicit dot pattern still matches", ".github/**/*.yml", ".github/workflows/ci.yml", true},
+		{"literal path unchanged", "/a/b.txt", "/a/b.txt", true},
+		{"braces remain literal", "/a.{x,y}", "/a.x", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := MatchPermissionGlob(tt.pattern, tt.path); got != tt.want {
+				t.Errorf("MatchPermissionGlob(%q, %q) = %v, want %v", tt.pattern, tt.path, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestMatchGlobVsPermissionGlobDotfiles pins the deliberate two-mode split:
+// discovery globs keep wcmatch's no-DOTMATCH behavior while permission rules
+// use DOTGLOB, so hidden paths cannot slip past a wildcard deny rule.
+func TestMatchGlobVsPermissionGlobDotfiles(t *testing.T) {
+	cases := [][2]string{
+		{"/**", "/.env"},
+		{"/secrets/*", "/secrets/.env"},
+		{"/**/*.txt", "/.private/key.txt"},
+	}
+	for _, c := range cases {
+		if MatchGlob(c[0], c[1]) {
+			t.Errorf("MatchGlob(%q, %q) = true; discovery globs must skip dotfiles", c[0], c[1])
+		}
+		if !MatchPermissionGlob(c[0], c[1]) {
+			t.Errorf("MatchPermissionGlob(%q, %q) = false; DOTGLOB rules must cover dotfiles", c[0], c[1])
+		}
+	}
+}
+
 func TestGrepLines(t *testing.T) {
 	content := "abc\nnope\na.c\nxa.cy\nanother a.c line"
 	tests := []struct {

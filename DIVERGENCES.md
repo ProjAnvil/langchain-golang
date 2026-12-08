@@ -33,7 +33,7 @@ Deliberate design decisions where this port does not mirror Python. Each entry s
 - **Strict resume RemoteGraph drop-list** — Go has no RemoteGraph (existing backlog), so Python's `CONFIG_KEY_STRICT_RESUME` forwarding drop does not apply.
 - **ModelRefusalMiddleware's omit marker** — Python's `omit_payload` returns an empty dict; Go's TracePolicy for refusal/router middleware replaces inputs with `{"omitted": true}` so the scrub stays visibly intentional.
 
-## deepagents (Python deepagents v0.7.38 → `deepagents/`)
+## deepagents (Python deepagents v0.7.38 → `deepagents/`, parity wave to 0.7.45)
 
 Divergence register for the deepagents MVP port (Tiers 1-4: backends,
 FilesystemMiddleware, SubAgentMiddleware, CreateDeepAgent). D1-D15 are the
@@ -42,6 +42,46 @@ per-task reviews (plus the 2026-11-15 completeness audit's additions).
 Implementation plan:
 `docs/superpowers/plans/2026-11-14-deepagents-port.md`; per-task reports
 under `.superpowers/sdd/2026-11-14-deepagents-port/`.
+
+**2026-12-07/08 parity wave (0.7.39-0.7.45)** — the upstream diff was audited
+against this Tier 1-4 surface; gap report in
+`../reports/18-deepagents-latest-release-port-gap.md`. Seven in-scope changes
+ported: `#7972` `_encodable_text` (as `backends.EncodableText`), `#8066`
+permission `DOTGLOB` (as `backends.MatchPermissionGlob`), `#8078`
+`FilesystemPermission` validation, `#8081` default `read_file` limit 100 →
+1000, `#7823` edit-tool description claim, `#7820` glob re-raising graph
+interrupts (an interrupt a backend surfaces as an ERROR is re-panicked so the
+run pauses — panic-form signals already passed through, but the error form
+was swallowed into `Error: glob failed`; parent commands ride the tool
+Result's Command channel in Go and cannot arrive as a backend error), and
+`#6515`/`#8115` rejected-media recovery (the general form: any current-turn
+ToolMessage with media blocks is swapped for a text notice on an
+invalid-request failure and retried once; the swap persists via a Command
+update). `#7819` (use langgraph's `_messages_delta_reducer`) is already
+covered by D14, and `#7862` (execute tool description) has no counterpart
+with D5. Everything else in the release belongs to the parked families below
+(D1-D5): offload (blob references — the recovery half is now ported above),
+harness profiles, skills, memory, async subagents, summarization
+output-reservation cap, and local-shell/sandbox backends.
+
+Additional wave-specific divergences, language-forced:
+
+- **Permission matcher is split in two** — upstream uses one `wcglob` call with
+  `DOTGLOB` for rules and a separate no-DOTMATCH compile for discovery; this
+  port exposes `MatchPermissionGlob` (dotfiles matched) and `MatchGlob`
+  (dotfiles skipped) over one parameterized `matchSegments`. Brace expansion
+  stays unported in both (D7).
+- **Zero-value permission mode** — Python rejects an explicitly passed
+  `mode=""` but defaults an omitted mode to `"allow"`; Go cannot distinguish
+  them, so `PermissionRule.Mode == ""` is accepted as the default `allow`.
+  Python's "operations must be a list, not a string" `TypeError` is
+  unreachable because Go's `Operations` is a `[]string`.
+- **WTF-8 surrogate storage** — Python's `str` holds lone UTF-16 surrogates
+  and re-encodes through UTF-16; Go strings hold them as invalid UTF-8 byte
+  sequences. `EncodableText` decodes WTF-8 surrogate pairs directly and
+  collapses other invalid byte runs to one `U+FFFD` (as
+  `strings.ToValidUTF8` does). The `FilesystemBackend` also sanitizes on
+  write, where upstream's `Path.write_text` would instead raise.
 
 - **D1 summarization** — the existing Go `SummarizationMiddleware` is reused with a single-call model-backed default summarizer; upstream's `create_summarization_middleware(model, backend)` backend-offload superset is not ported.
 - **D2 profiles** — the harness-profile system (`_profile`, profile middleware/materialization) is skipped.
@@ -83,7 +123,7 @@ Parked items (per-task review findings, disclosed rather than fixed):
 
 ## Deferred (upstream-triggered)
 
-- **deepagents** — upstream is pre-1.0 (0.7.x) with an unstable API; the MVP Tier 1-4 subset (backends, FilesystemMiddleware, SubAgentMiddleware, CreateDeepAgent) is ported — see the deepagents section above for its divergence register; everything beyond that tier is re-evaluated when upstream reaches 1.0.
+- **deepagents** — upstream is pre-1.0 (0.7.x) with an unstable API; the MVP Tier 1-4 subset (backends, FilesystemMiddleware, SubAgentMiddleware, CreateDeepAgent) is ported and carries the 0.7.39-0.7.45 Tier-1-4 parity wave — see the deepagents section above for its divergence register; everything beyond that tier is re-evaluated when upstream reaches 1.0.
 - **AWS Bedrock provider, RemoteGraph client** — demand-triggered; both are on the backlog.
 
 ## Notable per-adapter behaviors
@@ -149,3 +189,5 @@ Parked items (per-task review findings, disclosed rather than fixed):
 - **MergeDicts last-wins on unmergeable leaf types** — Python's `merge_dicts` raises TypeError when leaf types mismatch (str+int etc.); a streaming aggregation has no error channel, so `messages.MergeDicts` keeps the later value instead. All mergeable shapes (None-fill, string concat, nested dict recursion) match.
 - **No `chunk_position` marker** — Python marks the final streamed chunk with `chunk_position="last"` to drive v1 content-block replacement in the chunk merge (`ai.py`). Go's consumer-side projection assembles the message directly from protocol events (no chunk-add operator), so there is nothing for the marker to drive; the terminal signal is the message-finish event.
 - **Text finish blocks replace accumulated deltas without tail reconciliation** — Python's v3 `_resolve_block_text` (chat_model_stream.py:881-921) pushes an extra tail delta when a finish block's full text extends the accumulated deltas; Go's `finishBlock` replaces the accumulated text with the finish block's text (same final text, one fewer consumer-side delta event).
+- **Content-block extras flatten to the top level** — Python's content_blocks keep provider extras under a nested `extras` key (content.py:22-37); Go's `BlockToMap` merges `Extras` into the block's top level (a `signature` reads as `block["signature"]`, not `block["extras"]["signature"]`). Every partner translator consumes the flattened keys, and golden fixtures lock them; the nested form would require touching every consumer for no behavioral gain beyond wire-shape identity on an internal-only representation.
+- **Unknown blocks keep their provider type instead of the `non_standard` wrapper** — Python wraps any block type outside `KNOWN_BLOCK_TYPES` as `{"type":"non_standard","value":{...}}` (base.py:264-268); Go's `NonStandardContentBlock{Type, Value}` keeps the provider discriminator as the block type and re-flattens on `BlockToMap`. Round-tripping a Python-serialized `non_standard` dict through Go yields the inner value's keys at the top level (the wrapper itself unwraps). Consumers rely on the discriminator staying addressable; the wrapper buys nothing in Go's single-map model.

@@ -22,33 +22,48 @@ import (
 // directories, so "**" does not match ".git/config" and "**/*.yml" does not
 // match ".github/workflows/ci.yml" while "*.yml" does match "ci.yml". This
 // mirrors wcmatch without DOTMATCH as used by compile_grep_include_glob in
-// the Python reference, deepagents/backends/utils.py.
+// the Python reference, deepagents/backends/utils.py. Permission rules use
+// MatchPermissionGlob instead, which enables DOTGLOB.
 //
 // Pattern and name are both split on '/', so wildcards never span a slash
 // unless they are a standalone "**" segment. A malformed character class in
 // the pattern never matches. This mirrors the glob contract implemented by
 // _glob_search_files in the Python reference, deepagents/backends/utils.py.
 func MatchGlob(pattern, name string) bool {
-	return matchSegments(strings.Split(pattern, "/"), strings.Split(name, "/"))
+	return matchSegments(strings.Split(pattern, "/"), strings.Split(name, "/"), false)
+}
+
+// MatchPermissionGlob reports whether a filesystem permission rule's path
+// pattern matches name. It mirrors _FS_WCMATCH_FLAGS with DOTGLOB enabled,
+// deepagents/middleware/filesystem.py:165 (#8066): '*' and '**' match
+// leading-dot segments, so a "/**" deny rule also covers "/.env" and
+// "/secrets/.ssh/key". Hidden paths must not slip past a wildcard deny or
+// interrupt rule. Discovery semantics are deliberately broader here than in
+// the glob tool: MatchGlob keeps wcmatch's no-DOTMATCH behavior, which skips
+// dotfiles unless the pattern names them.
+func MatchPermissionGlob(pattern, name string) bool {
+	return matchSegments(strings.Split(pattern, "/"), strings.Split(name, "/"), true)
 }
 
 // matchSegments matches name segments against pattern segments recursively.
-// A "**" pattern segment consumes zero or more name segments (never a
-// dot-segment); every other segment is matched with path.Match, which keeps
-// '*', '?', and '[...]' confined to a single segment. A name segment
-// beginning with '.' only matches pattern segments that also begin with '.'
-// (wcmatch without DOTMATCH, deepagents/backends/utils.py:271-274 in the
-// Python reference).
-func matchSegments(pattern, name []string) bool {
+// A "**" pattern segment consumes zero or more name segments; every other
+// segment is matched with path.Match, which keeps '*', '?', and '[...]'
+// confined to a single segment. When dotGlob is false (discovery globs,
+// wcmatch without DOTMATCH, deepagents/backends/utils.py:271-274 in the
+// Python reference), a name segment beginning with '.' only matches pattern
+// segments that also begin with '.' and '**' never descends into a dot
+// segment. When dotGlob is true (permission rules, wcmatch with DOTGLOB),
+// both restrictions are lifted so wildcards cover hidden paths.
+func matchSegments(pattern, name []string, dotGlob bool) bool {
 	if len(pattern) == 0 {
 		return len(name) == 0
 	}
 	if pattern[0] == "**" {
 		for i := 0; i <= len(name); i++ {
-			if matchSegments(pattern[1:], name[i:]) {
+			if matchSegments(pattern[1:], name[i:], dotGlob) {
 				return true
 			}
-			if i < len(name) && strings.HasPrefix(name[i], ".") {
+			if !dotGlob && i < len(name) && strings.HasPrefix(name[i], ".") {
 				break // '**' never descends into a dot segment
 			}
 		}
@@ -57,14 +72,14 @@ func matchSegments(pattern, name []string) bool {
 	if len(name) == 0 {
 		return false
 	}
-	if strings.HasPrefix(name[0], ".") && !strings.HasPrefix(pattern[0], ".") {
+	if !dotGlob && strings.HasPrefix(name[0], ".") && !strings.HasPrefix(pattern[0], ".") {
 		return false
 	}
 	ok, err := path.Match(pattern[0], name[0])
 	if err != nil || !ok {
 		return false
 	}
-	return matchSegments(pattern[1:], name[1:])
+	return matchSegments(pattern[1:], name[1:], dotGlob)
 }
 
 // GrepLine is a single grep match: a 1-based line number and the full text

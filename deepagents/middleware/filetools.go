@@ -12,6 +12,7 @@ import (
 	"github.com/projanvil/langchain-golang/core/schema"
 	coretools "github.com/projanvil/langchain-golang/core/tools"
 	"github.com/projanvil/langchain-golang/deepagents/backends"
+	"github.com/projanvil/langchain-golang/langgraph/types"
 )
 
 // The seven filesystem tools, mirroring the tool factories in the Python
@@ -26,7 +27,9 @@ import (
 // Tool descriptions, verbatim from the Python reference constants in
 // deepagents/middleware/filesystem.py:1569-1670. The read_file description is
 // the text-only variant of _READ_FILE_TOOL_DESCRIPTION_TEMPLATE (first_line
-// "By default, it reads up to 100 lines..."); the port has no video support.
+// "By default, it reads up to 1000 lines...", #8081); the port has no video
+// support. The edit_file description drops the incorrect "this tool errors
+// otherwise" claim (#7823).
 // The grep description is the without-execute variant
 // (_GREP_TOOL_DESCRIPTION_WITHOUT_EXECUTE): the port has no execute tool to
 // point regex users at, so the fallback bullet is dropped, exactly as the
@@ -34,11 +37,11 @@ import (
 const (
 	lsToolDescription = "Lists all files in a directory.\n\nThis is useful for exploring the filesystem and finding the right file to read or edit.\nYou should almost ALWAYS use this tool before using the read_file or edit_file tools."
 
-	readFileToolDescription = "Reads a file from the filesystem. Assume any path the user provides is valid; reading a missing file returns an error.\n\nUsage:\n- By default, it reads up to 100 lines starting from the beginning of the file. Use `offset`/`limit` to page through large files instead of reading them whole.\n- A status header, `@@ field | field | ... @@`, sits above the file content, and every line after it is verbatim file content. When content is truncated, there may be an explanation before the header. Never include the header when editing.\n- Speculatively batch multiple `read_file` calls in one response when several files may be useful.\n- An empty file returns a system-reminder warning in place of contents.\n- Large tool results may be offloaded to a file; the tool message gives the path. Read that path here, paging with `offset`/`limit`.\n- Images (`.png`, `.jpg`, etc.), audio, video, and PDFs return multimodal content blocks (https://docs.langchain.com/oss/python/langchain/messages#multimodal).\n- For images and PDFs, pagination via `offset`/`limit` is text-only - supply `file_path` only\n- Always read a file before editing it."
+	readFileToolDescription = "Reads a file from the filesystem. Assume any path the user provides is valid; reading a missing file returns an error.\n\nUsage:\n- By default, it reads up to 1000 lines starting from the beginning of the file. Use `offset`/`limit` to page through large files instead of reading them whole.\n- A status header, `@@ field | field | ... @@`, sits above the file content, and every line after it is verbatim file content. When content is truncated, there may be an explanation before the header. Never include the header when editing.\n- Speculatively batch multiple `read_file` calls in one response when several files may be useful.\n- An empty file returns a system-reminder warning in place of contents.\n- Large tool results may be offloaded to a file; the tool message gives the path. Read that path here, paging with `offset`/`limit`.\n- Images (`.png`, `.jpg`, etc.), audio, video, and PDFs return multimodal content blocks (https://docs.langchain.com/oss/python/langchain/messages#multimodal).\n- For images and PDFs, pagination via `offset`/`limit` is text-only - supply `file_path` only\n- Always read a file before editing it."
 
 	writeFileToolDescription = "Writes content to a file. Creates the file if it does not exist; replaces it entirely if it does.\n\nUsage:\n- Use this tool when you intend to create a new file or replace the whole file. You do not need to read the file first.\n- Prefer to edit existing files (with the edit_file tool) over creating new ones when possible.\n"
 
-	editFileToolDescription = "Performs exact string replacements in files.\n\nUsage:\n- You must read the file before editing; this tool errors otherwise.\n- Preserve the exact source indentation from the read output, and never include the read status header in old_string or new_string.\n- Prefer editing an existing file over creating a new one.\n- Only use emojis if the user explicitly requests it."
+	editFileToolDescription = "Performs exact string replacements in files.\n\nUsage:\n- You must read the file before editing.\n- Preserve the exact source indentation from the read output, and never include the read status header in old_string or new_string.\n- Prefer editing an existing file over creating a new one.\n- Only use emojis if the user explicitly requests it."
 
 	deleteToolDescription = "Deletes a file or directory from the filesystem.\n\nUsage:\n- Permanently removes the file or directory at the given absolute path.\n- Deleting a directory removes it and everything inside it, recursively. Prefer\n  deleting a directory in one call over deleting each file individually.\n- This cannot be undone, so only delete paths you are sure are no longer needed.\n"
 
@@ -79,10 +82,11 @@ const (
 )
 
 // Read-window defaults, mirroring DEFAULT_READ_OFFSET/DEFAULT_READ_LIMIT,
-// deepagents/middleware/filesystem.py:1161-1162.
+// deepagents/middleware/filesystem.py. Upstream raised the default read
+// limit from 100 to 1000 lines in 0.7.44 (#8081).
 const (
 	fsDefaultReadOffset = 0
-	fsDefaultReadLimit  = 100
+	fsDefaultReadLimit  = 1000
 )
 
 // fsGrepDefaultMaxCount is the total match cap applied when the grep call
@@ -319,7 +323,7 @@ func wildcardDeleteOverlap(pattern, anchor, target string) bool {
 	if anchor == "/" {
 		return true
 	}
-	if backends.MatchGlob(pattern, target) {
+	if backends.MatchPermissionGlob(pattern, target) {
 		return true
 	}
 	if pathWithin(anchor, target) {
@@ -338,7 +342,7 @@ func wildcardDeleteOverlap(pattern, anchor, target string) bool {
 	// matches the glob (the delete mutates a denied directory's contents).
 	targetSegs := strings.Split(target, "/")
 	for depth := len(anchorSegs); depth < len(targetSegs); depth++ {
-		if backends.MatchGlob(pattern, "/"+strings.Join(targetSegs[1:depth], "/")) {
+		if backends.MatchPermissionGlob(pattern, "/"+strings.Join(targetSegs[1:depth], "/")) {
 			return true
 		}
 	}
@@ -816,6 +820,19 @@ func (m *FilesystemMiddleware) newGlobTool() (coretools.Func, error) {
 			if err != nil {
 				if errors.Is(err, context.DeadlineExceeded) {
 					return fsErrorResult(globTimeoutMessage(fsGlobTimeout))
+				}
+				// Interrupts are control flow, not a failed search (#7820):
+				// a custom backend that pauses the run (approval rules and
+				// the like) must let the signal reach LangGraph instead of
+				// answering the model with an error. Go's bubble-up channel
+				// out of a tool body is a *types.GraphInterrupt panic — the
+				// tool node recovers it and pauses the run — so re-panic a
+				// backend that surfaced it as an error. Parent commands
+				// ride the tool Result's Command channel in Go and cannot
+				// arrive as a backend error.
+				var interrupt *types.GraphInterrupt
+				if errors.As(err, &interrupt) {
+					panic(interrupt)
 				}
 				return fsErrorResult("Error: glob failed: " + fsErrText(err))
 			}

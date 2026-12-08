@@ -4,6 +4,24 @@ All notable changes to this project. Format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+Upstream parity wave: Python deepagents 0.7.39-0.7.45 against the Go `deepagents/` MVP port of 0.7.38.
+
+### Added
+
+- deepagents/backends: `EncodableText` stores UTF-8-encodable file text — split WTF-8 surrogate pairs rejoin into the supplementary code point and lone surrogates become `U+FFFD` (#7972). `StateBackend.Write`/`Edit` and `FilesystemBackend.Write`/`Edit` apply it.
+- deepagents/backends: `MatchPermissionGlob` evaluates permission rule paths with wcmatch `DOTGLOB` semantics, so `/**` also covers `/.env` and `/secrets/.ssh/key` (#8066). Discovery globs keep the stricter `MatchGlob` no-DOTMATCH behavior.
+- deepagents/middleware: `FilesystemMiddleware.WrapModelCallResult` recovers from media the provider rejects — on an invalid-request failure, every current-turn tool result carrying image/video/audio/file blocks is swapped for a text notice (non-media blocks kept) and the call retries once; the swap persists through a Command update so later turns stay clean (#6515, #8115).
+
+### Changed
+
+- deepagents/middleware: `NewFilesystemMiddleware` rejects invalid permission mode, empty operations, and unknown operation names with the upstream error literals (#8078). The Go zero-value mode remains the default `allow`.
+- deepagents/middleware: `read_file` default window is 1000 lines, matching upstream 0.7.44 (#8081); the tool description states 1000 lines and `edit_file` drops the incorrect "this tool errors otherwise" claim (#7823).
+
+### Fixed
+
+- deepagents/middleware: permission deny/interrupt rules, delete-subtree overlap analysis, and grep/glob result post-filters now cover hidden paths (#8066).
+- deepagents/middleware: `glob` re-raises a graph interrupt a custom backend surfaces as an error, so approval-style pauses reach LangGraph instead of answering the model with `Error: glob failed` (#7820).
+
 ## [0.16.0] - 2026-12-08
 
 Python-parity waves: the issue #1 streaming overhaul, request and response semantics from the four-way parity audits, built-in (provider-executed) Responses API tools, and the AllowPartial trim.

@@ -2,10 +2,12 @@ package middleware
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 
+	"github.com/projanvil/langchain-golang/core/lcerrors"
 	"github.com/projanvil/langchain-golang/core/messages"
 	coretools "github.com/projanvil/langchain-golang/core/tools"
 	"github.com/projanvil/langchain-golang/deepagents/backends"
@@ -16,11 +18,13 @@ import (
 )
 
 // Compile-time interface assertions: the middleware plugs into CreateAgent as
-// a tool-call wrapper (agents.WrapToolCallHook), a tool provider
-// (agentsmw.ToolProvider), and a state-schema contributor
+// a tool-call wrapper (agents.WrapToolCallHook), a model-call wrapper
+// (agents.WrapModelCallResultHook, #6515/#8115 media recovery), a tool
+// provider (agentsmw.ToolProvider), and a state-schema contributor
 // (agentsmw.StateSchemaContributor).
 var (
 	_ agents.WrapToolCallHook         = (*FilesystemMiddleware)(nil)
+	_ agents.WrapModelCallResultHook  = (*FilesystemMiddleware)(nil)
 	_ agentsmw.ToolProvider           = (*FilesystemMiddleware)(nil)
 	_ agentsmw.StateSchemaContributor = (*FilesystemMiddleware)(nil)
 )
@@ -109,14 +113,37 @@ func NewFilesystemMiddleware(backend backends.Backend, permissions ...backends.P
 	return m, nil
 }
 
-// validatePermissionRule checks one rule's path patterns, mirroring
+// validatePermissionRule checks one rule, mirroring
 // FilesystemPermission.__post_init__ in the Python reference,
-// deepagents/middleware/filesystem.py:402-414: every path must start with
-// "/", contain no ".." component (after rewriting backslashes to slashes),
-// and contain no "~" component, checked in that order. The error wordings
-// are the reference's ValueError literals, with {path!r} rendered as a
-// single-quoted string.
+// deepagents/middleware/filesystem.py:414-440 (#8078). Mode, operations, and
+// path patterns are validated in that order; a violation fails construction.
+// Every path must start with "/", contain no ".." component (after rewriting
+// backslashes to slashes), and contain no "~" component, checked in that
+// order. The error wordings are the reference's ValueError literals, with
+// {value!r} rendered as a single-quoted string.
+//
+// Divergences from the reference, language-forced:
+//   - an omitted Mode (the Go zero value "") means the upstream default
+//     "allow", matching Python's dataclass default mode="allow". Python
+//     rejects an explicitly passed mode="", but Go cannot distinguish it
+//     from an unset field.
+//   - Operations is a []string, so the reference's "operations must be a
+//     list, not a string" TypeError is unreachable by construction.
 func validatePermissionRule(rule backends.PermissionRule) error {
+	switch rule.Mode {
+	case "", backends.PermissionAllow, backends.PermissionDeny, backends.PermissionInterrupt:
+		// "" is the zero value and stands for the upstream default "allow".
+	default:
+		return fmt.Errorf("Permission mode must be 'allow', 'deny', or 'interrupt': '%s'", rule.Mode) //nolint:staticcheck // ST1005: upstream-verbatim error literal (parity pinned by tests)
+	}
+	if len(rule.Operations) == 0 {
+		return errors.New("Permission operations must not be empty") //nolint:staticcheck // ST1005: upstream-verbatim error literal (parity pinned by tests)
+	}
+	for _, operation := range rule.Operations {
+		if operation != fsOperationRead && operation != fsOperationWrite {
+			return fmt.Errorf("Permission operation must be 'read' or 'write': '%s'", operation) //nolint:staticcheck // ST1005: upstream-verbatim error literal (parity pinned by tests)
+		}
+	}
 	for _, p := range rule.Paths {
 		if !strings.HasPrefix(p, "/") {
 			return fmt.Errorf("Permission path must start with '/': '%s'", p) //nolint:staticcheck // ST1005: upstream-verbatim error literal (parity pinned by tests)
@@ -166,8 +193,9 @@ func (m *FilesystemMiddleware) StateSchema() []agentsmw.StateField {
 // call, mirroring _check_fs_permission in the Python reference,
 // deepagents/middleware/filesystem.py:417-427. Rules are consulted in order;
 // the first rule whose Operations contain the tool's operation class and one
-// of whose Paths glob-matches the tool's path argument (backends.MatchGlob)
-// wins, returning the rule's Mode and matched=true. When no rule matches,
+// of whose Paths glob-matches the tool's path argument
+// (backends.MatchPermissionGlob, wcmatch DOTGLOB) wins, returning the rule's
+// Mode and matched=true. When no rule matches,
 // the call is allowed by default (matched=false). Calls that are not
 // filesystem tool calls, or whose path argument is missing, empty, or not a
 // string, never match.
@@ -209,7 +237,11 @@ func (m *FilesystemMiddleware) checkPath(operation, path string) (backends.Permi
 			continue
 		}
 		for _, pattern := range rule.Paths {
-			if backends.MatchGlob(pattern, path) {
+			// Permission rules match with DOTGLOB enabled (#8066): wildcards
+			// cover leading-dot components, so "/**" also denies "/.env" and
+			// "/secrets/.ssh/key". The glob tool's discovery matcher stays
+			// no-DOTMATCH; see backends.MatchPermissionGlob.
+			if backends.MatchPermissionGlob(pattern, path) {
 				return rule.Mode, true
 			}
 		}
@@ -256,6 +288,106 @@ func (m *FilesystemMiddleware) WrapToolCall(ctx context.Context, request agentsm
 	files, _ := request.State[backends.FilesStateKey].(map[string]backends.FileMeta)
 	view := backends.NewStateView(files)
 	return handler(backends.WithStateView(ctx, view), request)
+}
+
+// multimodalBlockTypes mirrors _MULTIMODAL_BLOCK_TYPES (#6515): the content
+// block types multimodal-capable tools may emit, derived upstream from
+// _EXTENSION_TO_FILE_TYPE's values (backends/utils.py:198-230).
+var multimodalBlockTypes = map[string]bool{
+	"image": true,
+	"video": true,
+	"audio": true,
+	"file":  true,
+}
+
+// rejectedMediaNotice is the text a recovered media block becomes
+// (filesystem.py's _without_media, #6515/#8115).
+const rejectedMediaNotice = "Unsupported content. The file may be invalid, too large, or of an unsupported mime-type."
+
+// replaceRejectedMedia mirrors _replace_rejected_file_content
+// (filesystem.py:277-291): only messages after the LAST AI message are
+// considered, and each ToolMessage whose content blocks include a media
+// type is rewritten to keep its non-media blocks plus the notice (or just
+// the notice text when nothing else remains) — media the provider already
+// accepted in earlier turns stays untouched. The returned replacements are
+// the rewritten messages in order, for the state update that persists the
+// swap. Python additionally matches its read_file media-result marker; this
+// port's read_file is text-only, so any ToolMessage covers the same surface
+// (#8115's generalization).
+func replaceRejectedMedia(msgs []messages.Message) (out []messages.Message, replacements []messages.Message) {
+	lastAI := -1
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == messages.RoleAI {
+			lastAI = i
+			break
+		}
+	}
+	out = append([]messages.Message(nil), msgs...)
+	for i := lastAI + 1; i < len(out); i++ {
+		if out[i].Role != messages.RoleTool {
+			continue
+		}
+		hasMedia := false
+		for _, block := range out[i].ContentBlocks {
+			if multimodalBlockTypes[block.BlockType()] {
+				hasMedia = true
+				break
+			}
+		}
+		if !hasMedia {
+			continue
+		}
+		replaced := messages.Clone(out[i])
+		var kept []messages.ContentBlock
+		for _, block := range replaced.ContentBlocks {
+			if !multimodalBlockTypes[block.BlockType()] {
+				kept = append(kept, block)
+			}
+		}
+		if len(kept) > 0 {
+			kept = append(kept, messages.TextBlock{Text: rejectedMediaNotice})
+			replaced.ContentBlocks = kept
+			replaced.Content = ""
+		} else {
+			replaced.ContentBlocks = nil
+			replaced.Content = rejectedMediaNotice
+		}
+		out[i] = replaced
+		replacements = append(replacements, replaced)
+	}
+	return out, replacements
+}
+
+// WrapModelCallResult recovers from media the provider rejects (#6515,
+// #8115): when the model call fails with an invalid-request error, the
+// current turn's tool results carrying media (read_file-class output, MCP
+// tools, custom tools) are swapped for a text notice and the call is
+// retried once; without any media to swap the original error propagates.
+// The rewritten messages ride a Command update so the swap persists to the
+// thread instead of resurfacing on every later turn.
+func (m *FilesystemMiddleware) WrapModelCallResult(ctx context.Context, request agentsmw.ModelRequest, handler agentsmw.ModelHandler) (agentsmw.ModelCallResult, error) {
+	response, err := handler(ctx, request)
+	if err == nil || !errors.Is(err, lcerrors.ErrModelInvalidRequest) {
+		return response, err
+	}
+	replaced, replacements := replaceRejectedMedia(request.Messages)
+	if len(replacements) == 0 {
+		return nil, err
+	}
+	next, overrideErr := request.Override(agentsmw.WithMessages(replaced))
+	if overrideErr != nil {
+		return nil, overrideErr
+	}
+	response, err = handler(ctx, next)
+	if err != nil {
+		return nil, err
+	}
+	return agentsmw.ExtendedModelResponse{
+		ModelResponse: response,
+		Command: &agentsmw.Command{
+			Update: map[string]any{"messages": replacements},
+		},
+	}, nil
 }
 
 // filesCommand builds the state-update Command a filesystem tool returns in

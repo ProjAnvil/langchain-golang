@@ -460,3 +460,60 @@ func TestFilesystemMiddlewareStateSchema(t *testing.T) {
 		}
 	})
 }
+
+// TestFilesystemMiddlewareCheckHiddenPaths mirrors
+// TestHiddenPathPermissions.test_globstar_rule_matches_hidden_paths in
+// deepagents/tests/unit_tests/test_permissions.py (#8066). A "/**" rule must
+// match leading-dot components in every mode, for both operation classes.
+func TestFilesystemMiddlewareCheckHiddenPaths(t *testing.T) {
+	hidden := []string{"/.hidden.txt", "/secrets/.env", "/.private/key.txt", "/a/.b/.c/d.txt"}
+	modes := []backends.PermissionMode{
+		backends.PermissionDeny,
+		backends.PermissionInterrupt,
+		backends.PermissionAllow,
+	}
+	for _, mode := range modes {
+		rules := []backends.PermissionRule{{
+			Operations: []string{"read", "write"},
+			Paths:      []string{"/**"},
+			Mode:       mode,
+		}}
+		m, err := NewFilesystemMiddleware(backends.NewStateBackend(), rules...)
+		if err != nil {
+			t.Fatalf("NewFilesystemMiddleware: %v", err)
+		}
+		for _, path := range hidden {
+			for tool, arg := range map[string]string{"read_file": "file_path", "write_file": "file_path"} {
+				got, matched := m.Check(tool, map[string]any{arg: path})
+				if !matched || got != mode {
+					t.Errorf("Check(%q, %q) with mode %q = (%q, %v), want (%q, true)",
+						tool, path, mode, got, matched, mode)
+				}
+			}
+		}
+	}
+}
+
+// TestReadDeniedHiddenPaths mirrors
+// TestHiddenPathPermissions.test_filter_paths_drops_hidden_paths (#8066):
+// the grep/glob post-filter drops hidden paths under a denied directory but
+// keeps hidden paths outside it.
+func TestReadDeniedHiddenPaths(t *testing.T) {
+	rules := []backends.PermissionRule{{
+		Operations: []string{"read"},
+		Paths:      []string{"/secrets/**"},
+		Mode:       backends.PermissionDeny,
+	}}
+	m, err := NewFilesystemMiddleware(backends.NewStateBackend(), rules...)
+	if err != nil {
+		t.Fatalf("NewFilesystemMiddleware: %v", err)
+	}
+	for _, path := range []string{"/secrets/.env", "/secrets/.ssh/key", "/secrets/nested/.hidden"} {
+		if !m.readDenied(path) {
+			t.Errorf("readDenied(%q) = false, want true", path)
+		}
+	}
+	if m.readDenied("/workspace/.env") {
+		t.Error("readDenied(/workspace/.env) = true, want false")
+	}
+}

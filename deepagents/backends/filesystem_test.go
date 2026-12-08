@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // Compile-time checks: FilesystemBackend implements Backend and Deleter
@@ -725,5 +726,39 @@ func TestPermissionModesAndFileMeta(t *testing.T) {
 	meta := FileMeta{Content: "c", Encoding: "utf-8"}
 	if meta.Encoding != "utf-8" {
 		t.Errorf("FileMeta.Encoding = %q", meta.Encoding)
+	}
+}
+
+// TestFilesystemBackendStoresLoneSurrogatesAsReplacementCharacters mirrors
+// the StateBackend case (#7972): bytes written to disk are always valid
+// UTF-8, so a later read never returns an undecodable string.
+func TestFilesystemBackendStoresLoneSurrogatesAsReplacementCharacters(t *testing.T) {
+	b, root := newTestBackend(t)
+	ctx := context.Background()
+
+	if _, err := b.Write(ctx, "/dir/cut.txt", wtf8LowDE00+" hi"); err != nil {
+		t.Fatalf("Write(/dir/cut.txt): %v", err)
+	}
+	if _, err := b.Write(ctx, "/dir/pair.txt", wtf8HighD83D+wtf8LowDE00); err != nil {
+		t.Fatalf("Write(/dir/pair.txt): %v", err)
+	}
+	if _, err := b.Edit(ctx, "/dir/pair.txt", "\U0001f600", "\U0001f600 "+wtf8LoneD800, false); err != nil {
+		t.Fatalf("Edit(/dir/pair.txt): %v", err)
+	}
+
+	for path, want := range map[string]string{
+		"/dir/cut.txt":  "\ufffd hi",
+		"/dir/pair.txt": "\U0001f600 \ufffd",
+	} {
+		got, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(strings.TrimPrefix(path, "/"))))
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", path, err)
+		}
+		if string(got) != want {
+			t.Errorf("on-disk content of %s = %q, want %q", path, got, want)
+		}
+		if !utf8.Valid(got) {
+			t.Errorf("on-disk content of %s is not valid UTF-8", path)
+		}
 	}
 }

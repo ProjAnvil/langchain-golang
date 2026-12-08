@@ -438,7 +438,10 @@ func (b *StateBackend) Write(ctx context.Context, vpath string, content string) 
 		return WriteResult{}, err
 	}
 	now := time.Now()
-	meta := FileMeta{Content: content, Encoding: "utf-8", CreatedAt: now, ModifiedAt: now}
+	// Store UTF-8-encodable text, mirroring create_file_data's
+	// _encodable_text (#7972); base64 content is not used by this port's
+	// StateBackend writes.
+	meta := FileMeta{Content: EncodableText(content), Encoding: "utf-8", CreatedAt: now, ModifiedAt: now}
 	if existing, ok := v.Files()[norm]; ok {
 		meta.CreatedAt = existing.CreatedAt
 	}
@@ -480,7 +483,8 @@ func (b *StateBackend) Edit(ctx context.Context, vpath string, oldString, newStr
 		return EditResult{}, err
 	}
 	edited := meta
-	edited.Content = newContent
+	// update_file_data applies _encodable_text to the new content (#7972).
+	edited.Content = EncodableText(newContent)
 	edited.ModifiedAt = time.Now()
 	v.Set(norm, edited)
 	return EditResult{Replaced: occurrences}, nil

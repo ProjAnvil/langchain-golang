@@ -935,3 +935,35 @@ func TestFilesChannelRawSeedRegression(t *testing.T) {
 		t.Errorf("final channel value = %v, want %v (/a.txt deletion must persist)", files, want)
 	}
 }
+
+// TestStateBackendStoresLoneSurrogatesAsReplacementCharacters mirrors
+// test_state_backend_stores_lone_surrogates_as_replacement_characters in
+// deepagents/tests/unit_tests/backends/test_state_backend.py (#7972): stored
+// file text is always UTF-8-encodable.
+func TestStateBackendStoresLoneSurrogatesAsReplacementCharacters(t *testing.T) {
+	ctx, view, b := newStateCtx(nil)
+
+	if _, err := b.Write(ctx, "/dir/cut.txt", wtf8LowDE00+" hi"); err != nil {
+		t.Fatalf("Write(/dir/cut.txt): %v", err)
+	}
+	if _, err := b.Write(ctx, "/dir/pair.txt", wtf8HighD83D+wtf8LowDE00); err != nil {
+		t.Fatalf("Write(/dir/pair.txt): %v", err)
+	}
+	if _, err := b.Edit(ctx, "/dir/pair.txt", "\U0001f600", "\U0001f600 "+wtf8LoneD800, false); err != nil {
+		t.Fatalf("Edit(/dir/pair.txt): %v", err)
+	}
+
+	if got := view.Files()["/dir/cut.txt"].Content; got != "\ufffd hi" {
+		t.Errorf("cut.txt content = %q, want %q", got, "\ufffd hi")
+	}
+	if got := view.Files()["/dir/pair.txt"].Content; got != "\U0001f600 \ufffd" {
+		t.Errorf("pair.txt content = %q, want %q", got, "\U0001f600 \ufffd")
+	}
+	res, err := b.Read(ctx, "/dir/cut.txt", 0, 100)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if res.Content != "\ufffd hi" {
+		t.Errorf("Read content = %q, want %q", res.Content, "\ufffd hi")
+	}
+}
