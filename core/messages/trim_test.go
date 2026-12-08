@@ -318,3 +318,126 @@ func TestTrimMessagesAllowPartialTextSplitter(t *testing.T) {
 		t.Fatalf("split partial must not exceed the original")
 	}
 }
+
+// TestTrimMessagesAllowPartialKeepLastBlocks ports the last-strategy arm of
+// the block-pruning stage: the boundary message is the OLDEST kept one and
+// partial keeps a SUFFIX of its blocks (utils.py:2078-2093 mirrored for
+// strategy="last" — pruning drops leading blocks).
+func TestTrimMessagesAllowPartialKeepLastBlocks(t *testing.T) {
+	msgs := []Message{
+		AI("").WithContentBlocks([]ContentBlock{
+			TextBlock{Text: strings.Repeat("block one ", 30)},
+			TextBlock{Text: strings.Repeat("block two ", 30)},
+		}),
+		Human("short"),
+	}
+	short := CountTokensApproximately([]Message{msgs[1]})
+	lastBlockOnly := Clone(msgs[0])
+	lastBlockOnly.ContentBlocks = lastBlockOnly.ContentBlocks[1:]
+	out, err := TrimMessages(msgs, TrimMessagesOptions{
+		// Budgeted to fit the newest message plus exactly the trailing
+		// block of the boundary message.
+		MaxTokens:    short + CountTokensApproximately([]Message{lastBlockOnly}),
+		Strategy:     TrimStrategyLast,
+		AllowPartial: true,
+	})
+	if err != nil {
+		t.Fatalf("TrimMessages: %v", err)
+	}
+	if len(out) != 2 {
+		t.Fatalf("partial keep-last = %d messages, want the boundary kept partially: %+v", len(out), out)
+	}
+	if len(out[0].ContentBlocks) != 1 {
+		t.Fatalf("boundary blocks = %d, want pruned to the trailing block: %+v",
+			len(out[0].ContentBlocks), out[0].ContentBlocks)
+	}
+	if text, _ := out[0].ContentBlocks[0].(TextBlock); !strings.HasPrefix(text.Text, "block two") {
+		t.Fatalf("keep-last must prune leading blocks, kept %q", text.Text)
+	}
+}
+
+// TestTrimMessagesAllowPartialKeepLastDropsEverything covers the no-fit
+// arms: a budget below even the newest message alone leaves nothing, and a
+// boundary with no fittable partial form drops whole.
+func TestTrimMessagesAllowPartialKeepLastDropsEverything(t *testing.T) {
+	msgs := []Message{
+		AI("").WithContentBlocks([]ContentBlock{
+			TextBlock{Text: strings.Repeat("block one ", 30)},
+		}),
+		Human(strings.Repeat("way too long ", 40)),
+	}
+	// Even the newest message alone overflows: nothing survives.
+	empty, err := TrimMessages(msgs, TrimMessagesOptions{
+		MaxTokens:    1,
+		Strategy:     TrimStrategyLast,
+		AllowPartial: true,
+	})
+	if err != nil {
+		t.Fatalf("TrimMessages: %v", err)
+	}
+	if len(empty) != 0 {
+		t.Fatalf("budget below every message must trim to nothing: %+v", empty)
+	}
+
+	// The boundary's only block never fits and no splitter is supplied, so
+	// no partial form exists and the boundary drops whole.
+	short := CountTokensApproximately([]Message{msgs[1]})
+	dropped, err := TrimMessages(msgs, TrimMessagesOptions{
+		MaxTokens:    short,
+		Strategy:     TrimStrategyLast,
+		AllowPartial: true,
+	})
+	if err != nil {
+		t.Fatalf("TrimMessages: %v", err)
+	}
+	if len(dropped) != 1 || dropped[0].Role != RoleHuman {
+		t.Fatalf("unfittable boundary must drop whole: %+v", dropped)
+	}
+}
+
+// TestTrimMessagesAllowPartialSplitterFromBlocks covers the splitter's
+// text-fallback: the boundary has no plain Content but carries TextBlocks,
+// so the split source is the first non-empty block text. A block-only
+// boundary with no text at all yields no partial form.
+func TestTrimMessagesAllowPartialSplitterFromBlocks(t *testing.T) {
+	splitter := func(s string) []string {
+		words := strings.Fields(s)
+		splits := make([]string, 0, len(words))
+		for _, w := range words {
+			splits = append(splits, w+" ")
+		}
+		return splits
+	}
+	msgs := []Message{
+		Human("").WithContentBlocks([]ContentBlock{
+			ImageBlock{Base64: "aGk="},
+			TextBlock{Text: strings.Repeat("sentence ", 40)},
+		}),
+	}
+	out, err := TrimMessages(msgs, TrimMessagesOptions{
+		MaxTokens: CountTokensApproximately([]Message{Human("sentence sentence sentence")}),
+		Strategy:  TrimStrategyFirst, AllowPartial: true, TextSplitter: splitter,
+	})
+	if err != nil {
+		t.Fatalf("TrimMessages: %v", err)
+	}
+	if len(out) != 1 {
+		t.Fatalf("out = %d messages, want the split partial: %+v", len(out), out)
+	}
+	if out[0].Content == "" || !strings.HasPrefix(out[0].Content, "sentence") {
+		t.Fatalf("partial content = %q, want a block-text split prefix", out[0].Content)
+	}
+
+	// Block-only boundary with no text anywhere: no partial form, dropped.
+	imageOnly := []Message{Human("").WithContentBlocks([]ContentBlock{ImageBlock{Base64: "aGk="}})}
+	none, err := TrimMessages(imageOnly, TrimMessagesOptions{
+		MaxTokens: 1,
+		Strategy:  TrimStrategyFirst, AllowPartial: true, TextSplitter: splitter,
+	})
+	if err != nil {
+		t.Fatalf("TrimMessages: %v", err)
+	}
+	if len(none) != 0 {
+		t.Fatalf("textless boundary must yield no partial: %+v", none)
+	}
+}

@@ -304,26 +304,26 @@ func partialKeepFirst(msgs []Message, budget int, counter func([]Message) int, s
 	return msgs[:fit]
 }
 
-// partialKeepLast mirrors partialKeepFirst for strategy=last: the boundary
-// message is the OLDEST kept one, blocks prune from the back, and text splits
-// keep the trailing pieces.
+// partialKeepLast mirrors partialKeepFirst for strategy=last. Python runs
+// the same prefix fit on the reversed list (_last_max_tokens,
+// utils.py:2187-2192): the largest suffix of whole messages that fits is
+// kept, and the message just OLDER than it is the partial boundary (blocks
+// prune from the front, splits keep the trailing pieces). With no fitting
+// partial form the boundary drops and the suffix stands alone.
 func partialKeepLast(msgs []Message, budget int, counter func([]Message) int, splitter func(string) []string) []Message {
-	fit := len(msgs)
-	for fit > 0 && counter(msgs[fit-1:]) > budget {
+	n := len(msgs)
+	fit := n
+	for fit > 0 && counter(msgs[n-fit:]) > budget {
 		fit--
 	}
-	if fit == len(msgs) {
+	if fit == n {
 		return msgs
 	}
-	if fit == 0 {
-		return nil
-	}
-	partial := partialMessage(msgs[fit], msgs[fit+1:], budget, counter, splitter, true)
+	partial := partialMessage(msgs[n-fit-1], msgs[n-fit:], budget, counter, splitter, true)
 	if partial != nil {
-		rest := append([]Message{*partial}, msgs[fit+1:]...)
-		return rest
+		return append([]Message{*partial}, msgs[n-fit:]...)
 	}
-	return msgs[fit+1:]
+	return msgs[n-fit:]
 }
 
 // partialMessage builds a truncated copy of the boundary message that fits
@@ -362,11 +362,21 @@ func partialMessage(boundary Message, rest []Message, budget int, counter func([
 			return nil
 		}
 		splits := splitter(text)
+		// strategy=last keeps the TRAILING pieces: Python reverses the
+		// splits, joins a prefix of the reversal, then re-reverses the kept
+		// slice (utils.py:2126-2140).
+		if keepLast {
+			slices.Reverse(splits)
+		}
 		lo, hi := 0, len(splits)
 		for lo < hi {
 			mid := (lo + hi + 1) / 2
 			candidate := excluded
+			// The joined string REPLACES the whole content — blocks do not
+			// ride along on the split candidates (Python assigns
+			// excluded.content = "".join(...)).
 			candidate.Content = strings.Join(splits[:mid], "")
+			candidate.ContentBlocks = nil
 			if restTokens+counter([]Message{candidate}) <= budget {
 				lo = mid
 			} else {
@@ -374,8 +384,12 @@ func partialMessage(boundary Message, rest []Message, budget int, counter func([
 			}
 		}
 		if lo > 0 {
+			kept := splits[:lo]
+			if keepLast {
+				slices.Reverse(kept)
+			}
 			candidate := excluded
-			candidate.Content = strings.Join(splits[:lo], "")
+			candidate.Content = strings.Join(kept, "")
 			candidate.ContentBlocks = nil
 			return &candidate
 		}
