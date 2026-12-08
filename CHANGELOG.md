@@ -4,6 +4,37 @@ All notable changes to this project. Format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-08
+
+Python-parity waves: the issue #1 streaming overhaul, request and response semantics from the four-way parity audits, built-in (provider-executed) Responses API tools, and the AllowPartial trim.
+
+### Added
+
+- partners/openai: `BuiltinTool` binds provider-executed Responses API tools — `web_search`, `file_search`, `code_interpreter`, `image_generation`, `mcp`, `apply_patch`, `tool_search`, `namespace`, `computer_use_preview`, and dated `web_search_preview_*` spellings — as verbatim wire specs on both APIs; Chat-Completions-shaped function specs flatten for Responses. Streaming `image_generation` tools get `partial_images: 1` injected; a user-supplied value is rejected.
+- core/tools: `Func.WithExtras` and the optional `ToolExtrer` interface (Python `BaseTool.extras`); the openai binding forwards `defer_loading` and `async` onto tool definitions.
+- partners/openai: `WithStore` and `WithPreviousResponseID` Responses state controls — `store=false` replays statelessly (provider item ids stripped, only encrypted reasoning replayed) and the previous-response reference truncates input after the last `resp_` id.
+- core/messages: `AllowPartial` and `TextSplitter` trim options — block pruning then a binary-searched text split, for both first and last strategies.
+- core/messages: `AddUsage`, `MergeDicts`, and `PreferMessageChunkID` streaming helpers; `InvalidToolCall` carries the raw args string and the parse error; `Message.Artifact` carries tool artifacts through the loop.
+- partners/openai: `WithVerbosity` (Responses `text.verbosity`), `WithStreamUsage`, and usage read from every stream event; response metadata gains the `model_name` / `token_usage` / `system_fingerprint` / `service_tier` / `logprobs` key family, including service-tier-prefixed usage detail keys.
+- ChatModelEnd stream events carry an aggregated payload (content join, usage sum, metadata merge, tool assembly) across all three providers.
+
+### Changed
+
+- Streaming is slice-only everywhere: providers emit incremental `ToolCallChunkBlock` slices and never re-emit assembled tool calls; consumers derive `ToolCalls` from the slices (Python's contract, fixes double execution).
+- Responses requests: tool results send `{type: "function_call_output", call_id, output}` items (a `role: "tool"` item was invalid wire and broke multi-turn tool conversations), assistant tool calls replay as `function_call` items, and system messages become typed message input items instead of `instructions`.
+- anthropic requests: consecutive human/tool turns merge per `_merge_messages`, tool call ids normalize to the `toolu_` shape, text citations and tool_use caller fields replay, and `is_error` always serializes.
+- Chat Completions requests send `max_completion_tokens` (not `max_tokens`), rewrite system to developer on o-series models, and force `strict: true` on tools when a response_format is bound.
+- `Func.Invoke` validates call arguments against the schema before running; missing required and unknown keys error (Python pydantic parity) instead of silently executing.
+- openai tool_choice resolution follows bind_tools precedence: a bound tool name forces that function, a well-known built-in type forces `{"type": name}`, and Chat-Completions-only sampling parameters forward on the Responses path.
+- `ConvertToOpenAIMessages` synthesizes `tool_calls` from tool_use blocks, expands tool_result blocks into ToolMessages, and emits `content: null` for tool-call-only assistant messages.
+- CustomTool serializes flat `{"type": "custom", ...}` on Chat Completions too (previously nested under `function`).
+- The coverage gate widened from 15 to 21 packages, all at or above 95%.
+
+### Fixed
+
+- Streaming agents double-executed tool calls and hit duplicate `tool_call_id` 400s when text and tool calls shared a turn (issue #1); the same sweep fixed dropped anthropic signature deltas, reasoning chunks overwriting earlier text, Chat Completions `[DONE]` re-emitting assembled calls, refusal text re-sending, and JSON-decoded annotations silently disappearing from text blocks.
+- AllowPartial trim: the last-strategy boundary search tested the suffix without its boundary (could return over-budget lists), splitter candidates stacked the joined text on top of content blocks (partials were never kept), and the last strategy now keeps the trailing pieces of a split.
+
 ## [0.15.0] - 2026-12-05
 
 Upstream parity wave: Python langchain-core 1.8.4-1.9.1 / langchain-openai 1.8.5-1.8.7 / langchain-anthropic 1.7.12-1.9.0 and langgraph 1.2.20-1.2.25.
