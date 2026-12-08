@@ -65,6 +65,40 @@ func TestFilterExcludeToolCalls(t *testing.T) {
 	}
 }
 
+func TestFilterExcludeToolCallsPrunesBlocks(t *testing.T) {
+	// The id-list mode also prunes matching tool_call content blocks
+	// (utils.py:1016-1045): an excluded id removes the block while sibling
+	// blocks survive.
+	ai := AI("partial").WithContentBlocks([]ContentBlock{
+		TextBlock{Text: "intro"},
+		ToolCallBlock{ID: "drop_1", Name: "drop", Args: map[string]any{}},
+		ToolCallBlock{ID: "keep_1", Name: "keep", Args: map[string]any{}},
+	})
+	ai.ToolCalls = []ToolCall{
+		{ID: "drop_1", Name: "drop"},
+		{ID: "keep_1", Name: "keep"},
+	}
+	got := Filter([]Message{ai}, FilterOptions{ExcludeToolCalls: []string{"drop_1"}})
+	if len(got) != 1 {
+		t.Fatalf("Filter() = %d messages, want 1", len(got))
+	}
+	if len(got[0].ToolCalls) != 1 || got[0].ToolCalls[0].ID != "keep_1" {
+		t.Fatalf("tool calls = %+v, want only keep_1", got[0].ToolCalls)
+	}
+	var blockIDs []string
+	for _, block := range got[0].ContentBlocks {
+		if tc, ok := block.(ToolCallBlock); ok {
+			blockIDs = append(blockIDs, tc.ID)
+		}
+	}
+	if len(blockIDs) != 1 || blockIDs[0] != "keep_1" {
+		t.Fatalf("tool_call blocks = %v, want only keep_1", blockIDs)
+	}
+	if _, hasText := got[0].ContentBlocks[0].(TextBlock); !hasText {
+		t.Fatalf("sibling text block must survive: %+v", got[0].ContentBlocks)
+	}
+}
+
 func TestBufferStringXML(t *testing.T) {
 	got := BufferStringXML([]Message{
 		Human("Hi, how are you?"),

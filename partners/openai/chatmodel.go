@@ -186,7 +186,7 @@ func (m ChatModel) BindToolsWithOptions(boundTools []tools.Tool, opts language.B
 	next := m
 	next.boundTools = append([]tools.Tool(nil), boundTools...)
 	if opts.ToolChoice != "" {
-		next.toolChoice = new(toolChoiceFromCore(opts.ToolChoice))
+		next.toolChoice = new(toolChoiceFromCore(opts.ToolChoice, boundTools))
 	}
 	if opts.ParallelToolCalls != nil {
 		next.parallelToolCalls = opts.ParallelToolCalls
@@ -195,8 +195,12 @@ func (m ChatModel) BindToolsWithOptions(boundTools []tools.Tool, opts language.B
 }
 
 // toolChoiceFromCore translates a language.ToolChoice into this package's
-// ToolChoice value, reusing the provider mapping Python's bind_tools applies.
-func toolChoiceFromCore(choice language.ToolChoice) ToolChoice {
+// ToolChoice value, reusing the provider mapping Python's bind_tools applies
+// to string choices (base.py:2679-2694): a name matching a bound tool (any
+// tool with a name — functions, custom tools, named builtins) forces that
+// function; otherwise a well-known builtin type forces the builtin itself
+// ({"type": name}); anything else stays a named function choice.
+func toolChoiceFromCore(choice language.ToolChoice, boundTools []tools.Tool) ToolChoice {
 	switch choice {
 	case language.ToolChoiceAuto:
 		return ToolChoiceAuto()
@@ -205,6 +209,14 @@ func toolChoiceFromCore(choice language.ToolChoice) ToolChoice {
 	case language.ToolChoiceAny:
 		return ToolChoiceRequired()
 	default:
+		for _, tool := range boundTools {
+			if tool.Name() == string(choice) {
+				return ToolChoiceFunction(string(choice))
+			}
+		}
+		if wellKnownToolChoiceTypes[string(choice)] {
+			return ToolChoiceRaw(map[string]any{"type": string(choice)})
+		}
 		// Any other string names the specific tool to force.
 		return ToolChoiceFunction(string(choice))
 	}
@@ -762,6 +774,14 @@ func (m ChatModel) buildRequest(input []messages.Message) (requestPayload, error
 		}
 	}
 	for _, tool := range m.boundTools {
+		if builtin, ok := tool.(BuiltinTool); ok {
+			spec, err := builtin.builtinResponsesSpec()
+			if err != nil {
+				return requestPayload{}, err
+			}
+			payload.Tools = append(payload.Tools, spec)
+			continue
+		}
 		if custom, ok := tool.(CustomTool); ok {
 			spec := toolSpec{Type: "custom", Name: custom.name, Description: custom.description}
 			if len(custom.format) > 0 {
@@ -775,6 +795,10 @@ func (m ChatModel) buildRequest(input []messages.Message) (requestPayload, error
 			Name:        tool.Name(),
 			Description: tool.Description(),
 			Parameters:  tool.ArgsSchema(),
+			// Passthrough extras (defer_loading, async) ride the spec; the
+			// responses flattening puts them next to the function fields
+			// (base.py:4892-4894).
+			Raw: passthroughExtras(tool),
 		})
 	}
 	if len(payload.Tools) == 0 {
@@ -857,7 +881,7 @@ func (i inputItem) MarshalJSON() ([]byte, error) {
 
 type toolSpec struct {
 	Type        string         `json:"type"`
-	Name        string         `json:"name"`
+	Name        string         `json:"name,omitempty"`
 	Description string         `json:"description,omitempty"`
 	Parameters  schema.Schema  `json:"parameters,omitempty"`
 	Format      map[string]any `json:"format,omitempty"`
@@ -865,6 +889,32 @@ type toolSpec struct {
 	// (base.py:2653-2658: binding response_format on Chat Completions sets
 	// strict=True on every tool).
 	Strict *bool `json:"strict,omitempty"`
+	// Raw carries a provider-native builtin tool spec (BuiltinTool) or the
+	// passthrough extras filtered from a tool's extras map; MarshalJSON
+	// folds it into the wire object.
+	Raw map[string]any `json:"-"`
+}
+
+// MarshalJSON encodes the typed fields and folds Raw's keys in: a builtin
+// spec replaces the typed shape while its "type" value stays, and function
+// tool extras (defer_loading, async) land next to the typed fields —
+// mirroring Python's dict merges in bind_tools (base.py:2662-2670) and the
+// Responses payload construction (base.py:4887-4915).
+func (s toolSpec) MarshalJSON() ([]byte, error) {
+	type alias toolSpec
+	encoded, err := json.Marshal(alias(s))
+	if err != nil {
+		return nil, err
+	}
+	if len(s.Raw) == 0 {
+		return encoded, nil
+	}
+	var base map[string]any
+	if err := json.Unmarshal(encoded, &base); err != nil {
+		return nil, err
+	}
+	maps.Copy(base, s.Raw)
+	return json.Marshal(base)
 }
 
 type textConfig struct {

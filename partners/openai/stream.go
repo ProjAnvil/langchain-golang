@@ -32,6 +32,9 @@ func (m ChatModel) createResponseStream(
 		return nil, err
 	}
 	requestPayload.Stream = true
+	// Streaming image_generation tools need partial_images set; the client
+	// pins 1 (base.py:4906-4909, partial-image events are not surfaced).
+	applyImageGenerationStreamDefaults(&requestPayload)
 
 	body, err := json.Marshal(requestPayload)
 	if err != nil {

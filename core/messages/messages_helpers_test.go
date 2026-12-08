@@ -153,23 +153,56 @@ func TestParseTextBlockAnnotationsFromJSON(t *testing.T) {
 	block := ParseContentBlock(map[string]any{
 		"type": "text", "text": "see docs",
 		"annotations": []any{
-			map[string]any{"type": "citation", "cited_text": "doc", "url": "https://x"},
+			map[string]any{
+				"type": "citation", "cited_text": "doc", "url": "https://x",
+				"start_index": float64(3), "end_index": float64(7),
+			},
 			map[string]any{"type": "custom", "k": 1},
+			"bare string entry",
 		},
 	})
 	text, ok := block.(TextBlock)
 	if !ok {
 		t.Fatalf("block = %#v", block)
 	}
-	if len(text.Annotations) != 2 {
+	if len(text.Annotations) != 3 {
 		t.Fatalf("annotations = %#v", text.Annotations)
 	}
 	cit, ok := text.Annotations[0].(Citation)
 	if !ok || cit.CitedText != "doc" || cit.URL != "https://x" {
 		t.Fatalf("citation = %#v", text.Annotations[0])
 	}
+	if cit.StartIndex == nil || *cit.StartIndex != 3 || cit.EndIndex == nil || *cit.EndIndex != 7 {
+		t.Fatalf("citation indexes = %v %v", cit.StartIndex, cit.EndIndex)
+	}
 	ns, ok := text.Annotations[1].(NonStandardAnnotation)
 	if !ok || ns.Value["k"] != 1 {
 		t.Fatalf("non-standard = %#v", text.Annotations[1])
+	}
+	// Non-dict entries wrap as non-standard annotations rather than
+	// disappearing.
+	bare, ok := text.Annotations[2].(NonStandardAnnotation)
+	if !ok || bare.Value["value"] != "bare string entry" {
+		t.Fatalf("bare entry = %#v", text.Annotations[2])
+	}
+}
+
+// TestToolResultContentJSON covers the tool_result content rendering for the
+// OpenAI conversion: empty strings become nil content, plain strings ride
+// as-is, and block lists render as the marshaled block array.
+func TestToolResultContentJSON(t *testing.T) {
+	if got := toolResultContentJSON(""); got != nil {
+		t.Fatalf("empty content = %v, want nil", got)
+	}
+	if got := toolResultContentJSON("done"); got != "done" {
+		t.Fatalf("string content = %v", got)
+	}
+	blocks := []any{
+		map[string]any{"type": "text", "text": "row 1"},
+		map[string]any{"type": "text", "text": "row 2"},
+	}
+	got, ok := toolResultContentJSON(blocks).([]map[string]any)
+	if !ok || len(got) != 2 || got[0]["text"] != "row 1" {
+		t.Fatalf("block content = %#v", toolResultContentJSON(blocks))
 	}
 }

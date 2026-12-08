@@ -3,6 +3,7 @@ package openai
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"regexp"
 
 	"github.com/projanvil/langchain-golang/core/messages"
@@ -64,6 +65,37 @@ type chatStreamOptions struct {
 type chatToolDef struct {
 	Type     string           `json:"type"`
 	Function chatFunctionSpec `json:"function"`
+	// Raw carries a provider-native tool spec (BuiltinTool / CustomTool,
+	// bound verbatim the way Python's CC payload sends bound tool dicts
+	// as-is) or the extras filtered from a function tool's extras map;
+	// MarshalJSON folds it into the wire object.
+	Raw map[string]any `json:"-"`
+}
+
+// MarshalJSON encodes the typed shape and folds Raw's keys in. A Raw-only
+// entry with an empty Type encodes verbatim (builtin and custom tools);
+// function tools merge passthrough extras (defer_loading, async) next to
+// the nested descriptor — Python's bind_tools extras loop (base.py:2662-
+// 2670) lands them top-level on the bound dict, which the CC payload sends
+// unchanged.
+func (d chatToolDef) MarshalJSON() ([]byte, error) {
+	if d.Type == "" && len(d.Raw) > 0 {
+		return json.Marshal(d.Raw)
+	}
+	type alias chatToolDef
+	encoded, err := json.Marshal(alias(d))
+	if err != nil {
+		return nil, err
+	}
+	if len(d.Raw) == 0 {
+		return encoded, nil
+	}
+	var base map[string]any
+	if err := json.Unmarshal(encoded, &base); err != nil {
+		return nil, err
+	}
+	maps.Copy(base, d.Raw)
+	return json.Marshal(base)
 }
 
 type chatFunctionSpec struct {
@@ -396,9 +428,30 @@ func (m ChatModel) buildChatCompletionsRequest(input []messages.Message) (chatCo
 	}
 
 	// Binding a response_format forces strict=True on every Chat Completions
-	// tool spec (base.py:2653-2658).
+	// tool spec (base.py:2653-2658). The strict flag rides converted function
+	// tools only: dict pass-throughs (builtin tools) and custom tools bypass
+	// convert_to_openai_tool's strict kwarg entirely (function_calling.py:
+	// 558-572), so Python never forces strict on them either.
 	forcedStrict := m.structuredOutput != nil || m.responseFormat != nil
 	for _, tool := range m.boundTools {
+		switch t := tool.(type) {
+		case BuiltinTool:
+			// Python's CC payload sends bound tool dicts as-is; builtin
+			// specs (including CC-shaped function dicts) ride verbatim.
+			payload.Tools = append(payload.Tools, chatToolDef{Raw: t.spec})
+			continue
+		case CustomTool:
+			raw := map[string]any{
+				"type":        "custom",
+				"name":        t.Name(),
+				"description": t.Description(),
+			}
+			if len(t.format) > 0 {
+				raw["format"] = t.format
+			}
+			payload.Tools = append(payload.Tools, chatToolDef{Raw: raw})
+			continue
+		}
 		spec := chatFunctionSpec{
 			Name:        tool.Name(),
 			Description: tool.Description(),
@@ -410,6 +463,7 @@ func (m ChatModel) buildChatCompletionsRequest(input []messages.Message) (chatCo
 		payload.Tools = append(payload.Tools, chatToolDef{
 			Type:     "function",
 			Function: spec,
+			Raw:      passthroughExtras(tool),
 		})
 	}
 	if len(payload.Tools) == 0 {

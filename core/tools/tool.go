@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 
@@ -51,6 +52,27 @@ func IsReturnDirect(t Tool) bool {
 	return ok && rd.ReturnDirect()
 }
 
+// ToolExtrer is an optional Tool extension exposing provider passthrough
+// extras, mirroring Python's BaseTool.extras field: the map rides the tool
+// into model binding, where integrations forward selected keys onto the
+// provider tool definition (langchain_openai forwards defer_loading and
+// async, chat_models/base.py:227). Func opts in via Func.WithExtras.
+type ToolExtrer interface {
+	Extras() map[string]any
+}
+
+// ExtrasOf reports the passthrough extras t declares via the optional
+// ToolExtrer interface, or nil when t does not declare any.
+func ExtrasOf(t Tool) map[string]any {
+	if t == nil {
+		return nil
+	}
+	if e, ok := t.(ToolExtrer); ok {
+		return e.Extras()
+	}
+	return nil
+}
+
 // Simple is a single-input tool matching Python's Tool behavior. It accepts
 // exactly one string input and exposes the backwards-compatible tool_input
 // argument schema.
@@ -68,6 +90,9 @@ type Func struct {
 	argsSchema   schema.Schema
 	fn           func(context.Context, map[string]any) (Result, error)
 	returnDirect bool
+	// extras mirrors Python's BaseTool.extras: provider passthrough keys
+	// binding integrations may forward onto the wire tool definition.
+	extras map[string]any
 }
 
 // NewSimple creates a single-input tool.
@@ -269,6 +294,20 @@ func (t Func) WithReturnDirect() Func {
 func (t Func) ReturnDirect() bool {
 	return t.returnDirect
 }
+
+// WithExtras returns a copy of the Func carrying provider passthrough extras,
+// mirroring Python's @tool(extras={...}) / BaseTool.extras: the map rides the
+// tool into model binding, where integrations forward selected keys onto the
+// provider tool definition (langchain_openai's defer_loading and async,
+// chat_models/base.py:227). The original Func is unchanged.
+func (t Func) WithExtras(extras map[string]any) Func {
+	t.extras = maps.Clone(extras)
+	return t
+}
+
+// Extras returns the passthrough extras set by WithExtras, satisfying the
+// optional ToolExtrer interface (see ExtrasOf).
+func (t Func) Extras() map[string]any { return t.extras }
 
 // ValidateArgsSchema checks the minimum JSON-schema shape expected by tool
 // calling providers.

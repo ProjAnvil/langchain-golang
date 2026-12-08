@@ -342,6 +342,7 @@ func TestImageResizeAndTokenFormula(t *testing.T) {
 		{512, 512, 512, 512},    // exactly one tile
 		{768, 768, 768, 768},    // exactly at the smaller-side cap
 		{1024, 1024, 768, 768},  // square: shrunk to 768x768
+		{1000, 800, 960, 768},   // 768-step wide arm: 1000*768/800, height capped
 		{2048, 2048, 768, 768},  // 2048 cap, then 768 cap
 		{4096, 1024, 2048, 512}, // long side capped, short side already ≤768
 		{1024, 4096, 512, 2048}, // tall variant
