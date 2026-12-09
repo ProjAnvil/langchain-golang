@@ -33,9 +33,16 @@ import (
 //
 // A resuming run replays completed siblings' writes instead of re-running
 // them (their sends rejoin the task queue) and re-executes only interrupted
-// or never-run tasks, feeding interrupted tasks their resume queues — each
-// queue rebuilt from the persisted ReservedResume prefix followed by the
-// values matched from THIS resume call (see resumeValuesFor).
+// or never-run tasks. Resume-value delivery mirrors Python's two paths
+// (types.py:1094-1119): per-task queues rebuilt from the persisted
+// ReservedResume prefix plus map-resume values matched by NS/ID (see
+// resumeValuesFor), and — for an unscoped scalar resume — a run-level
+// NULL-task ReservedResume write persisted before the run ticks
+// (map_command, _io.py:74-75; _loop.py:1089-1103) and consumed by whichever
+// task's interrupt() first exhausts its queue (nullResumeSlot, the analogue
+// of get_null_resume(True)). The null-write path is id-independent by
+// construction, so a fresh-process resume binds on the first call (issue
+// #3).
 
 // interruptsFromWrites reconstructs the pending interrupts recorded against
 // a checkpoint from its ReservedInterrupt pending writes, in write order.
@@ -517,11 +524,12 @@ func (g *CompiledGraph) planResume(tup *checkpoint.Tuple, resume any, graphNS st
 // (`types.py:905-925`). Matching rules for the new value: a map[string]any
 // addresses pending interrupts by NS first and by ID second (an interrupt
 // whose NS is "" — persisted before NS stamping — matches by ID only;
-// unmatched ones re-fire on re-run), a nil resume appends nothing (the
-// pending interrupt re-fires, the run re-pauses), any other scalar feeds the
-// first pending interrupt. Values for interrupts already answered in earlier
-// cycles are carried by prefix, so a map entry naming an already-answered
-// interrupt is ignored.
+// unmatched ones re-fire on re-run); a nil resume appends nothing (the
+// pending interrupt re-fires, the run re-pauses); an unscoped scalar rides
+// the run-level null slot instead of any task queue (see the file comment),
+// and only a graphNS-scoped scalar is appended here. Values for interrupts
+// already answered in earlier cycles are carried by prefix, so a map entry
+// naming an already-answered interrupt is ignored.
 //
 // graphNS (Options.Graph, forwarded verbatim into subgraph runs) filters the
 // task's pending interrupts to those lying within the named namespace before
@@ -566,7 +574,19 @@ func resumeValuesFor(pending []types.Interrupt, prefix []any, resume any, graphN
 		}
 		return queue
 	}
-	return append(queue, resume)
+	// An unscoped scalar resume does NOT land in any task's queue: Python
+	// delivers it through the run-level NULL-task RESUME write instead
+	// (map_command, _io.py:74-75; consumed via get_null_resume(True),
+	// types.py:1104-1110 — see nullResumeSlot), so delivery cannot miss on a
+	// task-id mismatch between the persisted pending writes and the
+	// re-planned task (issue #3: a cold-instance resume must bind on the
+	// first call). A graphNS-scoped resume keeps the queue append — the
+	// namespace filter scopes the value to the addressed task (a Go
+	// extension with no Python counterpart).
+	if graphNS != "" {
+		return append(queue, resume)
+	}
+	return queue
 }
 
 // resumeSkipNode returns the node whose interrupt_before check should be
