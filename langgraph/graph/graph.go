@@ -1360,6 +1360,10 @@ func (g *CompiledGraph) run(ctx context.Context, input map[string]any, opts Opti
 	// stamped copy. The caller's map and messages are never mutated.
 	input = g.ensureMessageIDs(input)
 	var replayWrites []taskWrites
+	// nullResume is the run-level scalar-resume consumable (see
+	// nullResumeSlot): created only for an unscoped scalar Options.Resume,
+	// the shape Python delivers through a NULL-task RESUME pending write.
+	var nullResume *nullResumeSlot
 	forceDegraded := opts.forceResume && tup == nil
 	switch {
 	case (opts.Resume != nil || opts.forceResume) && !forceDegraded:
@@ -1375,6 +1379,28 @@ func (g *CompiledGraph) run(ctx context.Context, input map[string]any, opts Opti
 		tasks, resumeValues, resumingNode, replayWrites, err = g.resumeFromTuple(ctx, rs, tup, opts.Resume, opts.Graph, opts.StrictResume, opts.CheckpointID != "")
 		if err != nil {
 			return Result{}, err
+		}
+		// Python delivers a scalar resume through a NULL-task pending write
+		// (map_command yields (NULL_TASK_ID, RESUME, v), _io.py:74-75;
+		// _loop.py:1089-1103 persists it before the loop ticks): whichever
+		// task's interrupt() call first exhausts its resume queue consumes
+		// it exactly once (get_null_resume(True), types.py:1104-1110), so
+		// delivery never depends on pending-write/task-id matching — the
+		// property that lets a fresh process resume bind on the first call
+		// (issue #3). A map resume skips the write (resume_is_map,
+		// _loop.py:1092) and keeps planResume's per-interrupt matching; a
+		// graphNS-scoped resume (a Go extension with no Python counterpart)
+		// keeps the queue-append delivery so the namespace filter still
+		// scopes the value.
+		if opts.Resume != nil {
+			if _, isMap := opts.Resume.(map[string]any); !isMap && opts.Graph == "" {
+				if err := cpSink.putPauseWrites(ctx, *currentCfg,
+					[]checkpoint.Write{{Channel: checkpoint.ReservedResume, Value: opts.Resume}},
+					checkpoint.NullTaskID, "", false); err != nil {
+					return Result{}, err
+				}
+				nullResume = &nullResumeSlot{value: opts.Resume}
+			}
 		}
 	case tup != nil && len(input) == 0:
 		tasks, resumeValues, resumingNode, replayWrites, err = g.resumeFromTuple(ctx, rs, tup, nil, "", false, false)
@@ -1698,9 +1724,11 @@ func (g *CompiledGraph) run(ctx context.Context, input map[string]any, opts Opti
 				sink.EmitRawEvent(RawEvent{Kind: RawNodeStart, Node: t.node})
 			}
 			// Publish the task's planned ID on the task context (per-task
-			// subgraph checkpoint namespacing; see plannedTaskIDKey).
+			// subgraph checkpoint namespacing; see plannedTaskIDKey), plus the
+			// run's null-resume slot for the interrupt state to consume.
 			taskCtx := context.WithValue(em.nodeContext(runCtx, t.node, rs.step+1),
 				plannedTaskIDKey{}, t.plannedID(*currentCfg, rs.step+1))
+			taskCtx = context.WithValue(taskCtx, nullResumeKey{}, nullResume)
 			// #9728: a Send task receives t.arg as its node input, but tools
 			// inside it must see the state an edge would have delivered.
 			// Publish that state on the task context; graph/prebuilt.ToolNode
@@ -2584,6 +2612,9 @@ func (g *CompiledGraph) runNode(ctx context.Context, t task, state map[string]an
 	}
 
 	ist := &taskInterruptState{resumeQueue: resumeQueue, nodeName: t.node}
+	if null, ok := ctx.Value(nullResumeKey{}).(*nullResumeSlot); ok {
+		ist.null = null
+	}
 	nodeCtx := context.WithValue(ctx, interruptCtxKey{}, ist)
 	// Refresh the execution meta's attempt for this invocation so
 	// buildRuntime's ExecutionInfo reflects the current retry attempt (the
@@ -2836,7 +2867,43 @@ type taskInterruptState struct {
 	// task ID). Every Interrupt() raised by the invocation is stamped with it
 	// so resume maps can address interrupts by namespace.
 	ns string
+	// null is the run-level scalar-resume slot (see nullResumeSlot),
+	// consumed when this invocation's Interrupt calls exhaust the queue.
+	null *nullResumeSlot
 }
+
+// nullResumeSlot is the run-level scalar-resume consumable, the Go analogue
+// of Python's NULL-task RESUME pending write: map_command yields
+// (NULL_TASK_ID, RESUME, value) for a scalar Command(resume=...)
+// (_io.py:74-75), the loop persists it before ticking (_loop.py:1089-1103),
+// and whichever task's interrupt() call first exhausts its resume queue
+// consumes it exactly once (get_null_resume(True), types.py:1104-1110 —
+// consumption removes the write from the shared pending-writes list, so only
+// one task can take it). Shared across the run's tasks via nullResumeKey.
+type nullResumeSlot struct {
+	mu       sync.Mutex
+	value    any
+	consumed bool
+}
+
+// consume takes the slot's value once; later calls report false. A nil slot
+// never delivers, so call sites need no nil-guard beyond the method call.
+func (n *nullResumeSlot) consume() (any, bool) {
+	if n == nil {
+		return nil, false
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.consumed {
+		return nil, false
+	}
+	n.consumed = true
+	return n.value, true
+}
+
+// nullResumeKey publishes the run's nullResumeSlot on task contexts so the
+// per-task interrupt state can consume it (see interruptWithSchema).
+type nullResumeKey struct{}
 
 // Interrupt pauses the current node's execution, matching Python's
 // `langgraph.types.interrupt(value)`. On first call within a (non-resumed)
@@ -2873,6 +2940,18 @@ func interruptWithSchema(ctx context.Context, value any, responseSchema map[stri
 	defer st.mu.Unlock()
 	if st.idx < len(st.resumeQueue) {
 		v := st.resumeQueue[st.idx]
+		st.idx++
+		st.counter++
+		return v
+	}
+	// Python's second delivery path: the run's NULL-task RESUME write,
+	// consumed here (get_null_resume(True), types.py:1104-1110). Appending
+	// to the queue keeps later interrupts within this invocation aligned
+	// (the consumed value becomes resumeQueue[idx-1], and a re-raise
+	// persists it in the ReservedResume prefix) — Python's scratchpad
+	// appends the same way before re-sending the accumulated list.
+	if v, ok := st.null.consume(); ok {
+		st.resumeQueue = append(st.resumeQueue, v)
 		st.idx++
 		st.counter++
 		return v

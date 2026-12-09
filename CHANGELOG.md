@@ -4,6 +4,14 @@ All notable changes to this project. Format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [0.16.2] - 2026-12-10
+
+Cold-instance resume hardening (issue #3).
+
+### Fixed
+
+- langgraph/graph: an unscoped scalar `Options.Resume` now rides a run-level NULL-task `__resume__` pending write persisted against the resumed checkpoint before the run ticks, and the first task whose `Interrupt` call exhausts its resume queue consumes it exactly once — the port of Python's delivery path (`map_command`, `_io.py:74-75; _loop.py:1089-1103; get_null_resume(True)`, `types.py:1104-1110`). Delivery no longer depends on pending-write/task-id matching, so resuming from a fresh `CompiledGraph` (or process) over a durable saver binds on the first call instead of re-raising the pause once. Map resumes keep the per-interrupt NS/ID queue matching, and graphNS-scoped resumes keep the queue-append delivery (a Go extension).
+
 ## [0.16.1] - 2026-12-10
 
 Upstream parity wave: Python deepagents 0.7.39-0.7.45 against the Go `deepagents/` MVP port of 0.7.38, plus the deepseek reasoning_content surfacing fix.
