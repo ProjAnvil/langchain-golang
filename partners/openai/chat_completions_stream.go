@@ -84,6 +84,7 @@ func (m ChatModel) createChatCompletionsStream(
 		toolCalls:    make(map[int]*streamToolCall),
 		chunkTimeout: m.streamChunkTimeout,
 		model:        m.config.Model,
+		reasoning:    m.reasoningContentKwargs,
 	}, nil
 }
 
@@ -103,6 +104,10 @@ type chatCompletionsStream struct {
 	// it just feeds the normalized-finish-reason correction
 	// (_StreamFinishTracker, base.py:5619-5642).
 	refusal string
+	// reasoning opts into the provider-specific reasoning surfacing
+	// (WithReasoningContentKwargs), mirroring langchain_deepseek's
+	// _convert_chunk_to_generation_chunk override (chat_models.py:470-487).
+	reasoning bool
 	// aggregate state mirrors Python's merge_chat_generation_chunks (the
 	// on_llm_end payload, chat_models.py:921-927): content concatenates,
 	// usage sums, metadata/kwargs merge — tool calls assemble from the
@@ -237,9 +242,11 @@ func (s *chatCompletionsStream) next(ctx context.Context) (messages.Message, boo
 		delta := event.Choices[0].Delta
 		s.refusal += delta.Refusal
 
-		// reasoning_content / reasoning are NOT extracted or preserved
-		// (base.py:1-12 module docstring): the delta falls through to the
-		// empty-chunk path like any other unrecognized field.
+		// reasoning_content / reasoning are NOT extracted or preserved on the
+		// generic path (base.py:7-11 module docstring): the delta falls
+		// through like any other unrecognized field. Provider-specific
+		// packages opt in (langchain_deepseek's subclass override); the Go
+		// stand-in is WithReasoningContentKwargs, applied below.
 
 		// One delta carrying content AND tool slices yields ONE chunk with
 		// both, mirroring _convert_delta_to_message_chunk (base.py:599-604);
@@ -286,6 +293,21 @@ func (s *chatCompletionsStream) next(ctx context.Context) (messages.Message, boo
 				"name":      delta.FunctionCall.Name,
 				"arguments": delta.FunctionCall.Arguments,
 			}}
+		}
+		// Provider opt-in (WithReasoningContentKwargs, the stand-in for
+		// langchain_deepseek's _convert_chunk_to_generation_chunk override,
+		// chat_models.py:470-487): each chunk carries its own reasoning slice
+		// in additional_kwargs["reasoning_content"] — never a content block —
+		// and the stream-end aggregate concatenates the slices (merge_dicts
+		// sums strings). Applied after the function_call kwargs so the two
+		// keys coexist on the same chunk like Python's super()+override pair.
+		if s.reasoning {
+			if value, present := reasoningDeltaValue(delta); present {
+				if chunk.AdditionalKwargs == nil {
+					chunk.AdditionalKwargs = map[string]any{}
+				}
+				chunk.AdditionalKwargs["reasoning_content"] = value
+			}
 		}
 		// Python stamps the provider on every choice-bearing chunk
 		// (base.py:1742); downstream trim/provider logic keys on it.
@@ -358,9 +380,29 @@ type chatCompletionsStreamDelta struct {
 	FunctionCall *chatFunction        `json:"function_call"`
 	// ReasoningContent is the chain-of-thought delta on OpenAI-compatible
 	// gateways that expose it (DeepSeek's reasoner models, GLM with thinking
-	// enabled); Reasoning is OpenRouter's spelling of the same field.
-	ReasoningContent string `json:"reasoning_content"`
-	Reasoning        string `json:"reasoning"`
+	// enabled); Reasoning is OpenRouter's spelling of the same field. Parsed
+	// for the provider-specific additional_kwargs surfacing
+	// (WithReasoningContentKwargs); the generic conversion drops them
+	// (base.py:7-11). Pointers keep "present but empty" distinct from absent
+	// — Python's presence checks (.get(...) is not None) key on the field
+	// existing, not its value.
+	ReasoningContent *string `json:"reasoning_content"`
+	Reasoning        *string `json:"reasoning"`
+}
+
+// reasoningDeltaValue extracts the reasoning slice one delta carries, with
+// langchain_deepseek's precedence (chat_models.py:477-487): the
+// reasoning_content key wins whenever it rode the delta (any value, empty
+// string included); otherwise OpenRouter's reasoning spelling, also
+// presence-based. The bool reports whether either key was present.
+func reasoningDeltaValue(delta chatCompletionsStreamDelta) (string, bool) {
+	if delta.ReasoningContent != nil {
+		return *delta.ReasoningContent, true
+	}
+	if delta.Reasoning != nil {
+		return *delta.Reasoning, true
+	}
+	return "", false
 }
 
 type chatStreamToolCall struct {

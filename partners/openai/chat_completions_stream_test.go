@@ -387,6 +387,99 @@ func TestChatCompletionsStreamReasoningContent(t *testing.T) {
 	}
 }
 
+// TestChatCompletionsStreamReasoningContentOptIn locks the provider-specific
+// opt-in (WithReasoningContentKwargs, the stand-in for
+// langchain_deepseek.ChatDeepSeek's _convert_chunk_to_generation_chunk
+// override, chat_models.py:470-487): a DeepSeek-reasoner-shaped stream with
+// reasoning deltas interleaved between text and tool deltas surfaces each
+// slice on its chunk's additional_kwargs["reasoning_content"] — never a
+// content block — with OpenRouter's "reasoning" spelling as fallback, and the
+// stream-end aggregate concatenates the slices (merge_dicts sums strings).
+func TestChatCompletionsStreamReasoningContentOptIn(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w,
+			"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"let me \"}}]}\n\n"+
+				"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think, \"}}]}\n\n"+
+				"data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\n"+
+				"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]}}]}\n\n"+
+				"data: {\"choices\":[{\"delta\":{\"reasoning\":\" (via openrouter)\"}}]}\n\n"+
+				"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"+
+				"data: [DONE]\n\n",
+		)
+	}))
+	defer server.Close()
+
+	model := NewChatModel(
+		modelconfig.WithBaseURL(server.URL),
+		modelconfig.WithModel("deepseek-reasoner"),
+	).WithChatCompletions().WithReasoningContentKwargs()
+	recorder := callbacks.NewRecorder()
+	stream, err := model.Stream(
+		t.Context(),
+		[]messages.Message{messages.Human("hi")},
+		runnables.WithCallbacks(callbacks.NewManager(recorder)),
+	)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	defer stream.Close()
+
+	var chunks []messages.Message
+	for {
+		chunk, ok, err := stream.Next(t.Context())
+		if err != nil {
+			t.Fatalf("Next: %v", err)
+		}
+		if !ok {
+			break
+		}
+		chunks = append(chunks, chunk)
+	}
+	if len(chunks) != 6 {
+		t.Fatalf("chunks = %d, want 6: %+v", len(chunks), chunks)
+	}
+	// Per-chunk slices: reasoning chunks carry their slice in kwargs (and no
+	// content blocks), the text and tool chunks carry none.
+	wantKwargs := []any{"let me ", "think, ", nil, nil, " (via openrouter)", nil}
+	for i, want := range wantKwargs {
+		got, present := chunks[i].AdditionalKwargs["reasoning_content"]
+		if want == nil {
+			if present {
+				t.Fatalf("chunk %d kwargs = %v, want absent", i, got)
+			}
+			continue
+		}
+		if got != want {
+			t.Fatalf("chunk %d kwargs = %v, want %v", i, got, want)
+		}
+		if len(chunks[i].ContentBlocks) != 0 {
+			t.Fatalf("chunk %d must not carry content blocks: %+v", i, chunks[i].ContentBlocks)
+		}
+	}
+	if chunks[2].Content != "answer" {
+		t.Fatalf("content chunk = %q", chunks[2].Content)
+	}
+	// The stream-end aggregate concatenates the reasoning slices alongside
+	// the merged content and assembled tool calls.
+	var endPayload any
+	for _, event := range recorder.Events() {
+		if event.Kind == callbacks.EventChatModelEnd {
+			endPayload = event.Output
+		}
+	}
+	agg, ok := endPayload.(messages.Message)
+	if !ok {
+		t.Fatalf("end payload = %T, want messages.Message", endPayload)
+	}
+	if got := agg.AdditionalKwargs["reasoning_content"]; got != "let me think,  (via openrouter)" {
+		t.Fatalf("aggregate reasoning_content = %v", got)
+	}
+	if agg.Content != "answer" || len(agg.ToolCalls) != 1 || agg.ToolCalls[0].Name != "f" {
+		t.Fatalf("aggregate = %+v", agg)
+	}
+}
+
 // TestChatCompletionsReasoningEffort locks the reasoning_effort request field:
 // WithReasoningEffort must serialize it on Chat Completions requests and the
 // unset copy must omit it.
