@@ -14,17 +14,20 @@ import (
 
 // TestProvidersTable pins the static descriptor for every provider this
 // package registers: registry name, default base URL (the Python SDK default
-// each langchain_* package relies on), API key env var, base URL env var, and
-// default model. These values are the contract Python parity is built on, so
-// they are asserted verbatim rather than derived.
+// each langchain_* package relies on), API key env var, base URL env var,
+// default model, and the reasoning surfacing opt-in (deepseek only — Python's
+// langchain_deepseek subclasses the shared conversion). These values are the
+// contract Python parity is built on, so they are asserted verbatim rather
+// than derived.
 func TestProvidersTable(t *testing.T) {
 	want := map[string]CompatProvider{
 		"deepseek": {
-			Name:           "deepseek",
-			DefaultBaseURL: "https://api.deepseek.com/v1",
-			DefaultModel:   "deepseek-chat",
-			APIKeyEnv:      "DEEPSEEK_API_KEY",
-			BaseURLEnv:     "DEEPSEEK_API_BASE",
+			Name:             "deepseek",
+			DefaultBaseURL:   "https://api.deepseek.com/v1",
+			DefaultModel:     "deepseek-chat",
+			APIKeyEnv:        "DEEPSEEK_API_KEY",
+			BaseURLEnv:       "DEEPSEEK_API_BASE",
+			surfaceReasoning: true,
 		},
 		"fireworks": {
 			Name:           "fireworks",
@@ -92,6 +95,9 @@ func TestProvidersTable(t *testing.T) {
 		}
 		if got.BaseURLEnv != exp.BaseURLEnv {
 			t.Errorf("%s BaseURLEnv: got %q want %q", got.Name, got.BaseURLEnv, exp.BaseURLEnv)
+		}
+		if got.surfaceReasoning != exp.surfaceReasoning {
+			t.Errorf("%s surfaceReasoning: got %v want %v", got.Name, got.surfaceReasoning, exp.surfaceReasoning)
 		}
 	}
 

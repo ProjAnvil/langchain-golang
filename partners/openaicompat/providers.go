@@ -17,10 +17,11 @@
 // The descriptor values mirror the Python packages (base URLs are the SDK
 // defaults each langchain_* wrapper relies on; env var names match
 // secret_from_env/from_env defaults). Provider-specific behavior beyond
-// request shaping (e.g. deepseek reasoning_content surfacing, xAI stop-parameter
-// rejection) is documented per provider below and, where it only affects
-// request construction the shared CC path already handles, intentionally not
-// re-implemented.
+// request shaping is documented per provider below: where the Python package
+// subclasses the shared BaseChatOpenAI conversion the descriptor flags it for
+// the factory to apply (deepseek reasoning_content surfacing), and quirks that
+// only affect request construction the shared CC path already handles are
+// intentionally not re-implemented (xAI stop-parameter rejection).
 package openaicompat
 
 import (
@@ -61,6 +62,14 @@ type CompatProvider struct {
 	// defaultHeaders are extra request headers applied after auth, each
 	// env-overridable with a fallback default (OpenRouter attribution).
 	defaultHeaders []headerDefault
+	// surfaceReasoning opts the provider's ChatModel into partners/openai's
+	// reasoning-content surfacing (WithReasoningContentKwargs): the non-stream
+	// message and each stream chunk carry the model's reasoning text in
+	// additional_kwargs["reasoning_content"]. This is the Go stand-in for the
+	// Python provider package subclassing BaseChatOpenAI's conversion
+	// (langchain_deepseek.ChatDeepSeek, chat_models.py:435-448, 470-487);
+	// currently deepseek only.
+	surfaceReasoning bool
 }
 
 // headerDefault is one default request header with an env override.
@@ -84,18 +93,22 @@ var providers = []CompatProvider{
 		// and remains the documented starter model; Python now requires the
 		// model explicitly.
 		//
+		// reasoning_content surfacing mirrors ChatDeepSeek's subclass
+		// overrides (chat_models.py:435-448, 470-487): the non-stream message
+		// and each stream chunk carry the reasoning text in
+		// additional_kwargs["reasoning_content"], with OpenRouter's
+		// "reasoning" spelling as fallback (DeepSeek models via OpenRouter).
+		//
 		// Known limitations vs Python:
-		//   - reasoning models (deepseek-reasoner) return a reasoning_content
-		//     field Python surfaces in additional_kwargs; the shared CC
-		//     response parser does not surface it yet.
 		//   - Python routes strict structured output through a beta base URL
 		//     (https://api.deepseek.com/beta); the Go factory always uses
 		//     the main base.
-		Name:           "deepseek",
-		DefaultBaseURL: "https://api.deepseek.com/v1",
-		DefaultModel:   "deepseek-chat",
-		APIKeyEnv:      "DEEPSEEK_API_KEY",
-		BaseURLEnv:     "DEEPSEEK_API_BASE",
+		Name:             "deepseek",
+		DefaultBaseURL:   "https://api.deepseek.com/v1",
+		DefaultModel:     "deepseek-chat",
+		APIKeyEnv:        "DEEPSEEK_API_KEY",
+		BaseURLEnv:       "DEEPSEEK_API_BASE",
+		surfaceReasoning: true,
 	},
 	{
 		// langchain_fireworks.ChatFireworks uses the Fireworks SDK whose
@@ -164,8 +177,10 @@ var providers = []CompatProvider{
 		// sugar for Resolve calls without a model.
 		//
 		// Known limitations vs Python: provider routing prefs (route,
-		// provider order, plugins) and OpenRouter-only fallback metadata are
-		// not modeled.
+		// provider order, plugins), OpenRouter-only fallback metadata, and the
+		// response reasoning fields (reasoning / reasoning_details into
+		// additional_kwargs and their multi-turn replay, chat_models.py:1320-
+		// 1329, 1366-1369, 1453-1456) are not modeled.
 		Name:           "openrouter",
 		DefaultBaseURL: "https://openrouter.ai/api/v1",
 		DefaultModel:   "openrouter/auto",
@@ -257,7 +272,11 @@ func compatFactory(p CompatProvider) chatmodels.ProviderFactory {
 			}
 			configOpts = append(configOpts, modelconfig.WithHeader(h.Header, value))
 		}
-		return openaipartner.NewChatModel(configOpts...).WithChatCompletions(), nil
+		chatModel := openaipartner.NewChatModel(configOpts...).WithChatCompletions()
+		if p.surfaceReasoning {
+			chatModel = chatModel.WithReasoningContentKwargs()
+		}
+		return chatModel, nil
 	}
 }
 

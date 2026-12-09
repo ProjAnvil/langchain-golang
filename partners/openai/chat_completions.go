@@ -308,6 +308,34 @@ type chatCompletionsMessage struct {
 	Content   string         `json:"content"`
 	ToolCalls []chatToolCall `json:"tool_calls,omitempty"`
 	Refusal   string         `json:"refusal"`
+	// ReasoningContent is the chain-of-thought text DeepSeek-style gateways
+	// attach to the assistant message; Reasoning is OpenRouter's spelling of
+	// the same field. Parsed for the provider-specific additional_kwargs
+	// surfacing (WithReasoningContentKwargs); the generic conversion drops
+	// them (base.py:7-11). Pointers keep "present but empty" distinct from
+	// absent — Python's presence checks (hasattr / .get() is not None) key on
+	// the field existing, not its value.
+	ReasoningContent *string `json:"reasoning_content,omitempty"`
+	Reasoning        *string `json:"reasoning,omitempty"`
+}
+
+// reasoningKwargs mirrors langchain_deepseek.ChatDeepSeek's
+// _create_chat_result reasoning handling (chat_models.py:435-448):
+// choices[0].message.reasoning_content wins whenever the key rode the wire
+// (any value); the OpenRouter fallback (model_extra "reasoning") surfaces
+// only when truthy. Both land under the "reasoning_content" key.
+func (r chatCompletionsResponse) reasoningKwargs() map[string]any {
+	if len(r.Choices) == 0 {
+		return nil
+	}
+	msg := r.Choices[0].Message
+	if msg.ReasoningContent != nil {
+		return map[string]any{"reasoning_content": *msg.ReasoningContent}
+	}
+	if msg.Reasoning != nil && *msg.Reasoning != "" {
+		return map[string]any{"reasoning_content": *msg.Reasoning}
+	}
+	return nil
 }
 
 func (m ChatModel) buildChatCompletionsRequest(input []messages.Message) (chatCompletionsRequest, error) {
@@ -483,7 +511,11 @@ func (m ChatModel) createChatCompletionsResponse(ctx context.Context, input []me
 	if err != nil {
 		return responsePayload{}, err
 	}
-	return resp.toResponsesPayload(), nil
+	payload := resp.toResponsesPayload()
+	if m.reasoningContentKwargs {
+		payload.ReasoningKwargs = resp.reasoningKwargs()
+	}
+	return payload, nil
 }
 
 // toResponsesPayload converts a Chat Completions response into the

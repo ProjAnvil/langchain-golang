@@ -49,6 +49,15 @@ type ChatModel struct {
 	// streamUsage mirrors Python's stream_usage (base.py:936): nil defers to
 	// the default resolution in shouldStreamUsage; WithStreamUsage pins it.
 	streamUsage *bool
+	// reasoningContentKwargs opts the Chat Completions paths into surfacing
+	// the non-standard reasoning fields (delta/message reasoning_content,
+	// OpenRouter's reasoning spelling as fallback) in
+	// additional_kwargs["reasoning_content"]. This is the Go stand-in for
+	// Python's provider-specific BaseChatOpenAI subclasses
+	// (langchain_deepseek.ChatDeepSeek); the generic ChatOpenAI never does
+	// this (base.py:7-11 module docstring delegates non-standard fields to
+	// provider packages).
+	reasoningContentKwargs bool
 	// Sampling knobs mirroring Python BaseChatOpenAI's optional fields
 	// (chat_models/base.py:753-781, 963). All are sent on the Chat
 	// Completions API; only top_p also applies to the Responses API
@@ -239,6 +248,24 @@ func (m ChatModel) WithChatCompletions() ChatModel {
 func (m ChatModel) WithReasoningEffort(effort string) ChatModel {
 	next := m
 	next.reasoningEffort = effort
+	return next
+}
+
+// WithReasoningContentKwargs returns a copy of the model that surfaces the
+// non-standard Chat Completions reasoning fields on the Chat Completions
+// paths: each stream chunk carries its delta's reasoning slice and the
+// non-stream response message carries the full text, both in
+// additional_kwargs["reasoning_content"]. delta.reasoning_content wins when
+// the key rides the wire (any value, empty string included); otherwise
+// OpenRouter's "reasoning" spelling — presence-based in streams, truthy-based
+// on the non-stream fallback, exactly like langchain_deepseek.ChatDeepSeek's
+// subclass overrides (chat_models.py:435-448, 470-487). The default (unset)
+// keeps generic ChatOpenAI's documented drop (langchain_openai's module
+// docstring, base.py:7-11, delegates non-standard fields to provider
+// packages); openaicompat's deepseek factory opts in here.
+func (m ChatModel) WithReasoningContentKwargs() ChatModel {
+	next := m
+	next.reasoningContentKwargs = true
 	return next
 }
 
@@ -966,6 +993,12 @@ type responsePayload struct {
 	SystemFingerprint string         `json:"-"`
 	RawUsage          map[string]any `json:"-"`
 	ChoiceLogprobs    any            `json:"-"`
+	// ReasoningKwargs carries the provider-specific reasoning
+	// additional_kwargs (deepseek-style reasoning_content) through the shared
+	// toMessage path; set only by the WithReasoningContentKwargs opt-in
+	// (langchain_deepseek.ChatDeepSeek._create_chat_result,
+	// chat_models.py:435-448).
+	ReasoningKwargs map[string]any `json:"-"`
 
 	// Error carries a response.failed event's error object
 	// ({"code", "message"}), classified like an in-band error event
@@ -1122,6 +1155,15 @@ func (r responsePayload) toMessage() messages.Message {
 			message.AdditionalKwargs = map[string]any{}
 		}
 		message.AdditionalKwargs["refusal"] = refusalText
+	}
+	// Provider-opted reasoning kwargs (WithReasoningContentKwargs) land on the
+	// final message next to any refusal kwargs, mirroring ChatDeepSeek's
+	// _create_chat_result (chat_models.py:435-448).
+	if len(r.ReasoningKwargs) > 0 {
+		if message.AdditionalKwargs == nil {
+			message.AdditionalKwargs = map[string]any{}
+		}
+		maps.Copy(message.AdditionalKwargs, r.ReasoningKwargs)
 	}
 	// response_metadata mirrors each API's Python key set: Responses builds
 	// from the allow-list at base.py:5409-5421 (model, not "model_name" as a

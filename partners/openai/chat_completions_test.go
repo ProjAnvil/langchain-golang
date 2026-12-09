@@ -249,3 +249,90 @@ func TestChatCompletionsMaxCompletionTokensKey(t *testing.T) {
 		t.Fatalf("legacy max_tokens must not be sent: %#v", gotBody["max_tokens"])
 	}
 }
+
+// TestChatCompletionsReasoningContentKwargs locks the non-stream half of the
+// provider opt-in (WithReasoningContentKwargs): the deepseek reasoning_content
+// field lands in the returned message's additional_kwargs next to the standard
+// content/tool calls, OpenRouter's "reasoning" spelling is the fallback, and
+// the generic (non-opted) model keeps dropping it (base.py:7-11).
+func TestChatCompletionsReasoningContentKwargs(t *testing.T) {
+	newServer := func(body string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(body))
+		}))
+	}
+
+	server := newServer(`{
+		"id":"chatcmpl-ds-1",
+		"model":"deepseek-reasoner",
+		"choices":[{"message":{
+			"role":"assistant",
+			"content":"answer",
+			"reasoning_content":"chain of thought"
+		}}],
+		"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}
+	}`)
+	defer server.Close()
+
+	newModel := func(optIn bool) ChatModel {
+		model := NewChatModel(
+			modelconfig.WithBaseURL(server.URL),
+			modelconfig.WithModel("deepseek-reasoner"),
+		).WithChatCompletions()
+		if optIn {
+			return model.WithReasoningContentKwargs()
+		}
+		return model
+	}
+
+	if resp, err := newModel(true).Invoke(t.Context(), []messages.Message{messages.Human("hi")}); err != nil {
+		t.Fatalf("Invoke: %v", err)
+	} else {
+		if got := resp.AdditionalKwargs["reasoning_content"]; got != "chain of thought" {
+			t.Fatalf("reasoning_content = %v, want %q", got, "chain of thought")
+		}
+		if resp.Content != "answer" {
+			t.Fatalf("content = %q", resp.Content)
+		}
+	}
+
+	if resp, err := newModel(false).Invoke(t.Context(), []messages.Message{messages.Human("hi")}); err != nil {
+		t.Fatalf("Invoke: %v", err)
+	} else if _, present := resp.AdditionalKwargs["reasoning_content"]; present {
+		t.Fatalf("generic model must drop reasoning_content: %v", resp.AdditionalKwargs)
+	}
+}
+
+// TestChatCompletionsReasoningOpenRouterSpelling locks the fallback
+// precedence: without a reasoning_content key, OpenRouter's "reasoning"
+// spelling surfaces under the same additional_kwargs key
+// (langchain_deepseek chat_models.py:441-448 — DeepSeek models via
+// OpenRouter).
+func TestChatCompletionsReasoningOpenRouterSpelling(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{
+			"id":"chatcmpl-or-1",
+			"model":"deepseek/deepseek-r1",
+			"choices":[{"message":{
+				"role":"assistant",
+				"content":"answer",
+				"reasoning":"routed thinking"
+			}}],
+			"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+		}`))
+	}))
+	defer server.Close()
+
+	model := NewChatModel(
+		modelconfig.WithBaseURL(server.URL),
+		modelconfig.WithModel("deepseek/deepseek-r1"),
+	).WithChatCompletions().WithReasoningContentKwargs()
+
+	resp, err := model.Invoke(t.Context(), []messages.Message{messages.Human("hi")})
+	if err != nil {
+		t.Fatalf("Invoke: %v", err)
+	}
+	if got := resp.AdditionalKwargs["reasoning_content"]; got != "routed thinking" {
+		t.Fatalf("reasoning_content = %v, want %q", got, "routed thinking")
+	}
+}
