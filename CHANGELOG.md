@@ -4,7 +4,9 @@ All notable changes to this project. Format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
-Upstream parity wave: Python deepagents 0.7.39-0.7.45 against the Go `deepagents/` MVP port of 0.7.38.
+## [0.16.1] - 2026-12-10
+
+Upstream parity wave: Python deepagents 0.7.39-0.7.45 against the Go `deepagents/` MVP port of 0.7.38, plus the deepseek reasoning_content surfacing fix.
 
 ### Added
 
