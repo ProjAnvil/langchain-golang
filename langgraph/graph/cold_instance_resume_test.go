@@ -9,6 +9,7 @@ package graph
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/projanvil/langchain-golang/langgraph/checkpoint"
 	"github.com/projanvil/langchain-golang/langgraph/runtime"
@@ -242,5 +243,71 @@ func TestPlanResumeScalarRidesNullSlotNotQueues(t *testing.T) {
 	}
 	if !anyQueued {
 		t.Fatalf("map resume must land in the addressed task's queue: %v", plan.resumeValues)
+	}
+}
+
+// TestSendDispatchedColdResumeBindsFirstTry: the interrupting node is
+// dispatched via Send from a conditional entry point (per-action fan-out
+// shape) — the restored Send task consumes the null-resume slot through the
+// same context chain as an edge-dispatched task.
+func TestSendDispatchedColdResumeBindsFirstTry(t *testing.T) {
+	saver := checkpoint.NewMemorySaver()
+	build := func() *CompiledGraph {
+		g := NewStateGraph()
+		g.AddNode("approval", func(ctx runtime.Runtime, state map[string]any) (any, error) {
+			v := Interrupt(ctx, "approve "+state["who"].(string))
+			return map[string]any{"answer": v}, nil
+		})
+		g.SetConditionalEntryPoint(func(runtime.Runtime, map[string]any) ([]any, error) {
+			return []any{&types.Send{Node: "approval", Arg: map[string]any{"who": "a"}}}, nil
+		})
+		g.AddEdge("approval", types.END)
+		cg, err := g.Compile(WithCheckpointer(saver))
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		return cg
+	}
+	a := build()
+	first, err := a.InvokeWithOptions(t.Context(), map[string]any{}, Options{ThreadID: "t1"})
+	if err != nil || len(first.Interrupts) != 1 {
+		t.Fatalf("pause: err=%v interrupts=%+v", err, first.Interrupts)
+	}
+	b := build()
+	second, err := b.InvokeWithOptions(t.Context(), nil, Options{ThreadID: "t1", Resume: "y"})
+	if err != nil {
+		t.Fatalf("cold resume: %v", err)
+	}
+	if len(second.Interrupts) != 0 {
+		t.Fatalf("Send-dispatched cold resume re-raised: %+v", second.Interrupts)
+	}
+}
+
+// TestCancelledTurnColdResumeBindsFirstTry: the first turn's context is
+// cancelled AFTER the pause returned, then a fresh instance resumes — the
+// session cancelled/closed shape.
+func TestCancelledTurnColdResumeBindsFirstTry(t *testing.T) {
+	saver := checkpoint.NewMemorySaver()
+	build := func() *CompiledGraph { return pauseResumeGraph(t, saver) }
+
+	ctx, cancel := context.WithCancel(t.Context())
+	a := build()
+	first, err := a.InvokeWithOptions(ctx, map[string]any{}, Options{ThreadID: "t1"})
+	if err != nil || len(first.Interrupts) != 1 {
+		t.Fatalf("pause: err=%v interrupts=%+v", err, first.Interrupts)
+	}
+	cancel()
+	time.Sleep(time.Millisecond)
+
+	b := build()
+	second, err := b.InvokeWithOptions(t.Context(), nil, Options{ThreadID: "t1", Resume: "y"})
+	if err != nil {
+		t.Fatalf("cold resume: %v", err)
+	}
+	if len(second.Interrupts) != 0 {
+		t.Fatalf("cancelled-turn cold resume re-raised: %+v", second.Interrupts)
+	}
+	if second.Values["answer"] != "y" {
+		t.Fatalf("answer = %v", second.Values["answer"])
 	}
 }
