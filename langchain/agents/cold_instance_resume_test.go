@@ -25,11 +25,13 @@ import (
 	"github.com/projanvil/langchain-golang/langgraph/types"
 )
 
-// inputDrivenModel requests the echo tool until the conversation carries a
-// tool result, then answers "done".
+// inputDrivenModel requests a tool until the conversation carries a tool
+// result, then answers "done". call overrides the requested tool call
+// (nil requests the echo tool).
 type inputDrivenModel struct {
 	mu          sync.Mutex
 	invocations [][]messages.Message
+	call        *messages.ToolCall
 }
 
 func (m *inputDrivenModel) Invoke(_ context.Context, input []messages.Message, _ ...runnables.Option) (messages.Message, error) {
@@ -39,7 +41,11 @@ func (m *inputDrivenModel) Invoke(_ context.Context, input []messages.Message, _
 	if len(input) > 0 && input[len(input)-1].Role == messages.RoleTool {
 		return messages.AI("done"), nil
 	}
-	return messages.Message{Role: messages.RoleAI, ToolCalls: []messages.ToolCall{hitlEchoToolCall("call_1", "hi")}}, nil
+	call := hitlEchoToolCall("call_1", "hi")
+	if m.call != nil {
+		call = *m.call
+	}
+	return messages.Message{Role: messages.RoleAI, ToolCalls: []messages.ToolCall{call}}, nil
 }
 
 func (m *inputDrivenModel) Batch(ctx context.Context, inputs [][]messages.Message, opts ...runnables.Option) ([]messages.Message, error) {
@@ -148,4 +154,199 @@ func TestAgentSubgraphColdInstanceResumeBindsFirstTry(t *testing.T) {
 	if toolRuns != 2 {
 		t.Fatalf("tool runs = %d, want 2 (one per thread)", toolRuns)
 	}
+}
+
+// guardedCall requests the guarded tool; models re-issue it until a tool result arrives.
+var guardedCall = messages.ToolCall{ID: "call_1", Name: "guarded", Args: map[string]any{"tool_input": "1"}}
+
+func TestToolInterruptColdInstanceResumeBindsFirstTry(t *testing.T) {
+	saver := checkpoint.NewMemorySaver()
+	var toolRuns int
+	var models []*inputDrivenModel
+
+	build := func() *Agent {
+		model := &inputDrivenModel{call: &guardedCall}
+		models = append(models, model)
+		tool, err := coretools.NewSimple("guarded", "guarded tool",
+			func(ctx context.Context, input string) (coretools.Result, error) {
+				v := graphpkg.Interrupt(ctx, map[string]any{"__woca_interrupt__": input})
+				toolRuns++
+				_ = v
+				return coretools.Result{Content: "ran:" + input}, nil
+			})
+		if err != nil {
+			t.Fatalf("tool: %v", err)
+		}
+		agent, err := CreateAgent(model, []coretools.Tool{tool}, WithAgentCheckpointer(saver))
+		if err != nil {
+			t.Fatalf("create agent: %v", err)
+		}
+		return agent
+	}
+
+	a := build()
+	_, interrupts, err := a.InvokeWithStateOptions(t.Context(),
+		[]messages.Message{messages.Human("hi")}, graphpkg.Options{ThreadID: "t1"})
+	if err != nil || len(interrupts) != 1 {
+		t.Fatalf("pause: err=%v interrupts=%+v", err, interrupts)
+	}
+	t.Logf("pause interrupt: ID=%q NS=%q", interrupts[0].ID, interrupts[0].NS)
+
+	// Warm control.
+	warm, wInterrupts, err := a.Resume(t.Context(), graphpkg.Options{ThreadID: "t1", Resume: "y"})
+	if err != nil {
+		t.Fatalf("warm resume: %v", err)
+	}
+	if len(wInterrupts) != 0 {
+		t.Fatalf("warm resume re-raised: %+v", wInterrupts)
+	}
+	_ = warm
+
+	// Cold: fresh agent instance, new thread.
+	b := build()
+	if _, interrupts2, err := b.InvokeWithStateOptions(t.Context(),
+		[]messages.Message{messages.Human("hi")}, graphpkg.Options{ThreadID: "t2"}); err != nil || len(interrupts2) != 1 {
+		t.Fatalf("cold pause: err=%v interrupts=%+v", err, interrupts2)
+	}
+	cold, cInterrupts, err := b.Resume(t.Context(), graphpkg.Options{ThreadID: "t2", Resume: "y"})
+	if err != nil {
+		t.Fatalf("cold resume: %v", err)
+	}
+	for i, m := range models {
+		t.Logf("model[%d] invocations: %d", i, len(m.invocations))
+	}
+	t.Logf("toolRuns: %d", toolRuns)
+	if len(cInterrupts) != 0 {
+		t.Fatalf("cold resume re-raised: ID=%q NS=%q", cInterrupts[0].ID, cInterrupts[0].NS)
+	}
+	if cold == nil {
+		t.Fatal("no values")
+	}
+}
+
+// Probe with HITL interrupt-mode middleware in front of the tool (the actual
+// woca arrangement may gate the call before execution).
+func TestHitlGateColdInstanceResumeBindsFirstTry(t *testing.T) {
+	saver := checkpoint.NewMemorySaver()
+	var toolRuns int
+	var models []*inputDrivenModel
+
+	build := func() *Agent {
+		model := &inputDrivenModel{call: &guardedCall}
+		models = append(models, model)
+		tool, err := coretools.NewSimple("guarded", "guarded tool",
+			func(_ context.Context, input string) (coretools.Result, error) {
+				toolRuns++
+				return coretools.Result{Content: "ran:" + input}, nil
+			})
+		if err != nil {
+			t.Fatalf("tool: %v", err)
+		}
+		agent, err := CreateAgent(model, []coretools.Tool{tool},
+			WithAgentMiddleware(middleware.NewInterruptHumanInTheLoopMiddleware(map[string]middleware.InterruptConfig{
+				"guarded": {AllowedDecisions: []middleware.DecisionType{middleware.DecisionApprove}},
+			})),
+			WithAgentCheckpointer(saver),
+		)
+		if err != nil {
+			t.Fatalf("create agent: %v", err)
+		}
+		return agent
+	}
+
+	a := build()
+	if _, interrupts, err := a.InvokeWithStateOptions(t.Context(),
+		[]messages.Message{messages.Human("hi")}, graphpkg.Options{ThreadID: "t1"}); err != nil || len(interrupts) != 1 {
+		t.Fatalf("warm pause: err=%v interrupts=%+v", err, interrupts)
+	}
+	if _, wInterrupts, err := a.Resume(t.Context(), graphpkg.Options{ThreadID: "t1",
+		Resume: middleware.HITLResponse{Decisions: []middleware.Decision{{Type: middleware.DecisionApprove}}}}); err != nil || len(wInterrupts) != 0 {
+		t.Fatalf("warm resume: err=%v interrupts=%+v (control)", err, wInterrupts)
+	}
+
+	b := build()
+	if _, interrupts2, err := b.InvokeWithStateOptions(t.Context(),
+		[]messages.Message{messages.Human("hi")}, graphpkg.Options{ThreadID: "t2"}); err != nil || len(interrupts2) != 1 {
+		t.Fatalf("cold pause: err=%v interrupts=%+v", err, interrupts2)
+	}
+	_, cInterrupts, err := b.Resume(t.Context(), graphpkg.Options{ThreadID: "t2",
+		Resume: middleware.HITLResponse{Decisions: []middleware.Decision{{Type: middleware.DecisionApprove}}}})
+	if err != nil {
+		t.Fatalf("cold resume: %v", err)
+	}
+	for i, m := range models {
+		t.Logf("model[%d] invocations: %d", i, len(m.invocations))
+	}
+	t.Logf("toolRuns: %d", toolRuns)
+	if len(cInterrupts) != 0 {
+		t.Fatalf("cold resume re-raised: ID=%q NS=%q", cInterrupts[0].ID, cInterrupts[0].NS)
+	}
+}
+
+// TestColdResumeDeliversBeforeScriptedModelRepauses reproduces the upstream COLD2 signature
+// with a per-instance SCRIPTED model: COLD2-PLAIN shows an approval-1
+// interrupt again, COLD2-SECOND completes. The point of the probe: the
+// toolRuns counter during COLD2-PLAIN proves the resume value WAS delivered
+// (the guarded tool executed once) — the surfaced interrupt is a NEW pause
+// raised because the fresh instance's script re-issued the same tool call,
+// not a delivery miss.
+func TestColdResumeDeliversBeforeScriptedModelRepauses(t *testing.T) {
+	saver := checkpoint.NewMemorySaver()
+	var toolRuns int
+	var models []*sequenceModel
+
+	build := func() *Agent {
+		model := &sequenceModel{responses: []messages.Message{
+			{Role: messages.RoleAI, ToolCalls: []messages.ToolCall{guardedCall}},
+			messages.AI("done"),
+		}}
+		models = append(models, model)
+		tool, err := coretools.NewSimple("guarded", "guarded tool",
+			func(ctx context.Context, input string) (coretools.Result, error) {
+				v := graphpkg.Interrupt(ctx, map[string]any{"__woca_interrupt__": input})
+				toolRuns++
+				return coretools.Result{Content: "ran:" + input + ":" + v.(string)}, nil
+			})
+		if err != nil {
+			t.Fatalf("tool: %v", err)
+		}
+		agent, err := CreateAgent(model, []coretools.Tool{tool}, WithAgentCheckpointer(saver))
+		if err != nil {
+			t.Fatalf("create agent: %v", err)
+		}
+		return agent
+	}
+
+	a := build()
+	if _, interrupts, err := a.InvokeWithStateOptions(t.Context(),
+		[]messages.Message{messages.Human("hi")}, graphpkg.Options{ThreadID: "t1"}); err != nil || len(interrupts) != 1 {
+		t.Fatalf("pause: err=%v interrupts=%+v", err, interrupts)
+	}
+
+	b := build()
+	_, c1, err := b.Resume(t.Context(), graphpkg.Options{ThreadID: "t1", Resume: "y"})
+	if err != nil {
+		t.Fatalf("COLD2-PLAIN: %v", err)
+	}
+	t.Logf("COLD2-PLAIN: interrupts=%d (id=%s) toolRunsAfter=%d models[1].invocations=%d",
+		len(c1), firstInterruptID(c1), toolRuns, len(models[1].invocations))
+	if toolRuns != 1 {
+		t.Fatalf("delivery miss: the guarded tool must have executed exactly once during COLD2-PLAIN (got %d) — a re-raise without delivery would leave it at 0", toolRuns)
+	}
+
+	_, c2, err := b.Resume(t.Context(), graphpkg.Options{ThreadID: "t1", Resume: "y"})
+	if err != nil {
+		t.Fatalf("COLD2-SECOND: %v", err)
+	}
+	t.Logf("COLD2-SECOND: interrupts=%d toolRunsAfter=%d", len(c2), toolRuns)
+	if len(c2) != 0 || toolRuns != 2 {
+		t.Fatalf("COLD2-SECOND should complete with the tool run twice total")
+	}
+}
+
+func firstInterruptID(interrupts []types.Interrupt) string {
+	if len(interrupts) == 0 {
+		return ""
+	}
+	return interrupts[0].ID
 }
