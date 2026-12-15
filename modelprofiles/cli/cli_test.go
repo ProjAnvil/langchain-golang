@@ -137,12 +137,12 @@ func TestValidateDataDirEmpty(t *testing.T) {
 
 func TestLoadAugmentationsMissingFile(t *testing.T) {
 	dir := t.TempDir()
-	providerAug, modelAugs, err := LoadAugmentations(dir)
+	providerAug, modelAugs, customModels, err := LoadAugmentations(dir)
 	if err != nil {
 		t.Fatalf("LoadAugmentations() error = %v", err)
 	}
-	if len(providerAug) != 0 || len(modelAugs) != 0 {
-		t.Errorf("expected empty results for missing file, got %v %v", providerAug, modelAugs)
+	if len(providerAug) != 0 || len(modelAugs) != 0 || len(customModels) != 0 {
+		t.Errorf("expected empty results for missing file, got %v %v %v", providerAug, modelAugs, customModels)
 	}
 }
 
@@ -198,7 +198,7 @@ tool_call_streaming = true
 [overrides."claude-haiku-4-5"]
 structured_output = true
 
-[overrides."claude-extra-only"]
+[custom_models."claude-extra-only"]
 structured_output = false
 `), 0o644); err != nil {
 		t.Fatalf("failed to write augmentations file: %v", err)
@@ -244,10 +244,10 @@ structured_output = false
 
 	extra, ok := got["claude-extra-only"]
 	if !ok {
-		t.Fatalf("expected augmentation-only model claude-extra-only in output, got %v", got)
+		t.Fatalf("expected custom model claude-extra-only in output, got %v", got)
 	}
 	if extra["structured_output"] != false {
-		t.Errorf("expected structured_output=false for augmentation-only model, got %v", extra["structured_output"])
+		t.Errorf("expected structured_output=false for custom-only model, got %v", extra["structured_output"])
 	}
 }
 
@@ -601,14 +601,14 @@ func TestLoadAugmentationsReadError(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dataDir, augmentationsFileName), 0o755); err != nil {
 		t.Fatalf("failed to create dir: %v", err)
 	}
-	if _, _, err := LoadAugmentations(dataDir); err == nil {
+	if _, _, _, err := LoadAugmentations(dataDir); err == nil {
 		t.Fatalf("expected read error for directory-as-file")
 	}
 }
 
 func TestParseAugmentationsOverridesNotTable(t *testing.T) {
 	// `overrides = 1` makes [overrides] resolve to a scalar, not a table.
-	_, _, err := ParseAugmentations([]byte("overrides = 1"))
+	_, _, _, err := ParseAugmentations([]byte("overrides = 1"))
 	if err == nil {
 		t.Fatalf("expected error for non-table overrides")
 	}
@@ -769,10 +769,13 @@ reasoning_effort_levels = ["low", "medium", "high", "max"]
 mid_conversation_system_messages = true
 mid_conversation_tools = true
 
-[overrides."claude-mythos-5"]
+[custom_models."claude-mythos-5"]
 mid_conversation_system_messages = true
 mid_conversation_tools = true
 future_field = true
+
+[overrides."claude-orphaned"]
+structured_output = true
 `
 	if err := os.WriteFile(filepath.Join(dataDir, augmentationsFileName), []byte(augmentations), 0o644); err != nil {
 		t.Fatalf("failed to write augmentations: %v", err)
@@ -791,7 +794,7 @@ future_field = true
 	}
 
 	if len(profiles) != 2 {
-		t.Fatalf("expected 2 profiles (1 from API + 1 augmentation-only), got %d: %v", len(profiles), profiles)
+		t.Fatalf("expected 2 profiles (1 from API + 1 custom-only), got %d: %v", len(profiles), profiles)
 	}
 
 	sonnet, ok := profiles["claude-sonnet-4-6"]
@@ -820,7 +823,13 @@ future_field = true
 
 	mythos, ok := profiles["claude-mythos-5"]
 	if !ok {
-		t.Fatalf("augmentation-only claude-mythos-5 missing from %v", profiles)
+		t.Fatalf("custom-only claude-mythos-5 missing from %v", profiles)
+	}
+	if _, orphanEmitted := profiles["claude-orphaned"]; orphanEmitted {
+		t.Error("orphaned override claude-orphaned must be skipped, not emitted")
+	}
+	if !strings.Contains(stderr.String(), "Skipping 1 overrides for models not in models.dev: claude-orphaned") {
+		t.Errorf("stderr = %q, want orphaned-override warning", stderr.String())
 	}
 	if mythos["mid_conversation_system_messages"] != true || mythos["mid_conversation_tools"] != true {
 		t.Errorf("claude-mythos-5 mid_conversation flags = %v/%v, want true/true",
@@ -982,5 +991,134 @@ func TestFetchProfilesV2FailureIsNonFatal(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "cache data unavailable") {
 		t.Fatalf("stderr = %q, want cache data warning", stderr.String())
+	}
+}
+
+// TestModelDataToProfileReasoningEffortLevels pins the models.dev effort
+// extraction (#42476): reasoning_effort_levels comes from the first usable
+// reasoning_options effort entry, nil values are dropped, and no default is
+// ever inferred.
+func TestModelDataToProfileReasoningEffortLevels(t *testing.T) {
+	modelData := map[string]any{
+		"reasoning": true,
+		"reasoning_options": []any{
+			map[string]any{"type": "toggle"},
+			map[string]any{"type": "effort", "values": []any{nil, "low", "default", "ultra"}},
+		},
+	}
+	got := ModelDataToProfile(modelData)
+	want := []any{"low", "default", "ultra"}
+	if !reflect.DeepEqual(got["reasoning_effort_levels"], want) {
+		t.Errorf("reasoning_effort_levels = %#v, want %#v", got["reasoning_effort_levels"], want)
+	}
+	if _, ok := got["reasoning_effort_default"]; ok {
+		t.Errorf("expected no reasoning_effort_default to be inferred, got %v", got["reasoning_effort_default"])
+	}
+	if got["reasoning_output"] != true {
+		t.Errorf("expected reasoning_output = true, got %v", got["reasoning_output"])
+	}
+}
+
+// TestModelDataToProfileIgnoresUnusableReasoningOptions mirrors Python's
+// test_ignores_unusable_reasoning_options (#42476): malformed containers,
+// missing or non-list values, nil-only values, non-string or blank entries,
+// and non-effort option types never produce reasoning_effort_levels.
+func TestModelDataToProfileIgnoresUnusableReasoningOptions(t *testing.T) {
+	cases := []struct {
+		name    string
+		options any
+	}{
+		{"dict instead of list", map[string]any{"type": "effort", "values": []any{"low"}}},
+		{"nil entry and effort without values", []any{nil, map[string]any{"type": "effort"}}},
+		{"values not a list", []any{map[string]any{"type": "effort", "values": "low"}}},
+		{"nil-only values", []any{map[string]any{"type": "effort", "values": []any{nil}}}},
+		{"non-string value", []any{map[string]any{"type": "effort", "values": []any{"low", 1}}}},
+		{"blank string value", []any{map[string]any{"type": "effort", "values": []any{"low", ""}}}},
+		{"non-effort types only", []any{
+			map[string]any{"type": "toggle"},
+			map[string]any{"type": "budget_tokens", "max": 4096},
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ModelDataToProfile(map[string]any{"reasoning_options": tc.options})
+			if _, ok := got["reasoning_effort_levels"]; ok {
+				t.Errorf("expected reasoning_effort_levels omitted, got %#v", got["reasoning_effort_levels"])
+			}
+		})
+	}
+}
+
+// TestRefreshWarnsOnDefaultWithoutLevels pins the #42476 warning: a documented
+// reasoning_effort_default with no corresponding levels warns, and a default
+// with levels stays silent.
+func TestRefreshWarnsOnDefaultWithoutLevels(t *testing.T) {
+	apiResponse := map[string]any{
+		"anthropic": map[string]any{
+			"models": map[string]any{
+				"with-default": map[string]any{
+					"name":      "With Default",
+					"reasoning": true,
+					"reasoning_options": []any{
+						map[string]any{"type": "effort", "values": []any{"low", "high"}},
+					},
+				},
+				"without-levels": map[string]any{
+					"name":      "Without Levels",
+					"reasoning": true,
+				},
+			},
+		},
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(apiResponse)
+	}))
+	defer server.Close()
+
+	dataDir := t.TempDir()
+	augPath := filepath.Join(dataDir, augmentationsFileName)
+	if err := os.WriteFile(augPath, []byte(`provider = "anthropic"
+
+[overrides]
+reasoning_effort_default = "medium"
+`), 0o644); err != nil {
+		t.Fatalf("failed to write augmentations file: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	if err := Refresh(RefreshOptions{
+		Provider: "anthropic",
+		DataDir:  dataDir,
+		APIURL:   server.URL,
+		Stdout:   &stdout,
+		Stderr:   &stderr,
+		Cwd:      dataDir,
+	}); err != nil {
+		t.Fatalf("Refresh() error = %v, stderr = %s", err, stderr.String())
+	}
+
+	if !strings.Contains(stderr.String(), "without-levels: reasoning_effort_default is set without any reasoning_effort_levels") {
+		t.Errorf("stderr = %q, want default-without-levels warning for without-levels", stderr.String())
+	}
+	if strings.Contains(stderr.String(), "with-default") {
+		t.Errorf("stderr = %q, want no warning for with-default", stderr.String())
+	}
+
+	outputFile := filepath.Join(dataDir, profilesFileName)
+	contents, err := os.ReadFile(outputFile)
+	if err != nil {
+		t.Fatalf("failed to read output file: %v", err)
+	}
+	var got Registry
+	if err := json.Unmarshal(contents, &got); err != nil {
+		t.Fatalf("failed to unmarshal output: %v", err)
+	}
+	levels, ok := got["with-default"]["reasoning_effort_levels"].([]any)
+	if !ok || len(levels) != 2 {
+		t.Errorf("with-default reasoning_effort_levels = %#v, want [low high]", got["with-default"]["reasoning_effort_levels"])
+	}
+	if got["without-levels"]["reasoning_effort_default"] != "medium" {
+		t.Errorf("without-levels reasoning_effort_default = %v, want medium (kept, not inferred away)", got["without-levels"]["reasoning_effort_default"])
 	}
 }

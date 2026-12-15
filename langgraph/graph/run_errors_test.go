@@ -5,6 +5,7 @@ import (
 	"errors"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -878,5 +879,89 @@ func TestNewTurnInputCheckpointSaveError(t *testing.T) {
 	}
 	if _, err := cg.InvokeWithOptions(t.Context(), map[string]any{"x": 2}, Options{ThreadID: "t"}); !errors.Is(err, errSaverBoom) {
 		t.Fatalf("second InvokeWithOptions() error = %v, want %v", err, errSaverBoom)
+	}
+}
+
+// --- #10139: a run stops once one of its async saves has failed -----------
+
+var errTheSaveAfterOneFailed = errors.New("the save after one failed")
+
+// failsTheSaveAfterOne fails the checkpoint Put whose saved values carry
+// ran == ["one"] — the loop checkpoint saved after node "one" — and signals
+// the failure, the Go shape of Python's FailsTheSaveAfterOne
+// (test_pregel.py::test_a_run_stops_once_an_async_save_has_failed, 067c03a12).
+type failsTheSaveAfterOne struct {
+	*checkpoint.MemorySaver
+	failed   chan struct{}
+	failOnce sync.Once
+}
+
+func (s *failsTheSaveAfterOne) Put(ctx context.Context, cfg checkpoint.Config, cp checkpoint.Checkpoint, md checkpoint.Metadata, newVersions map[string]int64) (checkpoint.Config, error) {
+	if reflect.DeepEqual(cp.ChannelValues["ran"], []any{"one"}) || reflect.DeepEqual(cp.ChannelValues["ran"], []string{"one"}) {
+		s.failOnce.Do(func() { close(s.failed) })
+		return checkpoint.Config{}, errTheSaveAfterOneFailed
+	}
+	return s.MemorySaver.Put(ctx, cfg, cp, md, newVersions)
+}
+
+// TestRunStopsOnceAnAsyncSaveHasFailed pins #10139: with durability=async,
+// once a checkpoint save failed the run must not run ANOTHER superstep —
+// every later save would fail with the recorded error anyway, so node
+// "three"'s work (model and tool calls included, in real graphs) would never
+// be stored. The failure is recorded while "two" executes; the loop must
+// raise it before dispatching "three" (Python 067c03a12 raises the recorded
+// _put_checkpoint_error at the top of tick). Python's sync+async variants
+// collapse into this one test: Go's async-ness IS the durability mode.
+func TestRunStopsOnceAnAsyncSaveHasFailed(t *testing.T) {
+	var mu sync.Mutex
+	var calls []string
+	record := func(name string) {
+		mu.Lock()
+		defer mu.Unlock()
+		calls = append(calls, name)
+	}
+
+	saver := &failsTheSaveAfterOne{MemorySaver: checkpoint.NewMemorySaver(), failed: make(chan struct{})}
+	g := NewStateGraph()
+	g.AddReducer("ran", channels.AppendSliceReducer)
+	g.AddNode("one", func(runtime.Runtime, map[string]any) (any, error) {
+		record("one")
+		return map[string]any{"ran": []any{"one"}}, nil
+	})
+	g.AddNode("two", func(runtime.Runtime, map[string]any) (any, error) {
+		// Python's `assert failed.wait(5)` inside "two": the save must have
+		// failed by the time "two" runs, else the recorded error could not
+		// stop the run before "three".
+		select {
+		case <-saver.failed:
+		case <-time.After(5 * time.Second):
+			return nil, errors.New("test timed out waiting for the save after one to fail")
+		}
+		record("two")
+		return map[string]any{"ran": []any{"two"}}, nil
+	})
+	g.AddNode("three", func(runtime.Runtime, map[string]any) (any, error) {
+		record("three")
+		return map[string]any{"ran": []any{"three"}}, nil
+	})
+	g.AddEdge(types.START, "one")
+	g.AddEdge("one", "two")
+	g.AddEdge("two", "three")
+	g.AddEdge("three", types.END)
+	cg, err := g.Compile(WithCheckpointer(saver), WithDurability(DurabilityAsync))
+	if err != nil {
+		t.Fatalf("Compile() error = %v", err)
+	}
+
+	if _, err := cg.InvokeWithOptions(t.Context(), map[string]any{"ran": []any{}}, Options{ThreadID: "1"}); !errors.Is(err, errTheSaveAfterOneFailed) {
+		t.Fatalf("InvokeWithOptions() error = %v, want %v", err, errTheSaveAfterOneFailed)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	for _, call := range calls {
+		if call == "three" {
+			t.Fatalf("calls = %v, want node \"three\" to never run: the run must stop once an async save has failed", calls)
+		}
 	}
 }

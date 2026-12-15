@@ -97,6 +97,12 @@ func (g *CompiledGraph) GetState(ctx context.Context, cfg checkpoint.Config) (St
 	// ChannelValues) by walking the parent chain for the nearest snapshot blob
 	// and ancestor writes.
 	g.reconstructDeltaChannels(ctx, tup, snap.Values)
+	// Resolve transcript pointers to the message lists they read as
+	// (#10097 — every reader of saved state goes through the transcript
+	// branch of Python's channels_from_checkpoint).
+	if err := g.resolveTranscriptValues(ctx, tup, snap.Values); err != nil {
+		return StateSnapshot{}, err
+	}
 	return snap, nil
 }
 
@@ -119,6 +125,10 @@ func (g *CompiledGraph) GetStateHistory(ctx context.Context, cfg checkpoint.Conf
 	for i := range tuples {
 		snaps[i] = g.snapshotFromTuple(&tuples[i])
 		g.reconstructDeltaChannels(ctx, &tuples[i], snaps[i].Values)
+		// Resolve transcript pointers to their message lists (#10097).
+		if err := g.resolveTranscriptValues(ctx, &tuples[i], snaps[i].Values); err != nil {
+			return nil, err
+		}
 	}
 	return snaps, nil
 }
@@ -164,6 +174,13 @@ func (g *CompiledGraph) UpdateState(ctx context.Context, cfg checkpoint.Config, 
 	rs := newRunState(g.channelProtos)
 	rs.restore(tup.Checkpoint)
 	rs.step = tup.Metadata.Step
+	// Restore transcript channels from the stored pointers (#10097): the
+	// write is relative to the checkpoint it applies to, and an update on an
+	// earlier checkpoint forks instead of changing what later checkpoints
+	// read.
+	if err := g.hydrateTranscriptChannels(ctx, tup, rs); err != nil {
+		return checkpoint.Config{}, err
+	}
 	// Seed deltaCounters from the loaded checkpoint so the update checkpoint's
 	// counter advancement continues the per-channel cadence (S3). (For
 	// Source=="update" saveCheckpoint force-snapshots all available delta
@@ -195,7 +212,7 @@ func (g *CompiledGraph) UpdateState(ctx context.Context, cfg checkpoint.Config, 
 	md := checkpoint.Metadata{Source: "update", Step: tup.Metadata.Step + 1, Parents: tup.Metadata.Parents}
 	// UpdateState always persists synchronously (not subject to async/exit
 	// durability — it's a manual operation outside the invoke loop).
-	updateSink := newCheckpointSink(g.checkpointer, DurabilitySync, ctx, tup)
+	updateSink := newCheckpointSink(g.checkpointer, DurabilitySync, ctx, tup, rs)
 	return g.saveCheckpoint(ctx,
 		updateSink,
 		Options{ThreadID: cfg.ThreadID, checkpointNS: cfg.CheckpointNS}, rs, tup.Config,

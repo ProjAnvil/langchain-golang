@@ -178,6 +178,10 @@ func (f *faultySaver) Prune(ctx context.Context, threadIDs []string, strategy ch
 	return f.inner.Prune(ctx, threadIDs, strategy)
 }
 
+func (f *faultySaver) GetTranscript(ctx context.Context, cfg checkpoint.Config, ref checkpoint.TranscriptRef) (checkpoint.Transcript, error) {
+	return f.inner.GetTranscript(ctx, cfg, ref)
+}
+
 // rejectionCase pairs a violation name with the hook that injects it.
 type rejectionCase struct {
 	name string

@@ -163,3 +163,57 @@ func ModelRefusalFromBlock(block messages.RefusalBlock, raw messages.Message) *M
 	}
 	return &ModelRefusalError{Message: msg, RawMessage: &raw}
 }
+
+// ErrIncompleteStream is the sentinel matched by IncompleteStreamError.Is.
+var ErrIncompleteStream = errors.New("incomplete stream")
+
+// IncompleteStreamError mirrors Python's IncompleteStreamError
+// (langchain-core 1.9.3, #42321): a streamed response ended without a finish
+// signal. A provider can close a stream early without sending an error, for
+// example when a connection drops partway through a response — the chunks
+// received so far would otherwise be returned as a complete message, so an
+// agent can mistake a truncated reply for a final answer. Chat models raise
+// this when require_finish_signal is enabled and no chunk carried
+// finish_reason, normalized_finish_reason or finish_state. Retrying the same
+// request may succeed.
+//
+// It is NOT a ProviderError: the stream closes cleanly (HTTP-level success).
+type IncompleteStreamError struct {
+	// Message is the error text; empty means the default
+	// ("Stream ended without a finish signal").
+	Message string
+	// RawMessage is the partial message assembled from the chunks received
+	// before the stream ended, if any. It is nil when no partial content
+	// exists (e.g. the message-finish-event raise site).
+	RawMessage *messages.Message
+}
+
+// Error implements the error interface, defaulting the message.
+func (e *IncompleteStreamError) Error() string {
+	if e.Message == "" {
+		return "Stream ended without a finish signal"
+	}
+	return e.Message
+}
+
+// Is matches ErrIncompleteStream.
+func (e *IncompleteStreamError) Is(target error) bool { return target == ErrIncompleteStream }
+
+// IsModelRetryable reports true — the stream may have been cut short by a
+// transient provider hiccup, so retrying the same request may succeed
+// (Python: IncompleteStreamError.is_retryable = True).
+func (e *IncompleteStreamError) IsModelRetryable() bool { return true }
+
+// NewIncompleteStreamError builds the per-model error text Python's
+// BaseChatModel._incomplete_stream_error produces (chat_models.py:638-645):
+// "{ClassName} stream ended without a finish signal, so the response may be
+// incomplete. If this model doesn't send a finish reason, set
+// `require_finish_signal=False`." className is the model's class name
+// (Python's type(self).__name__); raw carries the partial message when one
+// was assembled.
+func NewIncompleteStreamError(className string, raw *messages.Message) *IncompleteStreamError {
+	msg := className + " stream ended without a finish signal, so " +
+		"the response may be incomplete. If this model doesn't send a " +
+		"finish reason, set `require_finish_signal=False`."
+	return &IncompleteStreamError{Message: msg, RawMessage: raw}
+}

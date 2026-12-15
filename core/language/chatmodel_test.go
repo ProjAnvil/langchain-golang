@@ -885,9 +885,11 @@ func TestCallbackStreamErrorPaths(t *testing.T) {
 
 	t.Run("inner stream error emits error event", func(t *testing.T) {
 		recorder := callbacks.NewRecorder()
+		input := []messages.Message{messages.Human("hi")}
 		stream := newCallbackStream(
 			t.Context(),
 			runnables.NewConfig(runnables.WithCallbacks(callbacks.NewManager(recorder))),
+			input,
 			errorMessageStream{err: wantErr},
 		)
 
@@ -903,6 +905,11 @@ func TestCallbackStreamErrorPaths(t *testing.T) {
 		if events[0].Error != wantErr.Error() {
 			t.Fatalf("event error: got %q want %q", events[0].Error, wantErr)
 		}
+		// chat_model_error carries the model input for the v2 event surface's
+		// data["input"] (#41820).
+		if got, ok := events[0].Input.([]messages.Message); !ok || !reflect.DeepEqual(got, input) {
+			t.Fatalf("event input %#v, want the model input", events[0].Input)
+		}
 	})
 
 	t.Run("end event failure propagates once", func(t *testing.T) {
@@ -912,6 +919,7 @@ func TestCallbackStreamErrorPaths(t *testing.T) {
 				kind: callbacks.EventChatModelEnd,
 				err:  wantErr,
 			}))),
+			nil,
 			runnables.NewSliceStream([]messages.Message{}),
 		)
 
@@ -932,6 +940,7 @@ func TestCallbackStreamErrorPaths(t *testing.T) {
 				kind: callbacks.EventChatModelStream,
 				err:  wantErr,
 			}))),
+			nil,
 			runnables.NewSliceStream([]messages.Message{messages.AI("chunk")}),
 		)
 
@@ -1472,5 +1481,43 @@ func TestStreamFallsBackToRunID(t *testing.T) {
 	}
 	if chunk.ID != messages.RunIDPrefix+"-run-1" {
 		t.Fatalf("chunk id = %q, want %q", chunk.ID, messages.RunIDPrefix+"-run-1")
+	}
+}
+
+// TestFakeChatModelErrorOptionsCarryInput pins the #41820 test doubles:
+// WithInvokeError and WithStreamError end the run with a chat_model_error
+// whose Input is the model input — the same shape the partner adapters emit.
+func TestFakeChatModelErrorOptionsCarryInput(t *testing.T) {
+	recorder := callbacks.NewRecorder()
+	model := NewFakeChatModel(WithInvokeError(errors.New("boom")))
+	input := []messages.Message{messages.Human("hello")}
+
+	_, err := model.Invoke(t.Context(), input, runnables.WithCallbacks(callbacks.NewManager(recorder)))
+	if err == nil || err.Error() != "boom" {
+		t.Fatalf("invoke error = %v, want boom", err)
+	}
+	events := recorder.Events()
+	if len(events) != 2 || events[1].Kind != callbacks.EventChatModelError {
+		t.Fatalf("events = %+v, want start+chat_model_error", events)
+	}
+	if got, ok := events[1].Input.([]messages.Message); !ok || len(got) != 1 || got[0].Content != "hello" {
+		t.Errorf("error event input = %#v, want the model input", events[1].Input)
+	}
+
+	recorder = callbacks.NewRecorder()
+	model = NewFakeChatModel(WithStreamError(errors.New("stream boom")))
+	stream, err := model.Stream(t.Context(), input, runnables.WithCallbacks(callbacks.NewManager(recorder)))
+	if err != nil {
+		t.Fatalf("stream open: %v", err)
+	}
+	if _, _, err := stream.Next(t.Context()); err == nil || err.Error() != "stream boom" {
+		t.Fatalf("stream next error = %v, want stream boom", err)
+	}
+	events = recorder.Events()
+	if len(events) != 2 || events[1].Kind != callbacks.EventChatModelError {
+		t.Fatalf("stream events = %+v, want start+chat_model_error", events)
+	}
+	if got, ok := events[1].Input.([]messages.Message); !ok || len(got) != 1 || got[0].Content != "hello" {
+		t.Errorf("stream error event input = %#v, want the model input", events[1].Input)
 	}
 }

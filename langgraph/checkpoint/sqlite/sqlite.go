@@ -752,3 +752,15 @@ func decodeMetadata(blob []byte) (checkpoint.Metadata, error) {
 	}
 	return checkpoint.Metadata{Source: stored.Source, Step: stored.Step, Parents: stored.Parents, RunID: stored.RunID}, nil
 }
+
+// GetTranscript implements the Saver transcript API by refusing: Python's
+// Postgres and SQLite savers inherit BaseCheckpointSaver.get_transcript
+// (base/__init__.py:616), which raises NotImplementedError — the Go analog
+// of that failure is ErrTranscriptNotSupported (#10089). A graph using the
+// beta channels.TranscriptChannel with this saver fails earlier, at its
+// first checkpoint write: the serde registry rejects a TranscriptWrite just
+// as Python's msgpack serializer raises TypeError on a _TranscriptWrite
+// (#10097).
+func (s *Saver) GetTranscript(ctx context.Context, cfg checkpoint.Config, ref checkpoint.TranscriptRef) (checkpoint.Transcript, error) {
+	return checkpoint.Transcript{}, checkpoint.ErrTranscriptNotSupported
+}

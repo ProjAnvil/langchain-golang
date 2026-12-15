@@ -87,6 +87,78 @@ func TestPIIMiddlewareAfterModelRedactsOutputAndToolArgs(t *testing.T) {
 	}
 }
 
+// TestPIIInputListContentPreserved adapts Python's
+// test_input_list_content_preserved (langchain PR #41580): block-list input
+// content is redacted IN PLACE — the "text" of each text-bearing block — not
+// stringified, and non-text blocks keep their shape untouched.
+func TestPIIInputListContentPreserved(t *testing.T) {
+	middleware, err := NewPIIMiddleware("email")
+	if err != nil {
+		t.Fatalf("new pii middleware: %v", err)
+	}
+	human := messages.Human("")
+	human.ContentBlocks = []messages.ContentBlock{
+		messages.TextBlock{Text: "my email is test@example.com"},
+		messages.ImageBlock{URL: "https://example.com/cat.png"},
+	}
+	update, err := middleware.BeforeModel(t.Context(), map[string]any{"messages": []messages.Message{human}})
+	if err != nil {
+		t.Fatalf("before model: %v", err)
+	}
+	if update == nil {
+		t.Fatal("expected a before_model update, got nil")
+	}
+	msgs := update["messages"].([]messages.Message)
+	if len(msgs[0].ContentBlocks) != 2 {
+		t.Fatalf("expected block shape preserved (2 blocks), got %#v", msgs[0].ContentBlocks)
+	}
+	text, ok := msgs[0].ContentBlocks[0].(messages.TextBlock)
+	if !ok || text.Text != "my email is [REDACTED_EMAIL]" {
+		t.Fatalf("text block not redacted in place: %#v", msgs[0].ContentBlocks[0])
+	}
+	if _, ok := msgs[0].ContentBlocks[1].(messages.ImageBlock); !ok {
+		t.Fatalf("non-text block did not pass through: %#v", msgs[0].ContentBlocks[1])
+	}
+	for _, block := range msgs[0].ContentBlocks {
+		if textValue, ok := messages.BlockToMap(block)["text"].(string); ok && strings.Contains(textValue, "test@example.com") {
+			t.Fatalf("raw email survived redaction: %#v", block)
+		}
+	}
+}
+
+// TestPIIOutputListContentPreserved adapts Python's
+// test_output_list_content_preserved (langchain PR #41580): block-list AI
+// output is redacted in place by apply_to_output. Without this, raw block text
+// lands in state/checkpoints AND is re-sent to the provider on the next turn.
+func TestPIIOutputListContentPreserved(t *testing.T) {
+	middleware, err := NewPIIMiddleware("email", WithPIIApplyToInput(false), WithPIIApplyToOutput(true))
+	if err != nil {
+		t.Fatalf("new pii middleware: %v", err)
+	}
+	ai := messages.AI("")
+	ai.ContentBlocks = []messages.ContentBlock{
+		messages.TextBlock{Text: "reach me at ai@example.com"},
+	}
+	update, err := middleware.AfterModel(t.Context(), map[string]any{"messages": []messages.Message{ai}})
+	if err != nil {
+		t.Fatalf("after model: %v", err)
+	}
+	if update == nil {
+		t.Fatal("expected an after_model update, got nil")
+	}
+	msgs := update["messages"].([]messages.Message)
+	text, ok := msgs[0].ContentBlocks[0].(messages.TextBlock)
+	if !ok {
+		t.Fatalf("expected the text block to keep its shape, got %#v", msgs[0].ContentBlocks[0])
+	}
+	if text.Text != "reach me at [REDACTED_EMAIL]" {
+		t.Fatalf("text block not redacted in place: %#v", text)
+	}
+	if serialized := messages.BlockToMap(msgs[0].ContentBlocks[0]); strings.Contains(serialized["text"].(string), "ai@example.com") {
+		t.Fatalf("raw email survived redaction: %#v", serialized)
+	}
+}
+
 func TestPIIMiddlewareBlockRaisesDetectionError(t *testing.T) {
 	middleware, err := NewPIIMiddleware("email", WithPIIStrategy(RedactionBlock))
 	if err != nil {

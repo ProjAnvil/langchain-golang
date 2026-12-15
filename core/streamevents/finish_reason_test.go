@@ -126,3 +126,39 @@ func TestFinishReasonFieldsNilMetadataAndRawOnly(t *testing.T) {
 		t.Errorf("raw-only with refusal: %#v", rawOnly)
 	}
 }
+
+// TestHasFinishSignal pins the truthiness rule of the finish-signal
+// predicate (#42321): any of the three finish fields counts when present and
+// non-empty; nil, "" and false never do.
+func TestHasFinishSignal(t *testing.T) {
+	cases := []struct {
+		name string
+		m    map[string]any
+		want bool
+	}{
+		{"nil map", nil, false},
+		{"empty map", map[string]any{}, false},
+		{"unrelated keys only", map[string]any{"model": "gpt"}, false},
+		{"nil value", map[string]any{"finish_reason": nil}, false},
+		{"empty string", map[string]any{"normalized_finish_reason": ""}, false},
+		{"false value", map[string]any{"finish_state": false}, false},
+		{"zero int is falsy", map[string]any{"finish_reason": 0}, false},
+		{"zero float is falsy", map[string]any{"finish_reason": 0.0}, false},
+		{"empty slice is falsy", map[string]any{"finish_reason": []any{}}, false},
+		{"empty map is falsy", map[string]any{"finish_reason": map[string]any{}}, false},
+		{"zero int64 is falsy", map[string]any{"finish_reason": int64(0)}, false},
+		{"non-empty slice counts", map[string]any{"finish_reason": []any{"stop"}}, true},
+		{"non-empty map counts", map[string]any{"finish_reason": map[string]any{"k": 1}}, true},
+		{"finish_reason string", map[string]any{"finish_reason": "stop"}, true},
+		{"normalized key", map[string]any{"normalized_finish_reason": "tool_call"}, true},
+		{"finish_state suspended", map[string]any{"finish_state": "suspended"}, true},
+		{"one truthy among falsy", map[string]any{"finish_reason": "", "finish_state": "incomplete"}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := HasFinishSignal(tc.m); got != tc.want {
+				t.Errorf("HasFinishSignal(%v) = %v, want %v", tc.m, got, tc.want)
+			}
+		})
+	}
+}

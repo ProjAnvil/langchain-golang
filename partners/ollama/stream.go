@@ -70,17 +70,21 @@ func (m ChatModel) createChatStream(
 		body:      resp.Body,
 		scanner:   scanner,
 		cfg:       cfg,
+		input:     input,
 		reasoning: m.reasoning,
 		textBlock: &streamTextBlock{},
 	}, nil
 }
 
 type chatStream struct {
-	ctx             context.Context
-	cancel          context.CancelFunc
-	body            io.Closer
-	scanner         *bufio.Scanner
-	cfg             runnables.Config
+	ctx     context.Context
+	cancel  context.CancelFunc
+	body    io.Closer
+	scanner *bufio.Scanner
+	cfg     runnables.Config
+	// input snapshots the model input so chat_model_error carries it
+	// (#41820): Python's _send_error reports data["input"] for failed runs.
+	input           []messages.Message
 	reasoning       any
 	pending         []streamStep
 	textBlock       *streamTextBlock
@@ -408,7 +412,7 @@ func (s *chatStream) emitProtocol(ctx context.Context, event streamevents.Event)
 }
 
 func (s *chatStream) emitError(ctx context.Context, err error) error {
-	return emit(ctx, s.cfg, callbacks.EventChatModelError, nil, nil, err)
+	return emit(ctx, s.cfg, callbacks.EventChatModelError, s.input, nil, err)
 }
 
 func emitStream(ctx context.Context, cfg runnables.Config, chunk messages.Message) error {

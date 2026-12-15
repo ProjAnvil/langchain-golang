@@ -8,8 +8,15 @@ package graph
 // caller's messages are never mutated.
 
 import (
+	"bytes"
+	"fmt"
+	"log/slog"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
+
+	"github.com/google/uuid"
 
 	"github.com/projanvil/langchain-golang/core/messages"
 	"github.com/projanvil/langchain-golang/langgraph/channels"
@@ -420,4 +427,341 @@ func TestInputMessageIDStableOnAddMessagesChannel(t *testing.T) {
 		t.Fatalf("stored messages = %#v, want one message with a stamped ID", snap.Values["messages"])
 	}
 	requireRemoveByID(t, cg, "input-ids", stored[0].ID)
+}
+
+// --- #9991: id-less input message ids derive from the run id ---------------
+
+// deriveRunID is the run id the derivation tests use — Python's RUN_ID
+// (test_delta_channel_id_stability.py, 733613272).
+var deriveRunID = uuid.MustParse("0190c5d2-7f3a-7c11-8a5e-2b9d4e6f1a03")
+
+// deriveInputID is the expected derived id for (deriveRunID, key, index).
+func deriveInputID(key string, index int) string {
+	return uuid.NewSHA1(deriveRunID, []byte(fmt.Sprintf("input:%s:%d", key, index))).String()
+}
+
+// deriveMessagesGraph builds START -> a -> END over a "messages" key backed
+// by either a MessagesReducer (Python's add_messages) or a messages delta
+// channel (Python's DeltaChannel(_messages_delta_reducer)).
+func deriveMessagesGraph(t *testing.T, delta bool) *CompiledGraph {
+	t.Helper()
+	g := NewStateGraph()
+	if delta {
+		g.AddChannel("messages",
+			channels.NewMessagesDeltaChannel(func() any { return []messages.Message{} }, 100))
+	} else {
+		g.AddReducer("messages", channels.MessagesReducer)
+	}
+	g.AddNode("a", func(_ runtime.Runtime, _ map[string]any) (any, error) { return nil, nil })
+	g.AddEdge(types.START, "a")
+	g.AddEdge("a", types.END)
+	cg, err := g.Compile(WithCheckpointer(checkpoint.NewMemorySaver()))
+	if err != nil {
+		t.Fatalf("Compile() error = %v", err)
+	}
+	return cg
+}
+
+// TestInputMessageIDPublishedForm pins the exported form of InputMessageID:
+// uuid5(run_id, "input:{key}:{index}") is a FIXED contract servers store and
+// look up (Python's test_input_message_id_keeps_its_published_form; the
+// expected value is Python's, so the two runtimes agree byte-for-byte).
+func TestInputMessageIDPublishedForm(t *testing.T) {
+	const expected = "0c7842db-233a-5f61-ba71-2129f8461750"
+	got, err := InputMessageID(deriveRunID.String(), "messages", 0)
+	if err != nil {
+		t.Fatalf("InputMessageID(uuid) error = %v", err)
+	}
+	if got != expected {
+		t.Fatalf("InputMessageID(runID, messages, 0) = %q, want %q", got, expected)
+	}
+	// Same derivation for each (key, index): Python's
+	// test_an_input_message_gets_an_id_from_the_run_id matrix.
+	if id := deriveInputID("messages", 2); id != "16921451-385a-539e-be46-d4011a7bfa25" {
+		t.Fatalf("deriveInputID(messages, 2) = %q, want Python's uuid5 output", id)
+	}
+	// A non-UUID run id is an error (Python raises ValueError).
+	if _, err := InputMessageID("not-a-uuid", "messages", 0); err == nil {
+		t.Fatal("InputMessageID(non-UUID) error = nil, want an error")
+	}
+}
+
+// TestAnInputMessageGetsAnIDFromTheRunID is the end-to-end derivation: a
+// root run's input message with no id (or an empty one) gets
+// InputMessageID(runID, channel, index) on both messages-channel kinds, and
+// the derived id is what the thread saves (Python's
+// test_an_input_message_gets_an_id_from_the_run_id +
+// test_an_async_run_gets_input_ids_from_the_run_id).
+func TestAnInputMessageGetsAnIDFromTheRunID(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		delta bool
+	}{
+		{"add_messages", false},
+		{"messages delta", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cg := deriveMessagesGraph(t, tc.delta)
+			thread := "derive-" + tc.name
+			res, err := cg.InvokeWithOptions(t.Context(),
+				map[string]any{"messages": []messages.Message{idlessHuman("hello")}},
+				Options{ThreadID: thread, RunID: deriveRunID.String()})
+			if err != nil {
+				t.Fatalf("InvokeWithOptions() error = %v", err)
+			}
+			if ids := messageIDs(res.Values["messages"]); len(ids) != 1 || ids[0] != deriveInputID("messages", 0) {
+				t.Fatalf("run output messages = %v, want the derived id %q", ids, deriveInputID("messages", 0))
+			}
+			snap, err := cg.GetState(t.Context(), checkpoint.Config{ThreadID: thread})
+			if err != nil {
+				t.Fatalf("GetState() error = %v", err)
+			}
+			if ids := messageIDs(snap.Values["messages"]); len(ids) != 1 || ids[0] != deriveInputID("messages", 0) {
+				t.Fatalf("saved messages = %v, want the derived id %q", ids, deriveInputID("messages", 0))
+			}
+		})
+	}
+}
+
+// TestInputMessagesGetIDsByTheirIndex pins the per-index derivation and the
+// kept-id rule (Python's test_input_messages_get_ids_by_their_index): index
+// i derives from (runID, channel, i); a non-empty id is kept; an empty-string
+// id is replaced like a missing one.
+func TestInputMessagesGetIDsByTheirIndex(t *testing.T) {
+	cg := deriveMessagesGraph(t, false)
+	res, err := cg.InvokeWithOptions(t.Context(),
+		map[string]any{"messages": []messages.Message{
+			idlessHuman("a"),
+			{Role: messages.RoleHuman, Content: "b", ID: "kept"},
+			{Role: messages.RoleHuman, Content: "c"}, // empty id, stamped below
+			idlessHuman("d"),
+			idlessHuman("e"),
+		}},
+		Options{ThreadID: "derive-index", RunID: deriveRunID.String()})
+	if err != nil {
+		t.Fatalf("InvokeWithOptions() error = %v", err)
+	}
+	got := messageIDs(res.Values["messages"])
+	if len(got) != 5 {
+		t.Fatalf("messages = %v, want 5", got)
+	}
+	want := []string{
+		deriveInputID("messages", 0),
+		"kept",
+		deriveInputID("messages", 2),
+		deriveInputID("messages", 3),
+		deriveInputID("messages", 4),
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("message ids = %v, want %v", got, want)
+	}
+}
+
+// TestInputWithoutRunIDGetsRandomIDs pins the fallbacks (Python's
+// test_an_input_without_a_run_id_gets_random_ids): without a run id, or with
+// one that is not a UUID, ids stay random — never derived.
+func TestInputWithoutRunIDGetsRandomIDs(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		runID string
+	}{
+		{"no run id", ""},
+		{"a run id that is not a UUID", "not-a-uuid"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cg := deriveMessagesGraph(t, false)
+			res, err := cg.InvokeWithOptions(t.Context(),
+				map[string]any{"messages": []messages.Message{idlessHuman("hello"), idlessHuman("world")}},
+				Options{ThreadID: "derive-fallback-" + tc.name, RunID: tc.runID})
+			if err != nil {
+				t.Fatalf("InvokeWithOptions() error = %v", err)
+			}
+			got := messageIDs(res.Values["messages"])
+			if len(got) != 2 {
+				t.Fatalf("messages = %v, want 2", got)
+			}
+			for i, id := range got {
+				if id == deriveInputID("messages", i) {
+					t.Fatalf("message %d id = %q, want a random id (never derived)", i, id)
+				}
+				if id == got[1-i] {
+					t.Fatalf("message ids collide: %v", got)
+				}
+			}
+		})
+	}
+}
+
+// TestRunReusingAnEarlierRunIDKeepsThatRunsMessages pins the clash fallback
+// (Python's test_a_run_that_reuses_an_earlier_run_id_keeps_that_runs_messages):
+// a second turn whose run id derives an id ALREADY on the thread gets a
+// random id instead (with a warning), so the earlier run's message is not
+// replaced. Python's trace-run-id sibling test (turns reusing the config's
+// top-level run_id) has no Go axis — Options.RunID IS the configurable run
+// id; this test covers the reuse mechanics for both.
+func TestRunReusingAnEarlierRunIDKeepsThatRunsMessages(t *testing.T) {
+	var logBuf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	cg := deriveMessagesGraph(t, false)
+	deriving := Options{ThreadID: "derive-reuse", RunID: deriveRunID.String()}
+	if _, err := cg.InvokeWithOptions(t.Context(), map[string]any{"messages": []messages.Message{idlessHuman("first")}}, deriving); err != nil {
+		t.Fatalf("first InvokeWithOptions() error = %v", err)
+	}
+	// An intervening turn with a different run id writes "second" between the
+	// first turn's message and the reuse.
+	other := Options{ThreadID: "derive-reuse", RunID: uuid.New().String()}
+	if _, err := cg.InvokeWithOptions(t.Context(), map[string]any{"messages": []messages.Message{idlessHuman("second")}}, other); err != nil {
+		t.Fatalf("second InvokeWithOptions() error = %v", err)
+	}
+	res, err := cg.InvokeWithOptions(t.Context(), map[string]any{"messages": []messages.Message{idlessHuman("third")}}, deriving)
+	if err != nil {
+		t.Fatalf("third InvokeWithOptions() error = %v", err)
+	}
+
+	msgs, ok := res.Values["messages"].([]messages.Message)
+	if !ok || len(msgs) != 3 {
+		t.Fatalf("messages = %#v, want [first second third]", res.Values["messages"])
+	}
+	for i, want := range []string{"first", "second", "third"} {
+		if msgs[i].Content != want {
+			t.Fatalf("message %d = %q, want %q — a reused run id must not replace an earlier run's message", i, msgs[i].Content, want)
+		}
+	}
+	if msgs[0].ID != deriveInputID("messages", 0) {
+		t.Errorf("first message id = %q, want the derived id kept", msgs[0].ID)
+	}
+	if msgs[2].ID == deriveInputID("messages", 0) {
+		t.Errorf("third message id = the derived id %q, want a random id (already on the thread)", msgs[2].ID)
+	}
+	if !strings.Contains(logBuf.String(), "reuses an earlier run's id") {
+		t.Errorf("log = %q, want the reuse warning", logBuf.String())
+	}
+}
+
+// TestAGraphANodeInvokesDoesNotGetTheCallersInputIDs pins the root-run gate
+// (Python's test_a_graph_a_node_invokes_does_not_get_the_callers_input_ids):
+// only the ROOT run derives. A graph a node invokes — through the AddSubgraph
+// wrapper (the caller's run id is not propagated) or on its own thread with
+// no run id — keeps random ids, so it never collides with the caller's
+// derived ones.
+// TestAGraphANodeInvokesDoesNotGetTheCallersInputIDs pins the root-run gate
+// (Python's test_a_graph_a_node_invokes_does_not_get_the_callers_input_ids):
+// only the ROOT run derives. A graph a node invokes — with the enclosing
+// run's context (Python's contextvar propagation, the "as a subgraph" shape)
+// or on its own thread — never derives, so its input keeps random ids and
+// cannot collide with the caller's derived ones. The AddSubgraph wrapper
+// covers the same gate structurally: it never propagates Options.RunID.
+func TestAGraphANodeInvokesDoesNotGetTheCallersInputIDs(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		ownThread bool // child invoked on its own checkpointed thread
+	}{
+		{"as a subgraph", false},
+		{"on its own thread", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			child := NewStateGraph()
+			child.AddReducer("messages", channels.MessagesReducer)
+			child.AddNode("reply", func(_ runtime.Runtime, _ map[string]any) (any, error) {
+				return map[string]any{"messages": []messages.Message{{Role: messages.RoleAI, Content: "reply"}}}, nil
+			})
+			child.AddEdge(types.START, "reply")
+			child.AddEdge("reply", types.END)
+			compiledChild, err := child.Compile(WithCheckpointer(checkpoint.NewMemorySaver()))
+			if err != nil {
+				t.Fatalf("child Compile() error = %v", err)
+			}
+			childIDs := make(chan string, 1)
+
+			g := NewStateGraph()
+			g.AddReducer("messages", channels.MessagesReducer)
+			g.AddNode("call_child", func(rt runtime.Runtime, _ map[string]any) (any, error) {
+				// Fresh input "task", the enclosing run's context — Python's
+				// `child.invoke({"messages": "task"}, child_config)`; the
+				// own-thread variant passes an explicit ThreadID instead of
+				// inheriting the caller's.
+				opts := Options{}
+				if tc.ownThread {
+					opts.ThreadID = "child-thread"
+				}
+				res, err := compiledChild.InvokeWithOptions(rt,
+					map[string]any{"messages": []messages.Message{idlessHuman("task")}}, opts)
+				if err != nil {
+					return nil, err
+				}
+				childIDs <- messageIDs(res.Values["messages"])[0]
+				return nil, nil
+			})
+			g.AddEdge(types.START, "call_child")
+			g.AddEdge("call_child", types.END)
+			cg, err := g.Compile(WithCheckpointer(checkpoint.NewMemorySaver()))
+			if err != nil {
+				t.Fatalf("Compile() error = %v", err)
+			}
+
+			res, err := cg.InvokeWithOptions(t.Context(),
+				map[string]any{"messages": []messages.Message{idlessHuman("hello")}},
+				Options{ThreadID: "derive-parent", RunID: deriveRunID.String()})
+			if err != nil {
+				t.Fatalf("InvokeWithOptions() error = %v", err)
+			}
+			parentIDs := messageIDs(res.Values["messages"])
+			if len(parentIDs) == 0 || parentIDs[0] != deriveInputID("messages", 0) {
+				t.Fatalf("parent input message id = %v, want the derived id %q", parentIDs, deriveInputID("messages", 0))
+			}
+			got := <-childIDs
+			if got == deriveInputID("messages", 0) {
+				t.Fatalf("child input message id = %q, want a random id — a graph a node invokes must not derive from the caller's run id", got)
+			}
+		})
+	}
+}
+
+// TestSavedMessageIDs pins every branch of the saved-id veto collector
+// (Python _saved_message_ids): message lists, delta update lists, JSON-decoded
+// map lists, and non-list values.
+func TestSavedMessageIDs(t *testing.T) {
+	ai := messages.Message{Role: messages.RoleAI, Content: "hi", ID: "ai-1"}
+	human := messages.Message{Role: messages.RoleHuman, Content: "yo", ID: "human-1"}
+	idless := messages.Message{Role: messages.RoleHuman, Content: "no-id"}
+
+	msgs := savedMessageIDs([]messages.Message{ai, human, idless})
+	if len(msgs) != 2 {
+		t.Errorf("message list ids = %v, want ai-1+human-1 only", msgs)
+	}
+	if _, ok := msgs["ai-1"]; !ok {
+		t.Errorf("message list ids missing ai-1: %v", msgs)
+	}
+
+	remove := messages.RemoveMessage{ID: "rm-1"}
+	updates := savedMessageIDs([]messages.MessageUpdate{ai, remove, idless})
+	if len(updates) != 2 {
+		t.Errorf("update list ids = %v, want ai-1+rm-1 only", updates)
+	}
+	if _, ok := updates["rm-1"]; !ok {
+		t.Errorf("update list ids missing rm-1: %v", updates)
+	}
+
+	decoded := savedMessageIDs([]any{
+		map[string]any{"id": "map-1"},
+		map[string]any{"id": ""},
+		map[string]any{"other": true},
+		"not-a-map",
+	})
+	if len(decoded) != 1 {
+		t.Errorf("decoded map ids = %v, want map-1 only", decoded)
+	}
+	if _, ok := decoded["map-1"]; !ok {
+		t.Errorf("decoded map ids missing map-1: %v", decoded)
+	}
+
+	if got := savedMessageIDs("a string is not a message list"); len(got) != 0 {
+		t.Errorf("non-list value ids = %v, want empty", got)
+	}
+	if got := savedMessageIDs(42); len(got) != 0 {
+		t.Errorf("int value ids = %v, want empty", got)
+	}
 }

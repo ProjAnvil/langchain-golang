@@ -884,6 +884,20 @@ type Options struct {
 	// Options.WithRunDurability.
 	Durability Durability
 
+	// RunID is the id of THIS run (Python's `configurable["run_id"]`, which
+	// servers set), as far as the port carries one: a ROOT run's id-less
+	// input messages derive their ids from it (#9991,
+	// ensureInputMessageIDs). Nested runs never derive — the AddSubgraph
+	// wrapper does not propagate it (Python gates the derivation on
+	// `not is_nested`: a graph a node invokes would otherwise stamp its
+	// input with the caller's ids). A non-UUID value leaves ids random, and
+	// a derived id already present on the thread falls back to a random id
+	// with a warning (a reused run id must not replace an earlier run's
+	// messages). Deliberately NOT the trace run id: callers reuse that
+	// across turns, and deriving from it would replace earlier turns'
+	// messages.
+	RunID string
+
 	// Control supplies the run-scoped cooperative-draining control plane
 	// (#9281), mirroring Python's invoke/stream `control` parameter: a node
 	// (through the run's Runtime.Control) calls Control.RequestDrain, and the
@@ -1161,6 +1175,16 @@ func (g *CompiledGraph) run(ctx context.Context, input map[string]any, opts Opti
 	if isSubgraph {
 		parentSC, _ = ctx.Value(subgraphCheckpointKey{}).(subgraphCheckpoint)
 	}
+	// isNested marks a run dispatched as another run's task — Python's
+	// is_nested (CONFIG_KEY_TASK_ID in the config, _loop.py:367). Two forms:
+	// an AddSubgraph child (isSubgraph), and a graph a node invokes with the
+	// enclosing run's context — the Go shape of Python's contextvar config
+	// propagation, so the enclosing run's execution meta in ctx marks it too
+	// (a caller passing a detached context.Context, like Python's explicit
+	// fresh config, runs as a root). Both the drain-boundary guard (#10088)
+	// and the run-id input-message-id derivation (#9991) key on it.
+	_, enclosedRun := ctx.Value(executionMetaKey{}).(executionMeta)
+	isNested := isSubgraph || enclosedRun
 
 	rs := newRunState(g.channelProtos)
 	var tasks []task
@@ -1274,9 +1298,13 @@ func (g *CompiledGraph) run(ctx context.Context, input map[string]any, opts Opti
 	// value.
 	var cpSink *checkpointSink
 	if checkpointing {
-		cpSink = newCheckpointSink(g.checkpointer, g.effectiveDurability(opts.Durability), runCtx, tup)
+		cpSink = newCheckpointSink(g.checkpointer, g.effectiveDurability(opts.Durability), runCtx, tup, rs)
 		defer func() {
-			cpSink.setFlushContext(ctx, opts, rs, *currentCfg, checkpoint.Metadata{Source: "loop", Step: rs.step})
+			// Stamp the run id onto the exit flush's metadata too: the exit
+			// flush bypasses saveCheckpoint (which stamps opts.RunID for the
+			// sync/async saves), and DeleteForRuns selects on it.
+			flushMd := checkpoint.Metadata{Source: "loop", Step: rs.step, RunID: opts.RunID}
+			cpSink.setFlushContext(ctx, opts, rs, *currentCfg, flushMd)
 			// Surface flush errors via the named return. Only assign when the
 			// invoke itself succeeded (err == nil): a flush failure must not
 			// mask the actual run error. Using flushErr avoids shadowing the
@@ -1286,7 +1314,7 @@ func (g *CompiledGraph) run(ctx context.Context, input map[string]any, opts Opti
 			}
 		}()
 	} else {
-		cpSink = newCheckpointSink(g.checkpointer, DurabilitySync, runCtx, nil)
+		cpSink = newCheckpointSink(g.checkpointer, DurabilitySync, runCtx, nil, nil)
 	}
 
 	// save persists a checkpoint (see saveCheckpoint) and advances currentCfg
@@ -1358,7 +1386,23 @@ func (g *CompiledGraph) run(ctx context.Context, input map[string]any, opts Opti
 	// _loop.py), so this run reads the message IDs that are saved with it —
 	// the live applyWrites below and persistDeltaInputWrites both use the
 	// stamped copy. The caller's map and messages are never mutated.
-	input = g.ensureMessageIDs(input)
+	//
+	// #9991: a ROOT run's id-less input messages derive their ids from the
+	// run id (Python 733613272: `configurable["run_id"]`, passed into
+	// ensure_message_ids only for `not is_nested` loops) — Options.RunID,
+	// which the AddSubgraph wrapper never propagates, and the isNested gate
+	// together mirror that. The run's loaded channel values veto a derived
+	// id already present on the thread (a reused run id must not replace an
+	// earlier run's messages; Python passes `saved=self.channels`).
+	inputRunID := ""
+	if opts.RunID != "" && !isNested {
+		inputRunID = opts.RunID
+	}
+	var savedValues map[string]any
+	if tup != nil {
+		savedValues = tup.Checkpoint.ChannelValues
+	}
+	input = g.ensureInputMessageIDs(input, inputRunID, savedValues)
 	var replayWrites []taskWrites
 	// nullResume is the run-level scalar-resume consumable (see
 	// nullResumeSlot): created only for an unscoped scalar Options.Resume,
@@ -1432,9 +1476,13 @@ func (g *CompiledGraph) run(ctx context.Context, input map[string]any, opts Opti
 				rs.deltaOverwriteChs[w.Channel] = true
 			}
 		}
-		// Hydrate sentinel delta channels from the ancestor history before
-		// the input applies, so a new turn continues the accumulated value
-		// (Python #8548/#9170).
+		// Hydrate transcript channels from the stored pointers (#10097) and
+		// sentinel delta channels from the ancestor history before the input
+		// applies, so a new turn continues the accumulated value (Python
+		// #8548/#9170).
+		if err := g.hydrateTranscriptChannels(ctx, tup, rs); err != nil {
+			return Result{}, err
+		}
 		g.hydrateDeltaChannels(ctx, tup, rs, nil)
 		changed, err := rs.applyWrites([]taskWrites{{node: inputNodeName, update: input}})
 		if err != nil {
@@ -1506,6 +1554,19 @@ func (g *CompiledGraph) run(ctx context.Context, input map[string]any, opts Opti
 
 	steps := 0
 	for {
+		// #10139: stop BEFORE running another superstep once an async
+		// checkpoint save has failed (Python 067c03a12 raises the recorded
+		// _put_checkpoint_error at the top of tick). Each save waits for the
+		// one before it and fails with its error, so none of the run's later
+		// saves could succeed: every later step — model and tool calls
+		// included — would do work that is never stored. Without this check
+		// the failure surfaces only at the NEXT save/write enqueue, letting
+		// one extra superstep of node work run. Sync mode surfaces save
+		// errors inline at the save site and exit mode defers to the exit
+		// flush, so only an async sink has a recorded error to poll here.
+		if err := cpSink.putCheckpointError(); err != nil {
+			return Result{}, err
+		}
 		// A streaming run (emitter installed) observes cancellation — an
 		// early iterator break — at the superstep boundary, so the run
 		// goroutine always terminates. Non-streaming runs are unaffected.
@@ -1588,21 +1649,34 @@ func (g *CompiledGraph) run(ctx context.Context, input map[string]any, opts Opti
 		// empty-active break above before reaching this check, matching
 		// Python's tick order (no tasks -> done, then breakpoint, then drain).
 		if control.DrainRequested() {
-			// Under exit durability nothing has persisted yet (the end-of-loop
-			// saves only accumulated), so the boundary must be persisted as a
-			// durable stop — the same pause-exit path the interrupt blocks
-			// use (putPauseCheckpointExit), anchoring the accumulated delta
-			// writes on the drain checkpoint. Sync/async already saved this
-			// exact checkpoint at the previous iteration's end (Next = the
-			// successor plan), mirroring Python's tick-order guarantee.
-			if checkpointing && cpSink.mode == DurabilityExit {
-				next := plannedTasks(active)
-				stampDispatchIDs(next, active, *currentCfg, rs.step+1)
-				if err := savePause(checkpoint.Metadata{Source: "loop", Step: rs.step}, next, nil); err != nil {
-					return Result{}, err
+			// #10088: a nested run that doesn't save as it goes — no
+			// checkpointer of its own, or exit durability — must NOT stop at
+			// its own drain boundary. It runs to completion, and its parent
+			// drains at the parent's own boundary: a resume reruns the
+			// parent's unfinished node, which would repeat this subgraph's
+			// finished steps (and those of any subgraph the node ran before
+			// it). Unlike interrupts and errors, a drain isn't chosen by the
+			// graph, so it shouldn't cause one. (Python fe46975ac,
+			// PregelLoop.tick: `not (is_nested and (checkpointer is None or
+			// durability == "exit"))`.)
+			if !isNested || (g.checkpointer != nil && cpSink.mode != DurabilityExit) {
+				// Under exit durability nothing has persisted yet (the
+				// end-of-loop saves only accumulated), so the boundary must be
+				// persisted as a durable stop — the same pause-exit path the
+				// interrupt blocks use (putPauseCheckpointExit), anchoring the
+				// accumulated delta writes on the drain checkpoint. Sync/async
+				// already saved this exact checkpoint at the previous
+				// iteration's end (Next = the successor plan), mirroring
+				// Python's tick-order guarantee.
+				if checkpointing && cpSink.mode == DurabilityExit {
+					next := plannedTasks(active)
+					stampDispatchIDs(next, active, *currentCfg, rs.step+1)
+					if err := savePause(checkpoint.Metadata{Source: "loop", Step: rs.step}, next, nil); err != nil {
+						return Result{}, err
+					}
 				}
+				return Result{Values: rs.snapshot()}, &types.GraphDrainedError{Reason: control.DrainReason()}
 			}
-			return Result{Values: rs.snapshot()}, &types.GraphDrainedError{Reason: control.DrainReason()}
 		}
 
 		steps++
@@ -1897,34 +1971,52 @@ func (g *CompiledGraph) run(ctx context.Context, input map[string]any, opts Opti
 			em.debugTaskResult(rs.step+1, active[i], pub, o.err, o.interrupts)
 			em.emitUpdate(active[i].node, pub)
 		}
+		// drainedErr holds a child subgraph's drain, surfaced bare as this
+		// task's error (see invokeSubgraph). #10088: it must not preempt the
+		// superstep's interrupts — see the scan below.
+		var drainedErr *types.GraphDrainedError
 		for _, o := range outcomes {
-			if o.err != nil {
-				// Aborting with handler tasks in play: persist a pause-style
-				// checkpoint naming this superstep's tasks plus each handler
-				// task's ERROR write, so a later resume re-runs HANDLERS, not
-				// nodes (crash recovery). The mid-superstep putWrites in the
-				// task wrapper anchored on the planning checkpoint, which a
-				// fresh turn's input checkpoint does not name tasks for; this
-				// checkpoint does. Same shape as the in-node interrupt block
-				// above. Runs only when some task took the handler path —
-				// plain failures keep the bare abort, byte-for-byte.
-				if checkpointing && slices.ContainsFunc(outcomes, func(o outcome) bool { return o.nodeErr != nil }) {
-					next := plannedTasks(active)
-					stampDispatchIDs(next, active, *currentCfg, rs.step+1)
-					if err := savePause(checkpoint.Metadata{Source: "loop", Step: rs.step}, next, nil); err != nil {
-						return Result{}, err
+			if o.err == nil {
+				continue
+			}
+			// #10088: a drain defers behind interrupts (raised after them,
+			// below) — a drained run is resumed with no input, which would
+			// continue past the interrupted tasks' breakpoints, so the step
+			// must end as the interrupt instead. The drained tasks continue
+			// from their checkpoints when the run is resumed. Real errors
+			// still win over both (Python fe46975ac, _runner.py
+			// _panic_or_proceed).
+			if de, ok := errors.AsType[*types.GraphDrainedError](o.err); ok {
+				if drainedErr == nil {
+					drainedErr = de
+				}
+				continue
+			}
+			// Aborting with handler tasks in play: persist a pause-style
+			// checkpoint naming this superstep's tasks plus each handler
+			// task's ERROR write, so a later resume re-runs HANDLERS, not
+			// nodes (crash recovery). The mid-superstep putWrites in the
+			// task wrapper anchored on the planning checkpoint, which a
+			// fresh turn's input checkpoint does not name tasks for; this
+			// checkpoint does. Same shape as the in-node interrupt block
+			// above. Runs only when some task took the handler path —
+			// plain failures keep the bare abort, byte-for-byte.
+			if checkpointing && slices.ContainsFunc(outcomes, func(o outcome) bool { return o.nodeErr != nil }) {
+				next := plannedTasks(active)
+				stampDispatchIDs(next, active, *currentCfg, rs.step+1)
+				if err := savePause(checkpoint.Metadata{Source: "loop", Step: rs.step}, next, nil); err != nil {
+					return Result{}, err
+				}
+				for i, o := range outcomes {
+					if o.nodeErr == nil {
+						continue
 					}
-					for i, o := range outcomes {
-						if o.nodeErr == nil {
-							continue
-						}
-						if err := cpSink.putPauseWrites(ctx, *currentCfg, errorWrites(o.nodeErr), next[i].ID, active[i].path, false); err != nil {
-							return Result{}, fmt.Errorf("graph: persisting error write for thread %q: %w", opts.ThreadID, err)
-						}
+					if err := cpSink.putPauseWrites(ctx, *currentCfg, errorWrites(o.nodeErr), next[i].ID, active[i].path, false); err != nil {
+						return Result{}, fmt.Errorf("graph: persisting error write for thread %q: %w", opts.ThreadID, err)
 					}
 				}
-				return Result{}, o.err
 			}
+			return Result{}, o.err
 		}
 		if len(interrupts) > 0 {
 			// In-node interrupt: the superstep is not committed. The pause
@@ -2002,6 +2094,13 @@ func (g *CompiledGraph) run(ctx context.Context, input map[string]any, opts Opti
 			}
 			em.emitPause(state, interrupts)
 			return Result{Values: state, Interrupts: interrupts}, nil
+		}
+		// #10088: no interrupts — the deferred child drain (collected above)
+		// aborts the run now, before the superstep commits, exactly like any
+		// task error. A later nil-input resume re-dispatches the drained
+		// subgraph task, which continues from its own namespace's checkpoint.
+		if drainedErr != nil {
+			return Result{}, drainedErr
 		}
 
 		// Commit the superstep: one write batch per task, in deterministic
@@ -2299,6 +2398,12 @@ func (g *CompiledGraph) deltaBatch(writes []checkpoint.Write) bool {
 // (the commit path needs no suppression: its checkpoints fold in the writes
 // they anchor).
 func (g *CompiledGraph) saveCheckpoint(ctx context.Context, cpSink *checkpointSink, opts Options, rs *runState, parent checkpoint.Config, md checkpoint.Metadata, next []checkpoint.PlannedTask, pause bool, suppress map[string]bool) (checkpoint.Config, error) {
+	// Stamp the run id onto the checkpoint metadata (Python parity:
+	// get_checkpoint_metadata copies `run_id` from the config metadata into
+	// every checkpoint's metadata; DeleteForRuns selects on it).
+	if opts.RunID != "" {
+		md.RunID = opts.RunID
+	}
 	// Advance the per-delta-channel (updates, supersteps) counters for this
 	// checkpoint, then decide which delta channels snapshot now. Mirrors
 	// Python's _loop._put_checkpoint counter advancement + create_checkpoint
@@ -2388,6 +2493,19 @@ func (g *CompiledGraph) saveCheckpoint(ctx context.Context, cpSink *checkpointSi
 	cfg, err := put(ctx, checkpoint.Config{ThreadID: opts.ThreadID, CheckpointNS: opts.checkpointNS, CheckpointID: parent.CheckpointID}, cp, md, nil, rs.deltaRepairSnapshots(suppress))
 	if err != nil {
 		return checkpoint.Config{}, fmt.Errorf("graph: saving checkpoint for thread %q: %w", opts.ThreadID, err)
+	}
+	// #10097: tell the channels that wrote a transcript into cp that it was
+	// handed to the saver's put — the seam where Python calls
+	// mark_transcripts_put right after advancing checkpoint_previous_versions
+	// (_loop.py:1424-1427). Sync mode has already stored the put and async
+	// mode has enqueued it; under exit durability nothing is stored yet, so
+	// the hook fires at the actual exit-time put (flushExit /
+	// putPauseCheckpointExit) instead — Python likewise gates the call on
+	// do_checkpoint, which is false for exit's intermediate steps.
+	if cpSink.mode != DurabilityExit {
+		if err := markTranscriptsPut(rs, cp); err != nil {
+			return checkpoint.Config{}, fmt.Errorf("graph: marking transcript put for thread %q: %w", opts.ThreadID, err)
+		}
 	}
 	return cfg, nil
 }
@@ -2836,6 +2954,7 @@ func executionInfoFromContext(ctx context.Context, t task) *runtime.ExecutionInf
 	ei := &runtime.ExecutionInfo{
 		TaskID:      t.id,
 		ThreadID:    m.opts.ThreadID,
+		RunID:       m.opts.RunID,
 		NodeAttempt: m.attempt,
 	}
 	if m.cfg != nil {

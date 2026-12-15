@@ -51,6 +51,11 @@ type chatCompletionsRequest struct {
 	// the Chat Completions API (OpenAI o-series / gpt-5 family). Ignored by
 	// non-reasoning models and gateways that don't know the field.
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+	// PromptCacheKey is the shared cache-routing key (base.py:3842-3885,
+	// #42415): a top-level field on both the Chat Completions and Responses
+	// APIs, set via WithPromptCacheKey or injected per-request by the
+	// OpenAIPromptCachingMiddleware through bind model settings.
+	PromptCacheKey string `json:"prompt_cache_key,omitempty"`
 }
 
 // chatStreamOptions is the Chat Completions stream_options object.
@@ -370,6 +375,9 @@ func (m ChatModel) buildChatCompletionsRequest(input []messages.Message) (chatCo
 	}
 	if m.parallelToolCalls != nil {
 		payload.ParallelToolCalls = m.parallelToolCalls
+	}
+	if key, ok := m.PromptCacheKey(); ok {
+		payload.PromptCacheKey = key
 	}
 	// Same precedence as the Responses builder (buildRequest): a
 	// structuredOutput binding (InvokeStructured / WithStructuredOutput) wins

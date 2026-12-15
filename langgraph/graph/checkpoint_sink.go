@@ -48,6 +48,16 @@ type checkpointSink struct {
 	saver checkpoint.Saver
 	mode  Durability
 
+	// forks carries the run's transcript fork chain (#10109, the Go port of
+	// Python's TranscriptForks wrapping the checkpointer's put): on a
+	// TranscriptConflictError from a concurrent append it moves the run's
+	// appends to a fresh fork and re-puts the same checkpoint, and rewrites
+	// the stale pointers of later puts onto the fork chain. Initialized from
+	// the loaded tuple (nil for a fresh thread). In async mode all puts
+	// funnel through the sequential worker, so forks stays single-goroutine;
+	// in sync/exit mode only the invoking goroutine touches it.
+	forks *transcriptForks
+
 	// poisoned is the first saver failure of the run (#9235): once set, every
 	// later checkpoint save and write of the run fails with it instead of
 	// persisting — later checkpoints must never be saved past a failed write
@@ -100,6 +110,11 @@ type checkpointSink struct {
 	flushRS   *runState
 	flushCfg  checkpoint.Config
 	flushMd   checkpoint.Metadata
+
+	// rs is the run's live state, wired at construction so the exit-mode
+	// pause put can fire the transcript after_put hook at the put itself
+	// (#10097 — flushRS is only wired at flush time, after the run).
+	rs *runState
 }
 
 type sinkRequestKind int
@@ -151,10 +166,13 @@ type exitDeltaWrite struct {
 	value    any
 }
 
-func (r sinkRequest) execute(saver checkpoint.Saver, ctx context.Context) error {
+func (r sinkRequest) execute(saver checkpoint.Saver, forks *transcriptForks, ctx context.Context) error {
 	switch r.kind {
 	case reqPut:
-		_, err := saver.Put(ctx, r.cfg, r.cp, r.md, r.newVersions)
+		// #10109: the fork-aware put (Python wraps the checkpointer's put in
+		// TranscriptForks for background saves too — a conflict the loop
+		// learns of later still forks and re-puts).
+		_, err := forks.putCheckpoint(ctx, saver, r.cfg, r.cp, r.md, r.newVersions)
 		return err
 	case reqPutWrites:
 		return saver.PutWrites(ctx, r.cfg, r.writes, r.taskID, r.taskPath)
@@ -194,9 +212,12 @@ func (s *checkpointSink) poison(err error) {
 }
 
 // newCheckpointSink creates a sink for the given durability mode.
-// tup is the loaded checkpoint tuple (nil for fresh threads).
-func newCheckpointSink(saver checkpoint.Saver, mode Durability, ctx context.Context, tup *checkpoint.Tuple) *checkpointSink {
-	s := &checkpointSink{saver: saver, mode: mode}
+// tup is the loaded checkpoint tuple (nil for fresh threads). rs is the run's
+// live state (nil when checkpointing is off): the exit-mode pause put needs
+// it to mark transcript puts at the put itself, before the flush wires
+// flushRS (see putPauseCheckpointExit).
+func newCheckpointSink(saver checkpoint.Saver, mode Durability, ctx context.Context, tup *checkpoint.Tuple, rs *runState) *checkpointSink {
+	s := &checkpointSink{saver: saver, mode: mode, forks: newTranscriptForks(tup), rs: rs}
 	if mode == DurabilityAsync && saver != nil {
 		s.bgCtx = context.WithoutCancel(ctx)
 		s.writeCh = make(chan sinkRequest, 32)
@@ -234,7 +255,7 @@ func (s *checkpointSink) worker() {
 					err = fmt.Errorf("checkpointSink worker panic: %v", r)
 				}
 			}()
-			return req.execute(s.saver, s.bgCtx)
+			return req.execute(s.saver, s.forks, s.bgCtx)
 		}()
 		if err == nil {
 			if req.kind == reqPut {
@@ -254,6 +275,34 @@ func (s *checkpointSink) worker() {
 	}
 }
 
+// putCheckpointError reports the first failed checkpoint save of an ASYNC
+// sink, once the worker has stopped (#10139). Python records the failing
+// put's error via a done callback on the background put future and raises it
+// at the top of tick (067c03a12, _loop.py: _put_checkpoint_error +
+// _record_put_checkpoint_error); the Go analogue reads the worker's recorded
+// error at the same boundary — the invoke loop checks this BEFORE dispatching
+// each superstep's tasks, so nodes after a failed async save never execute.
+// Sync mode surfaces save errors inline at the save site and exit mode
+// defers them to the exit flush — neither has a background put to poll, so
+// both return nil.
+//
+// Race-free: workerErr is written before the deferred close(workerDone), and
+// a receive from a closed channel happens-after that close, so reading
+// workerErr below (only after observing the close) never races the writer.
+// Before the close the failure is simply not yet visible — it surfaces at
+// this superstep's end-of-iteration save enqueue or at the next boundary.
+func (s *checkpointSink) putCheckpointError() error {
+	if s.mode != DurabilityAsync || s.workerDone == nil {
+		return nil
+	}
+	select {
+	case <-s.workerDone:
+		return s.workerErr
+	default:
+		return nil
+	}
+}
+
 // putCheckpoint persists (or defers) a checkpoint. Returns the config with the
 // checkpoint ID immediately (the ID is generated locally, not by the saver).
 // repair is the checkpoint's forced delta-snapshot payload (see sinkRequest),
@@ -265,7 +314,11 @@ func (s *checkpointSink) putCheckpoint(ctx context.Context, cfg checkpoint.Confi
 		if s.poisoned != nil {
 			return resultCfg, s.poisoned
 		}
-		if _, err := s.saver.Put(ctx, cfg, cp, md, newVersions); err != nil {
+		// #10109: the fork-aware put — a transcript conflict from a
+		// concurrent append forks and re-puts the same checkpoint instead of
+		// failing the run (Python's TranscriptForks.put around
+		// BaseCheckpointSaver.put).
+		if _, err := s.forks.putCheckpoint(ctx, s.saver, cfg, cp, md, newVersions); err != nil {
 			s.poison(err) // #9235: nothing later in the run is saved
 			return resultCfg, err
 		}
@@ -401,10 +454,22 @@ func (s *checkpointSink) putPauseCheckpointExit(ctx context.Context, cfg checkpo
 	if s.hasPersistedParent {
 		parentCfg.CheckpointID = s.initialCfg.CheckpointID
 	}
-	resultCfg, err := s.saver.Put(ctx, parentCfg, cp, md, newVersions)
+	// #10109: the pause path's direct put goes through the fork chain too
+	// (Python's exit pause force-call runs through the same wrapped put).
+	resultCfg, err := s.forks.putCheckpoint(ctx, s.saver, parentCfg, cp, md, newVersions)
 	if err != nil {
 		s.poison(err)
 		return checkpoint.Config{}, err
+	}
+	// #10097: this IS the exit-mode pause put (Python gates mark_transcripts_put
+	// on do_checkpoint, which fires only here for a pause under exit
+	// durability), so the after_put hook fires now — the same point relative
+	// to the put as flushExit's call. The invariant claimed at the sync/async
+	// call site (graph.go saveCheckpoint) holds: the hook fires at
+	// "flushExit / putPauseCheckpointExit".
+	if err := markTranscriptsPut(s.rs, cp); err != nil {
+		s.poison(err) // the pause state is durable but the channels are inconsistent: save nothing more
+		return checkpoint.Config{}, fmt.Errorf("graph: marking transcript put for thread %q: %w", cfg.ThreadID, err)
 	}
 	lastPut := &putRecord{cfg: parentCfg, cp: cloneForSink(cp), md: md, newVersions: maps.Clone(newVersions), repair: repair}
 	// Record the pause checkpoint as the sink's lastPut: a pause write that
@@ -789,9 +854,14 @@ func (s *checkpointSink) flushExit() error {
 	} else if anchorCfg.CheckpointID != "" && anchorCfg.CheckpointID != s.flushCfg.CheckpointID {
 		parentCfg.CheckpointID = anchorCfg.CheckpointID
 	}
-	if _, err := s.saver.Put(s.flushCtx, parentCfg, finalCp, s.flushMd, nil); err != nil {
+	// #10109: the run's single exit put goes through the fork chain like
+	// every other mode's puts (Python's _suppress_interrupt exit put runs
+	// through TranscriptForks.put too).
+	if _, err := s.forks.putCheckpoint(s.flushCtx, s.saver, parentCfg, finalCp, s.flushMd, nil); err != nil {
 		return err
 	}
-
-	return nil
+	// #10097: under exit durability this IS the put (Python gates
+	// mark_transcripts_put on do_checkpoint, which fires only here), so the
+	// after_put hook fires now.
+	return markTranscriptsPut(s.flushRS, finalCp)
 }

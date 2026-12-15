@@ -37,6 +37,16 @@ func (e PIIDetectionError) Error() string {
 	return fmt.Sprintf("Detected %d instance(s) of %s in text content", len(e.Matches), e.PIIType)
 }
 
+// IsModelRetryable reports false (langchain PR #41580): a blocked result is
+// not a failed call, so retrying it does not help — Python made
+// PIIDetectionError a ModelError with `is_retryable = False`. The value
+// receiver (PIIDetectionError is raised as a value by
+// ApplyRedactionStrategy) makes both the value and pointer forms satisfy the
+// IsModelRetryable() bool shape DefaultRetryOn matches with errors.As, so
+// ModelRetryMiddleware/ToolRetryMiddleware stop retrying a PII block and a
+// fallback middleware listed before PIIMiddleware sees the raise.
+func (e PIIDetectionError) IsModelRetryable() bool { return false }
+
 type Detector func(string) []PIIMatch
 
 var BuiltinDetectors = map[string]Detector{

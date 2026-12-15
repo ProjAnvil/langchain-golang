@@ -32,7 +32,9 @@
 // transformations such as PII redaction of streaming deltas). It depends on
 // langgraph stream modes this port does not expose; the equivalent streaming
 // PII redaction is delivered instead via the WrapModelStreamHook delta-layer
-// middleware (see langchain/agents/middleware).
+// middleware and, since langchain PR #41580, PIIMiddleware's WrapModelCall /
+// WrapToolCall hooks, which redact before anything is written or streamed
+// (see langchain/agents/middleware).
 //
 // See create_agent.go for detailed scope notes (interrupts, the jump_to
 // convention, before/after-agent wiring, structured-output best-effort

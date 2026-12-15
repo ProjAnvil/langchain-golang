@@ -2,10 +2,13 @@ package language
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"strconv"
+	"strings"
 
 	"github.com/projanvil/langchain-golang/core/callbacks"
+	"github.com/projanvil/langchain-golang/core/lcerrors"
 	"github.com/projanvil/langchain-golang/core/messages"
 	"github.com/projanvil/langchain-golang/core/runnables"
 	"github.com/projanvil/langchain-golang/core/streamevents"
@@ -17,6 +20,13 @@ import (
 // projection directly. Models that only emit legacy message chunks are bridged
 // into the v3 content-block protocol so callers still observe typed text,
 // reasoning, tool-call, and output projections.
+//
+// When the model implements FinishSignalChecker and RequiresFinishSignal
+// reports true, the projection fails with an IncompleteStreamError when the
+// stream ends without a finish signal (Python #42321): a native
+// message-finish event without finish fields, a native producer that stops
+// without a message-finish event, or a chunk-only stream whose chunks carried
+// no finish field. Consumers see the partial content, then the error.
 func StreamEvents(
 	ctx context.Context,
 	model ChatModel,
@@ -24,7 +34,15 @@ func StreamEvents(
 	opts ...runnables.Option,
 ) (*streamevents.ChatModelStream, error) {
 	projection := streamevents.NewChatModelStream()
-	collector := &protocolCollector{stream: projection}
+	// The finish-signal check consults the optional FinishSignalChecker
+	// capability (#42321): core's default stays off (Python bool(None)),
+	// matching the central/default-off split — only models that opt in via
+	// RequiresFinishSignal are checked.
+	checker, _ := model.(FinishSignalChecker)
+	collector := &protocolCollector{
+		stream:               projection,
+		requiresFinishSignal: checker != nil && checker.RequiresFinishSignal(),
+	}
 
 	cfg := runnables.NewConfig(opts...)
 	manager := callbacks.NewManager(collector)
@@ -51,13 +69,100 @@ func StreamEvents(
 		}
 		bridge.Push(chunk)
 	}
+	if err := raiseIfStreamIncomplete(model, collector, bridge, projection); err != nil {
+		return projection, err
+	}
 	bridge.Finish()
 	return projection, nil
+}
+
+// raiseIfStreamIncomplete ports Python's finish-signal raise sites
+// (chat_models.py:618-651, #42321) onto StreamEvents' two event sources:
+//
+//   - a native message-finish event without finish fields
+//     (_raise_if_finish_event_incomplete): the collector recorded it when the
+//     event arrived — Python raises instead of dispatching the event;
+//   - a native producer that stopped without any message-finish event (the
+//     _stream_events StopIteration branch, chat_models.py:1235-1249): when a
+//     finish signal is required the run fails instead of closing the
+//     lifecycle; without the requirement Python dispatches a synthetic
+//     message-finish here so on_llm_end still observes the assembled
+//     message — the projection assembles it from the events seen, with no
+//     finish fields (a truly empty stream remains an error for parity with
+//     stream(), which the collector's seen gate keeps off this path);
+//   - a chunk-only stream whose chunks carried no finish signal
+//     (_raise_if_stream_incomplete): the error carries the merged partial
+//     message (Python merge_chat_generation_chunks), so consumers see the
+//     partial reply, then the error. A truly empty stream keeps the existing
+//     behavior (Python: `if not chunks` early return).
+func raiseIfStreamIncomplete(
+	model ChatModel,
+	collector *protocolCollector,
+	bridge *chunkProtocolBridge,
+	projection *streamevents.ChatModelStream,
+) error {
+	if collector.finishEventIncomplete {
+		return failIncompleteStream(model, projection, nil)
+	}
+	if collector.seen && !projection.Done() {
+		// Native producer stopped without a terminal message-finish (the
+		// _stream_events StopIteration branch, chat_models.py:1235-1249).
+		if collector.requiresFinishSignal {
+			return failIncompleteStream(model, projection, nil)
+		}
+		// Native event producers may omit the terminal message-finish.
+		// Close the lifecycle here so on_llm_end still observes the
+		// assembled message: the projection assembles it from the events
+		// already dispatched, and the synthetic event itself carries no
+		// finish fields — exactly Python's
+		// stream.dispatch(MessageFinishData(event="message-finish")).
+		projection.Dispatch(streamevents.Event{Event: streamevents.EventMessageFinish})
+		return nil
+	}
+	if collector.requiresFinishSignal && !collector.seen &&
+		bridge.pushedChunks > 0 && !bridge.finishSignalSeen {
+		partial := bridge.assembledOutput()
+		return failIncompleteStream(model, projection, &partial)
+	}
+	return nil
+}
+
+// failIncompleteStream fails the projection with the per-model
+// IncompleteStreamError and returns it.
+func failIncompleteStream(
+	model ChatModel,
+	projection *streamevents.ChatModelStream,
+	raw *messages.Message,
+) error {
+	err := lcerrors.NewIncompleteStreamError(modelTypeName(model), raw)
+	projection.Fail(err)
+	return err
+}
+
+// modelTypeName extracts the model's bare Go type name — the stand-in for
+// Python's type(self).__name__ in the per-model error text
+// (_incomplete_stream_error, chat_models.py:638-645).
+func modelTypeName(model ChatModel) string {
+	name := fmt.Sprintf("%T", model)
+	name = strings.TrimPrefix(name, "*")
+	if idx := strings.LastIndexByte(name, '.'); idx >= 0 {
+		name = name[idx+1:]
+	}
+	return name
 }
 
 type protocolCollector struct {
 	stream *streamevents.ChatModelStream
 	seen   bool
+	// requiresFinishSignal mirrors Python's gate on the message-finish check
+	// (_raise_if_finish_event_incomplete, chat_models.py:818-820, #42321).
+	requiresFinishSignal bool
+	// finishEventIncomplete records that a native message-finish event
+	// arrived without any finish field. Python raises before dispatching the
+	// event, so the collector skips the dispatch and StreamEvents fails the
+	// projection once the underlying stream drains (first-party adapters
+	// raise at their own stream ends before this backstop is consulted).
+	finishEventIncomplete bool
 }
 
 func (h *protocolCollector) HandleEvent(_ context.Context, event callbacks.Event) error {
@@ -69,6 +174,12 @@ func (h *protocolCollector) HandleEvent(_ context.Context, event callbacks.Event
 		return nil
 	}
 	h.seen = true
+	if protocolEvent.Event == streamevents.EventMessageFinish &&
+		h.requiresFinishSignal &&
+		!streamevents.HasFinishSignal(protocolEvent.Output.ResponseMetadata) {
+		h.finishEventIncomplete = true
+		return nil
+	}
 	h.stream.Dispatch(protocolEvent)
 	return nil
 }
@@ -102,6 +213,14 @@ type chunkProtocolBridge struct {
 	// provider's finish fields through the bridge, with core's corrections
 	// applied when ChatModelStream.finish assembles the message.
 	finishMetadata map[string]any
+	// pushedChunks counts the chunks folded into the bridge state: Python's
+	// _raise_if_stream_incomplete skips the finish-signal check when no chunk
+	// arrived (chat_models.py:623-625, #42321).
+	pushedChunks int
+	// finishSignalSeen records whether any pushed chunk carried a finish
+	// signal (finish_reason / normalized_finish_reason / finish_state,
+	// streamevents.HasFinishSignal).
+	finishSignalSeen bool
 }
 
 func newChunkProtocolBridge(
@@ -121,6 +240,10 @@ func newChunkProtocolBridge(
 func (b *chunkProtocolBridge) Push(chunk messages.Message) {
 	if b.collector.seen {
 		return
+	}
+	b.pushedChunks++
+	if !b.finishSignalSeen && streamevents.HasFinishSignal(chunk.ResponseMetadata) {
+		b.finishSignalSeen = true
 	}
 	if len(chunk.ResponseMetadata) > 0 {
 		if b.finishMetadata == nil {
@@ -192,15 +315,24 @@ func (b *chunkProtocolBridge) Finish() {
 			},
 		})
 	}
+	b.stream.Dispatch(streamevents.Event{
+		Event:  streamevents.EventMessageFinish,
+		Output: b.assembledOutput(),
+	})
+}
+
+// assembledOutput builds the aggregated partial message from the bridge state
+// (Python merge_chat_generation_chunks): content concatenates, usage sums,
+// kwargs/metadata merge, and the id is the first chunk id seen. The same
+// construction feeds the synthetic message-finish output and the
+// IncompleteStreamError's RawMessage (#42321).
+func (b *chunkProtocolBridge) assembledOutput() messages.Message {
 	output := messages.AI(b.text)
 	output.ResponseMetadata = b.finishMetadata
 	output.UsageMetadata = b.usage
 	output.AdditionalKwargs = b.additionalKwargs
 	output.ID = b.messageID
-	b.stream.Dispatch(streamevents.Event{
-		Event:  streamevents.EventMessageFinish,
-		Output: output,
-	})
+	return output
 }
 
 func (b *chunkProtocolBridge) ensureStarted() {

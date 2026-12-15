@@ -46,15 +46,27 @@ var reservedWriteIdx = map[string]int{
 // MemorySaver is an in-memory Saver, the Go equivalent of Python's
 // `InMemorySaver`: full versioned history per thread, lost when the process
 // exits. The zero value is ready to use. It is safe for concurrent use.
+//
+// It is the only in-repo saver implementing the transcript API (Python
+// #10089: InMemorySaver is likewise the only saver that stores transcripts).
 type MemorySaver struct {
 	mu sync.Mutex
 	// threads maps thread ID -> checkpoint namespace -> checkpoint ID -> stored.
 	threads map[string]map[string]map[string]stored
+	// Transcript storage (beta, #10089): keyed by (thread, ns, transcript id).
+	// A nil *transcriptFork value is a transcript created without a parent;
+	// presence in the map means the transcript is stored.
+	transcripts       map[transcriptKey]*transcriptFork
+	transcriptEntries map[transcriptKey]map[int]entryStored
 }
 
 // NewMemorySaver constructs an empty MemorySaver.
 func NewMemorySaver() *MemorySaver {
-	return &MemorySaver{threads: map[string]map[string]map[string]stored{}}
+	return &MemorySaver{
+		threads:           map[string]map[string]map[string]stored{},
+		transcripts:       map[transcriptKey]*transcriptFork{},
+		transcriptEntries: map[transcriptKey]map[int]entryStored{},
+	}
 }
 
 // GetTuple implements Saver.
@@ -108,6 +120,12 @@ func (s *MemorySaver) Put(ctx context.Context, cfg Config, cp Checkpoint, md Met
 	if s.threads == nil {
 		s.threads = map[string]map[string]map[string]stored{}
 	}
+	if s.transcripts == nil {
+		s.transcripts = map[transcriptKey]*transcriptFork{}
+	}
+	if s.transcriptEntries == nil {
+		s.transcriptEntries = map[transcriptKey]map[int]entryStored{}
+	}
 	ns := s.threads[cfg.ThreadID]
 	if ns == nil {
 		ns = map[string]map[string]stored{}
@@ -131,6 +149,14 @@ func (s *MemorySaver) Put(ctx context.Context, cfg Config, cp Checkpoint, md Met
 		c := cfg
 		parent = &c
 	}
+	// Transcript writes (#10089/#10097): validate each TranscriptWrite, store
+	// its entries, and replace it with its pointer in the stored channel
+	// values. A rejected put stores nothing.
+	values, commitTranscripts, err := s.putTranscripts(cfg, cp.ID, storedCp.ChannelValues, storedCp.ChannelVersions)
+	if err != nil {
+		return Config{}, err
+	}
+	storedCp.ChannelValues = values
 	// A re-put of an existing checkpoint ID replaces the checkpoint blob but
 	// keeps the checkpoint's pending writes: writes are keyed by (checkpoint,
 	// task, idx) independently of the blob, exactly as in Python's
@@ -138,6 +164,11 @@ func (s *MemorySaver) Put(ctx context.Context, cfg Config, cp Checkpoint, md Met
 	// dict). The executor relies on this for #9235's repair — re-putting a
 	// checkpoint with forced delta snapshots after one of its delta writes
 	// failed must not drop the writes that did land.
+	//
+	// The transcript entries commit here too, once the rest of the checkpoint
+	// is stored — Python's commit_transcripts() runs at the same point
+	// (memory/__init__.py: put calls it before updating blobs/storage).
+	commitTranscripts()
 	if prev, exists := byID[cp.ID]; exists {
 		prev.cp = storedCp
 		prev.md = copyMetadata(md)
@@ -198,6 +229,12 @@ func (s *MemorySaver) DeleteThread(ctx context.Context, threadID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.threads, threadID)
+	for tk := range s.transcripts {
+		if tk.threadID == threadID {
+			delete(s.transcripts, tk)
+			delete(s.transcriptEntries, tk)
+		}
+	}
 	return nil
 }
 
@@ -271,6 +308,28 @@ func (s *MemorySaver) CopyThread(ctx context.Context, srcThreadID, dstThreadID s
 				copied.writeSlots = maps.Clone(st.writeSlots)
 			}
 			dstNS[id] = copied
+		}
+	}
+	// Transcript storage rides along: Python's copy_thread copies
+	// self.transcripts / self.transcript_entries with the checkpoints
+	// (memory/__init__.py), so a copied thread's pointers keep resolving.
+	for tk, fork := range s.transcripts {
+		if tk.threadID != srcThreadID {
+			continue
+		}
+		ck := transcriptKey{dstThreadID, tk.checkpointNS, tk.transcriptID}
+		if fork != nil {
+			f := *fork
+			s.transcripts[ck] = &f
+		} else {
+			s.transcripts[ck] = nil
+		}
+		if entries := s.transcriptEntries[tk]; entries != nil {
+			copiedEntries := make(map[int]entryStored, len(entries))
+			for seq, e := range entries {
+				copiedEntries[seq] = e
+			}
+			s.transcriptEntries[ck] = copiedEntries
 		}
 	}
 	return nil

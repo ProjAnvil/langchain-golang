@@ -9,13 +9,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/projanvil/langchain-golang/core/messages"
 	"github.com/projanvil/langchain-golang/langgraph/channels"
 	"github.com/projanvil/langchain-golang/langgraph/checkpoint"
 )
 
 func TestCheckpointSinkSyncPutCheckpoint(t *testing.T) {
 	saver := checkpoint.NewMemorySaver()
-	sink := newCheckpointSink(saver, DurabilitySync, t.Context(), nil)
+	sink := newCheckpointSink(saver, DurabilitySync, t.Context(), nil, nil)
 
 	cp := checkpoint.Checkpoint{
 		V:             1,
@@ -49,7 +50,7 @@ func TestCheckpointSinkSyncPutWrites(t *testing.T) {
 		V: 1, ID: "cp-1", TS: time.Now(),
 	}, checkpoint.Metadata{Source: "input", Step: -1}, nil)
 
-	sink := newCheckpointSink(saver, DurabilitySync, t.Context(), nil)
+	sink := newCheckpointSink(saver, DurabilitySync, t.Context(), nil, nil)
 
 	writes := []checkpoint.Write{{Channel: "msg", Value: "hello"}}
 	err := sink.putWrites(t.Context(), checkpoint.Config{ThreadID: "t1", CheckpointID: "cp-1"}, writes, "task-1", "", false)
@@ -72,7 +73,7 @@ func TestCheckpointSinkAsyncOrdering(t *testing.T) {
 		V: 1, ID: "cp-1", TS: time.Now(),
 	}, checkpoint.Metadata{Source: "input", Step: -1}, nil)
 
-	sink := newCheckpointSink(saver, DurabilityAsync, t.Context(), nil)
+	sink := newCheckpointSink(saver, DurabilityAsync, t.Context(), nil, nil)
 
 	// Submit 3 PutWrites + 1 PutCheckpoint
 	for i := range 3 {
@@ -111,7 +112,7 @@ func TestCheckpointSinkAsyncPanicRecovery(t *testing.T) {
 	callCount := 0
 	panicky := &panickySaver{Saver: saver, panicOnPutCount: 1, callCount: &callCount}
 
-	sink := newCheckpointSink(panicky, DurabilityAsync, t.Context(), nil)
+	sink := newCheckpointSink(panicky, DurabilityAsync, t.Context(), nil, nil)
 
 	// Submit a Put that will panic: the worker records the panic as its
 	// error (#9235) and STOPS — nothing later in the run is saved past the
@@ -162,7 +163,7 @@ func TestCheckpointSinkAsyncNoLeak(t *testing.T) {
 	}, checkpoint.Metadata{Source: "input", Step: -1}, nil)
 
 	for i := range 5 {
-		sink := newCheckpointSink(saver, DurabilityAsync, t.Context(), nil)
+		sink := newCheckpointSink(saver, DurabilityAsync, t.Context(), nil, nil)
 		sink.putWrites(t.Context(), checkpoint.Config{ThreadID: "t1", CheckpointID: "cp-1"},
 			[]checkpoint.Write{{Channel: "ch", Value: i}}, "task", "", false)
 		sink.flush()
@@ -212,7 +213,7 @@ func TestCloneAnyShallow(t *testing.T) {
 
 func TestSinkRequestExecuteUnknownKind(t *testing.T) {
 	req := sinkRequest{kind: sinkRequestKind(99)}
-	if err := req.execute(checkpoint.NewMemorySaver(), t.Context()); err == nil {
+	if err := req.execute(checkpoint.NewMemorySaver(), newTranscriptForks(nil), t.Context()); err == nil {
 		t.Fatal("execute() error = nil, want an unknown-kind error")
 	}
 }
@@ -238,7 +239,7 @@ func TestCheckpointSinkAsyncRequestsAfterFlush(t *testing.T) {
 	// After flush the worker has exited: further requests must return
 	// immediately via the workerDone guard instead of blocking on writeCh.
 	saver := checkpoint.NewMemorySaver()
-	sink := newCheckpointSink(saver, DurabilityAsync, t.Context(), nil)
+	sink := newCheckpointSink(saver, DurabilityAsync, t.Context(), nil, nil)
 	if err := sink.flush(); err != nil {
 		t.Fatalf("flush() error = %v", err)
 	}
@@ -253,7 +254,7 @@ func TestCheckpointSinkAsyncRequestsAfterFlush(t *testing.T) {
 }
 
 func TestCheckpointSinkAsyncWorkerErrorSurfacesAtFlush(t *testing.T) {
-	sink := newCheckpointSink(&putErrSaver{Saver: checkpoint.NewMemorySaver()}, DurabilityAsync, t.Context(), nil)
+	sink := newCheckpointSink(&putErrSaver{Saver: checkpoint.NewMemorySaver()}, DurabilityAsync, t.Context(), nil, nil)
 	if _, err := sink.putCheckpoint(t.Context(), checkpoint.Config{ThreadID: "t"},
 		checkpoint.Checkpoint{V: 1, ID: "cp", TS: time.Now()}, checkpoint.Metadata{}, nil, nil); err != nil {
 		t.Fatalf("putCheckpoint() error = %v, want nil (async defers errors to flush)", err)
@@ -277,7 +278,7 @@ func newExitSinkWithState(t *testing.T, saver checkpoint.Saver) *checkpointSink 
 	}}}); err != nil {
 		t.Fatalf("applyWrites() error = %v", err)
 	}
-	sink := newCheckpointSink(saver, DurabilityExit, t.Context(), nil)
+	sink := newCheckpointSink(saver, DurabilityExit, t.Context(), nil, nil)
 	sink.setFlushContext(t.Context(), Options{ThreadID: "t"}, rs,
 		checkpoint.Config{ThreadID: "t", CheckpointID: "final"}, checkpoint.Metadata{Source: "loop", Step: 0})
 	sink.accumulateExitWrites([]checkpoint.Write{{Channel: "x", Value: 1}}, "task-1", "")
@@ -364,4 +365,135 @@ func TestFlushExitSaverErrors(t *testing.T) {
 			t.Fatalf("flushExit() error = %v, want %v", err, errSaverBoom)
 		}
 	})
+}
+
+// TestCheckpointSinkPutCheckpointError pins the #10139 accessor: an async
+// sink reports nothing while the worker is alive, and reports the FIRST
+// failed save's error once the worker has stopped — the error the invoke
+// loop raises before dispatching another superstep (the Go analogue of
+// Python's recorded _put_checkpoint_error raised at the top of tick,
+// 067c03a12). Sync and exit sinks have no background put to poll and never
+// report here.
+func TestCheckpointSinkPutCheckpointError(t *testing.T) {
+	t.Run("async reports the first failed save once the worker stopped", func(t *testing.T) {
+		sink := newCheckpointSink(&putErrSaver{Saver: checkpoint.NewMemorySaver()}, DurabilityAsync, t.Context(), nil, nil)
+		if err := sink.putCheckpointError(); err != nil {
+			t.Fatalf("putCheckpointError() before any save = %v, want nil", err)
+		}
+		if _, err := sink.putCheckpoint(t.Context(), checkpoint.Config{ThreadID: "t1"}, checkpoint.Checkpoint{
+			V: 1, ID: "cp-1", TS: time.Now(),
+		}, checkpoint.Metadata{Source: "loop", Step: 0}, nil, nil); err != nil {
+			t.Fatalf("putCheckpoint() enqueue error = %v, want nil (the failure is still in flight)", err)
+		}
+		<-sink.workerDone
+		if err := sink.putCheckpointError(); !errors.Is(err, errSaverBoom) {
+			t.Fatalf("putCheckpointError() after the worker died = %v, want %v", err, errSaverBoom)
+		}
+	})
+	t.Run("sync never reports", func(t *testing.T) {
+		sink := newCheckpointSink(&putErrSaver{Saver: checkpoint.NewMemorySaver()}, DurabilitySync, t.Context(), nil, nil)
+		if _, err := sink.putCheckpoint(t.Context(), checkpoint.Config{ThreadID: "t1"}, checkpoint.Checkpoint{
+			V: 1, ID: "cp-1", TS: time.Now(),
+		}, checkpoint.Metadata{Source: "loop", Step: 0}, nil, nil); err == nil {
+			t.Fatal("putCheckpoint() = nil, want the inline sync save error")
+		}
+		if err := sink.putCheckpointError(); err != nil {
+			t.Fatalf("putCheckpointError() = %v, want nil (sync failures surface inline at the save site)", err)
+		}
+	})
+	t.Run("exit never reports", func(t *testing.T) {
+		sink := newCheckpointSink(&putErrSaver{Saver: checkpoint.NewMemorySaver()}, DurabilityExit, t.Context(), nil, nil)
+		if _, err := sink.putCheckpoint(t.Context(), checkpoint.Config{ThreadID: "t1"}, checkpoint.Checkpoint{
+			V: 1, ID: "cp-1", TS: time.Now(),
+		}, checkpoint.Metadata{Source: "loop", Step: 0}, nil, nil); err != nil {
+			t.Fatalf("putCheckpoint() error = %v, want nil (exit defers to the flush)", err)
+		}
+		if err := sink.putCheckpointError(); err != nil {
+			t.Fatalf("putCheckpointError() = %v, want nil (exit failures surface at the flush)", err)
+		}
+	})
+}
+
+// TestPutPauseCheckpointExitMarksTranscriptsPut pins the #10097 invariant
+// claimed at the sync/async call site (graph.go saveCheckpoint): under exit
+// durability the transcript after_put hook fires at the actual put sites —
+// flushExit AND putPauseCheckpointExit. A pause checkpoint carrying a
+// transcript write must mark the channel's entries stored (Python's
+// mark_transcripts_put / after_put): the channel's next checkpoint write
+// appends only the entries past the pause head instead of re-sending the
+// whole list, exactly like a flushExit put.
+func TestPutPauseCheckpointExitMarksTranscriptsPut(t *testing.T) {
+	saver := checkpoint.NewMemorySaver()
+	msgs := []messages.Message{
+		{Role: messages.RoleHuman, Content: "hi", ID: "h1"},
+		{Role: messages.RoleAI, Content: "reply", ID: "a1"},
+	}
+	ch := channels.NewTranscriptChannel()
+	if _, err := ch.Update([]any{msgs}); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	w, ok := ch.Checkpoint()
+	if !ok {
+		t.Fatal("checkpoint missing after the first write")
+	}
+	write := w.(checkpoint.TranscriptWrite)
+	if write.Head != 2 {
+		t.Fatalf("pause checkpoint head = %d, want 2", write.Head)
+	}
+	rs := newRunState(map[string]channels.Channel{"messages": channels.NewTranscriptChannel()})
+	rs.channels["messages"] = ch
+	sink := newCheckpointSink(saver, DurabilityExit, t.Context(), nil, rs)
+
+	resultCfg, err := sink.putPauseCheckpointExit(t.Context(),
+		checkpoint.Config{ThreadID: "t"}, checkpoint.Checkpoint{
+			V:               1,
+			ID:              "cp-pause",
+			TS:              time.Now(),
+			ChannelValues:   map[string]any{"messages": w},
+			ChannelVersions: map[string]int64{"messages": 2},
+		}, checkpoint.Metadata{Source: "loop", Step: 1}, nil, nil)
+	if err != nil {
+		t.Fatalf("putPauseCheckpointExit: %v", err)
+	}
+	if resultCfg.CheckpointID != "cp-pause" {
+		t.Fatalf("result checkpoint ID = %q, want cp-pause", resultCfg.CheckpointID)
+	}
+
+	// The hook advanced the channel's stored head: appending now writes a
+	// checkpoint whose transcript write carries only the new entry past
+	// base 2 (without the mark it would re-send every entry from base 0).
+	if _, err := ch.Update([]any{[]messages.Message{
+		{Role: messages.RoleAI, Content: "next", ID: "a2"},
+	}}); err != nil {
+		t.Fatalf("Update after the pause put: %v", err)
+	}
+	w2, ok := ch.Checkpoint()
+	if !ok {
+		t.Fatal("checkpoint missing after the append")
+	}
+	appendWrite := w2.(checkpoint.TranscriptWrite)
+	if appendWrite.Base != 2 || len(appendWrite.Entries) != 1 || appendWrite.Entries[0].MessageID != "a2" {
+		t.Fatalf(
+			"post-put write = base %d entries %+v, want base 2 carrying only a2 (transcripts marked at the pause put)",
+			appendWrite.Base, appendWrite.Entries)
+	}
+	if appendWrite.TranscriptID != write.TranscriptID {
+		t.Fatalf("post-put write forked to %q, want the pause transcript %q",
+			appendWrite.TranscriptID, write.TranscriptID)
+	}
+
+	// The stored checkpoint reads back with the transcript pointer the
+	// channel now counts as stored.
+	tup, err := saver.GetTuple(t.Context(), checkpoint.Config{ThreadID: "t"})
+	if err != nil || tup == nil {
+		t.Fatalf("pause checkpoint not persisted: tup = %v, err = %v", tup, err)
+	}
+	ref, ok := checkpoint.AsTranscriptRef(tup.Checkpoint.ChannelValues["messages"])
+	if !ok || ref.TranscriptID != write.TranscriptID || ref.Head != 2 {
+		t.Fatalf("stored value = %#v, want the transcript pointer of %q through 2", tup.Checkpoint.ChannelValues["messages"], write.TranscriptID)
+	}
+	// The suppressed flush still succeeds (the pause state is definitive).
+	if err := sink.flush(); err != nil {
+		t.Fatalf("flush after the pause: %v", err)
+	}
 }

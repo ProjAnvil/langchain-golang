@@ -4,6 +4,36 @@ All notable changes to this project. Format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-16
+
+Upstream parity wave: Python langchain 1.5.2→1.7.0 / langchain-core 1.9.1→1.9.5 / langchain-openai 1.8.7→1.8.10 / langchain-anthropic 1.9.0→1.9.1, langgraph 1.2.25→1.3.3, and the models.dev profile refresh.
+
+### Added
+
+- langchain/agents/middleware: the client-side tool search suite (#42055, #42056, #42057, #42208, #42213, #42248) — `ToolSearchMiddleware` in all four loading modes (`bind` hides the catalog and re-appends found tools in found order behind a `tool_search` tool; `dispatch` keeps a fixed tool list and rewrites model responses/history around a `call_tool(name, arguments)` tool with per-message `langchain_tool_search_dispatched` replay metadata and `ls_dispatched_via` trace marking; `native` defers catalog tools and injects the provider's server-side search spec with an overridable `PrepareRequest` kill-switch; search-only hides without loading), driven by `ToolRetriever` implementations `BM25ToolRetriever` (Okapi BM25, exact-name-first ranking, one index per tool set) and `EmbeddingToolRetriever` (content-hashed ids, score threshold, external-store fetch widening). `searchable_tools` accepts static names/tools or a per-state callable that defines the whole catalog (per-user tools). Loaded tools ride the `tool_search_loaded` keep-first state field, rebuilt from history artifacts so copied threads keep them. `NewDeferredTool` now merges `defer_loading` into existing extras and `DeferredTool` exposes `Extras()`.
+- core/lcerrors, core/streamevents, partners/openai, partners/anthropic: the finish-signal system (#42321, #42351, #42365, #42364) — `IncompleteStreamError` (retryable `ModelError` carrying the partial message), `HasFinishSignal` over the three finish fields, `WithRequireFinishSignal` tri-state on both partners, and `language.FinishSignalChecker` for third-party models. Defaults ON only against OpenAI's / Anthropic's own API endpoints (custom base URLs, custom clients, and Azure opt out); a truncated stream raises with the partial reply preserved, a `message_delta` stop reason or `response.completed` counts as the signal, and OpenAI-compatible servers are untouched.
+- partners/openai/middleware: `OpenAIPromptCachingMiddleware` (#42415) — injects a caller-supplied `prompt_cache_key` (callable, str|None semantics) into every model call whose resolved endpoint is `api.openai.com` or `gateway.smith.langchain.com`, honoring explicit keys in model settings/extra; `WithPromptCacheKey` and the `ModelSettings` binder land on the ChatModel, and the fallback sanitizer strips the key for models that don't support it (#42349 companion).
+- langchain/agents/middleware: `ModelFallbackMiddleware` gains `fallback_on` (#42349) — an error-type list or predicate filtering every attempt; non-matching errors propagate by identity and control-flow errors always pass.
+- langgraph/channels, langgraph/graph: `TranscriptChannel` (#10089, #10097, #10106, #10109) — an append-only messages channel whose checkpoint holds a `(transcript_id, head)` pointer and stores each message once; edits/removes fork at the first difference, unchanged writes bump the version without storing, `after_put` marks entries at the checkpoint-version seam, and concurrent appends to one thread both finish by forking the loser onto a fresh chain (the in-memory saver implements transcript storage; other savers report not-supported). Beta, unexported from the default registries, mirroring Python.
+- langgraph/graph: run-id-derived input message ids (#9991) — `InputMessageID(runID, key, index)` is the documented uuid5 contract, applied to id-less graph input on root runs only, with a saved-id veto that falls back to a random id (with a warning) when a derived id collides with the thread's history.
+- core/runnables, core/language, partners: v2 `on_*_error` events carry the run's input (#41820) — every `chat_model_error` / `chain_error` / `llm_error` emission site (all four partners included) threads the start input into the error payload.
+- core/tracers: cancelled chat-model runs classify as `cancelled` (#42294, #42312) — `RunStatusFromError` recognizes `context.Canceled` and cancel-cause `ExpectedCancellation` (deadline-shaped timeouts stay `error`, Python's `TimeoutError` posture); the openai Chat Completions stream's ctx-error early return now ends the run with an error event instead of dropping it, and error events carry the failing run's input. A native event producer that stops without `message-finish` dispatches a synthetic finish (assembled message, no finish fields) when no signal is required — Python's fallback for quiet producers.
+- modelprofiles: `langchain-profiles refresh` reads effort entries from models.dev `reasoning_options` (#42476), warns when a default has no levels, and supports `[custom_models."<model>"]` tables (models models.dev doesn't list; orphaned overrides are skipped with a warning). The bundled profiles regenerate from the Python pin: `gpt-6.3-astra` (+healthcare) and the healthcare variants arrive with effort levels, `gpt-6.1-sol` gains levels + `medium` default, `claude-haiku-5-5` gains levels from models.dev, and the retired `gpt-5*` / `o3*` / `gpt-3.5-turbo` entries drop (#42467-era refreshes, #42473).
+
+### Changed
+
+- partners/openai: Responses API function tools send `strict: false` when strict is unset (#42311) — OpenAI's implicit strict mode no longer turns optional parameters required; explicit strict (both dict shapes) passes through verbatim and built-in tools are untouched.
+- partners/mcp: adapter-built clients carry a 300s default request timeout (#42249) — a stalled `list_tools` or tool call is cut off and reaches the model as a classified, sanitized failure ToolMessage (`timed out`, `refused access (HTTP 401/403)`, `failed with JSON-RPC error <code>`, `failed with <Type>`) that never embeds raw error text; the client stays usable for the next call. URL-elicitation and configuration errors still raise.
+- langchain/agents: a `jump_to="tools"` with nothing pending is a no-op (#41023) — the jump falls through to the default routing at all five consumption sites, so an always-jump middleware over a final answer ends the run instead of ping-ponging to the recursion limit, and stale `structured_response` state no longer ends a later turn.
+- langchain/agents/middleware: `PIIMiddleware` redacts before anything streams or persists (#41580) — `apply_to_output` runs the model under the internal-call marker and redacts the response, `apply_to_tool_results` redacts results before the tools node writes them, and `PIIDetectionError` is now a non-retryable model error (model/tool retry stop on a block; `ToolRetryMiddleware` also stops retrying decline sentinels). With `apply_to_output`, model tokens no longer stream (the reply arrives whole), matching the documented upstream trade-off.
+- langgraph/graph: a nested run without a checkpointer (or with exit durability) no longer stops at its own drain boundary (#10088) — it finishes and the parent drains at its own boundary, so a resume never re-runs finished subgraph steps; within one superstep interrupts now beat a concurrent drain, and real errors beat both.
+- langgraph/graph: a failed async checkpoint save stops the run before the next superstep's nodes execute (#10139) — the recorded worker error is raised at the top of the loop instead of surfacing at the next save.
+
+### Fixed
+
+- core/streamevents: `HasFinishSignal` applies full Python truthiness — zero numbers and empty containers do not count as a finish signal.
+- modelprofiles: per-provider bundles match the regenerated top-level registry.
+
 ## [0.16.2] - 2026-12-10
 
 Cold-instance resume hardening (issue #3).
@@ -451,7 +481,11 @@ Initial public parity line: agents, graphs, checkpoint savers, partners (openai/
 ## [0.5.x] - 2026-08
 Early development line preceding the parity baseline.
 
-[Unreleased]: https://github.com/ProjAnvil/langchain-golang/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/ProjAnvil/langchain-golang/compare/v0.17.0...HEAD
+[0.17.0]: https://github.com/ProjAnvil/langchain-golang/compare/v0.16.2...v0.17.0
+[0.16.2]: https://github.com/ProjAnvil/langchain-golang/compare/v0.16.1...v0.16.2
+[0.16.1]: https://github.com/ProjAnvil/langchain-golang/compare/v0.16.0...v0.16.1
+[0.16.0]: https://github.com/ProjAnvil/langchain-golang/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/ProjAnvil/langchain-golang/compare/v0.14.4...v0.15.0
 [0.12.1]: https://github.com/ProjAnvil/langchain-golang/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/ProjAnvil/langchain-golang/compare/v0.11.1...v0.12.0

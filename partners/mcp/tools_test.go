@@ -127,8 +127,9 @@ func TestMappingIsError(t *testing.T) {
 	}
 }
 
-// TestMappingTransportFailureRaised: a dead connection raises instead of
-// producing a tool result (a model cannot act on a dropped connection).
+// TestMappingTransportFailureRaised: a dead connection is classified into a
+// model-readable transport failure — the failure's type is named, never the
+// raw error text (#42249; before that posture transport failures raised).
 // Uses a streamable-HTTP endpoint whose server goes away mid-connection —
 // an in-process "closed" client still routes to the still-alive server, so
 // it cannot produce a transport failure.
@@ -153,7 +154,14 @@ func TestMappingTransportFailureRaised(t *testing.T) {
 	}
 	_, err = tools[i].Invoke(t.Context(), map[string]any{"text": "x"})
 	if err == nil {
-		t.Fatal("Invoke() on a dead connection must raise")
+		t.Fatal("Invoke() on a dead connection must fail")
+	}
+	var failure *callFailure
+	if !errors.As(err, &failure) {
+		t.Fatalf("transport failure must be classified, got %T (%v)", err, err)
+	}
+	if !strings.Contains(err.Error(), "The server may be unavailable; retry or continue without it.") {
+		t.Fatalf("transport failure text = %q", err.Error())
 	}
 	if _, ok := errors.AsType[*ToolError](err); ok {
 		t.Fatalf("transport failure must not map to ToolError, got %v", err)
@@ -398,7 +406,7 @@ func TestInvokeContextCanceled(t *testing.T) {
 	}
 	defer group.Close()
 
-	tool, err := newTool(group.members["slow"], "slow", mcp.NewTool("stall"), true)
+	tool, err := newTool(group.members["slow"], "slow", mcp.NewTool("stall"), true, 0)
 	if err != nil {
 		t.Fatalf("newTool() error = %v", err)
 	}

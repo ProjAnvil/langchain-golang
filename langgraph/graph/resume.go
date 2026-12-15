@@ -244,6 +244,11 @@ func (g *CompiledGraph) resumeFromTuple(ctx context.Context, rs *runState, tup *
 	// per-channel cadence (S3). Cloned so rs.deltaCounters is independent of
 	// the (shared) loaded metadata map.
 	rs.deltaCounters = maps.Clone(tup.Metadata.CountersSinceDeltaSnapshot)
+	// Restore transcript channels from the stored pointers (#10097): a
+	// resumed run appends to the transcript its checkpoint points at.
+	if err := g.hydrateTranscriptChannels(ctx, tup, rs); err != nil {
+		return nil, nil, "", nil, err
+	}
 	// The plan is derived before hydrating: replayWrites re-applies the
 	// completed siblings' writes below, so the hydration seed must skip
 	// exactly those tasks' delta writes on THIS tuple — seeding them would

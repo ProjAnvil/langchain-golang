@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"time"
 
 	mcpclient "github.com/mark3labs/mcp-go/client"
 	mcptransport "github.com/mark3labs/mcp-go/client/transport"
@@ -12,6 +13,17 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 	coretools "github.com/projanvil/langchain-golang/core/tools"
 )
+
+// defaultRequestTimeout is the request limit for clients the Adapter builds,
+// mirroring Python's _DEFAULT_TIMEOUT_SECONDS in
+// libs/langchain_v1/langchain/mcp/adapter.py (#42249): FastMCP sets none by
+// default, and neither do the mcp-go transports, so a stalled server would
+// hang the run. It bounds every request the adapter makes, list_tools
+// included. A client you build yourself keeps the limit you gave it (pass
+// prebuilt clients to NewClientGroup). Package-level var so the offline tests
+// can shorten it, mirroring the upstream test that monkeypatches the module
+// constant.
+var defaultRequestTimeout = 300 * time.Second
 
 // Server is one backend of an MCPConfig fleet. Implemented by StdioServer,
 // HTTPServer, and InProcessServer; the sealed method keeps the set open only
@@ -76,6 +88,15 @@ type Adapter struct {
 // returns the aggregate adapter. A backend that fails to start or complete
 // its initialize handshake aborts the construction with that error.
 //
+// Every client the adapter builds gives up on each request after
+// defaultRequestTimeout (300 seconds, Python's _DEFAULT_TIMEOUT_SECONDS,
+// #42249), covering list_tools too — a stalled server otherwise hangs the
+// run. To choose another limit, build the client yourself and join it
+// through NewClientGroup, which imposes none. mcp-go v1.1.0 exposes no
+// per-request timeout knob (its http.Client.Timeout would also cut the
+// standing notification stream), so the limit is enforced as a per-request
+// context deadline where the adapter issues calls.
+//
 // Upstream's aggregated fleet shares a single negotiated protocol era
 // across every backend; the mcp-go clients underneath each negotiate
 // independently, so this Go port documents per-connection negotiation
@@ -100,7 +121,7 @@ func New(ctx context.Context, cfg MCPConfig) (*Adapter, error) {
 		}
 		members[key] = cli
 	}
-	return &Adapter{group: &ClientGroup{members: members, elicit: true}}, nil
+	return &Adapter{group: &ClientGroup{members: members, elicit: true, requestTimeout: defaultRequestTimeout}}, nil
 }
 
 // LoadTools lists tools across every backend, namespaced {key}_{tool}.
@@ -118,10 +139,17 @@ func (a *Adapter) Close() error {
 // group routes each tool call back to the client that advertised the tool.
 // LoadTools namespaces every tool {server}_{tool}, identical to the
 // MCPConfig key-prefix scheme. Close closes every member.
+//
+// requestTimeout bounds every request the group issues on its members' behalf
+// (list_tools and tool calls). New sets it to defaultRequestTimeout; a group
+// joined over prebuilt clients sets none, so a client you build yourself
+// keeps the limit you gave it (#42249, Python's timeout on the client the
+// adapter builds only).
 type ClientGroup struct {
-	members map[string]Client
-	cache   toolsCache
-	elicit  bool
+	members        map[string]Client
+	cache          toolsCache
+	elicit         bool
+	requestTimeout time.Duration
 }
 
 // ClientGroupOption configures NewClientGroup.

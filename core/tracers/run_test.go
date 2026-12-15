@@ -5,8 +5,10 @@
 package tracers
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -156,7 +158,8 @@ func TestRunJSONShape(t *testing.T) {
 	}
 }
 
-// Mirrors libs/core/tests/unit_tests/tracers/test_run_status.py (#41785).
+// Mirrors libs/core/tests/unit_tests/tracers/test_run_status.py (#41785),
+// plus the cancellation classification of #42294/#42312.
 func TestRunStatusFromError(t *testing.T) {
 	if got := RunStatusFromError(&ExpectedCancellation{Reason: "user interrupt"}); got != "cancelled" {
 		t.Fatalf("ExpectedCancellation status = %q, want cancelled", got)
@@ -170,6 +173,46 @@ func TestRunStatusFromError(t *testing.T) {
 	if got := RunStatusFromError(weirdError{}); got != "" {
 		t.Fatalf("unsupported carrier status = %q, want empty", got)
 	}
+	// A cancelled run ends with the cancellation itself (#42294): the bare
+	// context cancellation and an ExpectedCancellation deeper in the chain
+	// classify as cancelled, whatever the wrapping.
+	if got := RunStatusFromError(context.Canceled); got != "cancelled" {
+		t.Fatalf("context.Canceled status = %q, want cancelled", got)
+	}
+	if got := RunStatusFromError(fmt.Errorf("post to provider: %w", context.Canceled)); got != "cancelled" {
+		t.Fatalf("wrapped context.Canceled status = %q, want cancelled", got)
+	}
+	if got := RunStatusFromError(fmt.Errorf("outer: %w", &ExpectedCancellation{Reason: "stopped"})); got != "cancelled" {
+		t.Fatalf("wrapped ExpectedCancellation status = %q, want cancelled", got)
+	}
+	// A deadline is Python's TimeoutError, not its cancellation (the #42294
+	// refinement): a caller's ctx.WithTimeout firing — a per-request model
+	// timeout, a mid-stream read timeout — traces a plain error the way
+	// Python's httpx.ReadTimeout does, so the run keeps its derived status.
+	if got := RunStatusFromError(context.DeadlineExceeded); got != "" {
+		t.Fatalf("context.DeadlineExceeded status = %q, want empty (not cancelled)", got)
+	}
+	if got := RunStatusFromError(fmt.Errorf("read: %w", context.DeadlineExceeded)); got != "" {
+		t.Fatalf("wrapped context.DeadlineExceeded status = %q, want empty (not cancelled)", got)
+	}
+	// The OpenAI partner's StreamChunkTimeoutError matches
+	// context.DeadlineExceeded via errors.Is by design (Python subclasses
+	// TimeoutError): the refinement keeps it an error too.
+	if got := RunStatusFromError(&streamChunkTimeoutError{}); got != "" {
+		t.Fatalf("StreamChunkTimeoutError-shaped status = %q, want empty (not cancelled)", got)
+	}
+}
+
+// streamChunkTimeoutError mirrors the OpenAI partner's
+// StreamChunkTimeoutError Is contract (matching the deadline-exceeded
+// sentinels so generic timeout handlers catch it) without importing the
+// partner package.
+type streamChunkTimeoutError struct{}
+
+func (*streamChunkTimeoutError) Error() string { return "no streaming chunk received" }
+
+func (*streamChunkTimeoutError) Is(target error) bool {
+	return target == context.DeadlineExceeded
 }
 
 type interruptedError struct{}

@@ -325,6 +325,7 @@ func TestLLMCallbackStreamErrorPaths(t *testing.T) {
 		recorder := callbacks.NewRecorder()
 		stream := newLLMCallbackStream(
 			runnables.NewConfig(runnables.WithCallbacks(callbacks.NewManager(recorder))),
+			"hi",
 			errorStringStream{err: wantErr},
 		)
 
@@ -348,6 +349,7 @@ func TestLLMCallbackStreamErrorPaths(t *testing.T) {
 				kind: callbacks.EventLLMEnd,
 				err:  wantErr,
 			}))),
+			"",
 			runnables.NewSliceStream([]string{}),
 		)
 
@@ -367,6 +369,7 @@ func TestLLMCallbackStreamErrorPaths(t *testing.T) {
 				kind: callbacks.EventLLMStream,
 				err:  wantErr,
 			}))),
+			"",
 			runnables.NewSliceStream([]string{"chunk"}),
 		)
 

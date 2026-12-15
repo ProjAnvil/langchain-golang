@@ -227,7 +227,7 @@ func TestUnquoteTOMLKey(t *testing.T) {
 }
 
 func TestParseAugmentationsInvalidTOML(t *testing.T) {
-	if _, _, err := ParseAugmentations([]byte("[unterminated")); err == nil {
+	if _, _, _, err := ParseAugmentations([]byte("[unterminated")); err == nil {
 		t.Errorf("expected error for invalid TOML")
 	}
 }
@@ -243,7 +243,7 @@ structured_output = false
 structured_output = true
 `)
 
-	providerAug, modelAugs, err := ParseAugmentations(data)
+	providerAug, modelAugs, customModels, err := ParseAugmentations(data)
 	if err != nil {
 		t.Fatalf("ParseAugmentations() error = %v", err)
 	}
@@ -259,14 +259,57 @@ structured_output = true
 	if !reflect.DeepEqual(modelAugs, wantModelAugs) {
 		t.Errorf("modelAugs = %v, want %v", modelAugs, wantModelAugs)
 	}
+	if len(customModels) != 0 {
+		t.Errorf("expected no custom models, got %v", customModels)
+	}
 }
 
 func TestParseAugmentationsNoOverrides(t *testing.T) {
-	providerAug, modelAugs, err := ParseAugmentations([]byte(`provider = "openai"`))
+	providerAug, modelAugs, customModels, err := ParseAugmentations([]byte(`provider = "openai"`))
 	if err != nil {
 		t.Fatalf("ParseAugmentations() error = %v", err)
 	}
-	if len(providerAug) != 0 || len(modelAugs) != 0 {
-		t.Errorf("expected empty overrides, got providerAug=%v modelAugs=%v", providerAug, modelAugs)
+	if len(providerAug) != 0 || len(modelAugs) != 0 || len(customModels) != 0 {
+		t.Errorf("expected empty overrides, got providerAug=%v modelAugs=%v customModels=%v", providerAug, modelAugs, customModels)
+	}
+}
+
+// TestParseAugmentationsCustomModels pins the custom_models table support:
+// models models.dev does not list are defined as whole profiles, and an
+// overrides entry for a custom model still merges on top of it.
+func TestParseAugmentationsCustomModels(t *testing.T) {
+	data := []byte(`provider = "anthropic"
+
+[custom_models."claude-mythos-5"]
+max_input_tokens = 200000
+structured_output = true
+
+[overrides."claude-mythos-5"]
+tool_choice = false
+`)
+	providerAug, modelAugs, customModels, err := ParseAugmentations(data)
+	if err != nil {
+		t.Fatalf("ParseAugmentations() error = %v", err)
+	}
+	if len(providerAug) != 0 {
+		t.Errorf("expected no provider overrides, got %v", providerAug)
+	}
+	wantCustom := map[string]Profile{
+		"claude-mythos-5": {"max_input_tokens": int64(200000), "structured_output": true},
+	}
+	if !reflect.DeepEqual(customModels, wantCustom) {
+		t.Errorf("customModels = %v, want %v", customModels, wantCustom)
+	}
+	wantAugs := map[string]Profile{"claude-mythos-5": {"tool_choice": false}}
+	if !reflect.DeepEqual(modelAugs, wantAugs) {
+		t.Errorf("modelAugs = %v, want %v", modelAugs, wantAugs)
+	}
+}
+
+// TestParseAugmentationsRejectsNonTableCustomModels mirrors Python's
+// validation: a custom_models entry that is not a table is an error.
+func TestParseAugmentationsRejectsNonTableCustomModels(t *testing.T) {
+	if _, _, _, err := ParseAugmentations([]byte("custom_models = 3\n")); err == nil {
+		t.Error("expected error for non-table custom_models")
 	}
 }

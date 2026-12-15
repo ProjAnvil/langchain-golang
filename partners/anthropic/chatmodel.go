@@ -53,6 +53,51 @@ var _ language.StructuredCaller = ChatModel{}
 // (agents.bindModelTools → BindToolsWithOptions).
 var _ language.ToolBinder = ChatModel{}
 
+// Compile-time guard: ChatModel satisfies the optional
+// language.FinishSignalChecker capability so core's StreamEvents projection
+// consults the same require_finish_signal resolution the adapter applies at
+// its own stream end (#42365).
+var _ language.FinishSignalChecker = ChatModel{}
+
+// anthropicAPIURL is Anthropic's own API origin (Python's _ANTHROPIC_API_URL,
+// chat_models.py:127). The Go defaultBaseURL adds the SDK's /v1 suffix, so
+// both spellings count as own-API.
+const anthropicAPIURL = "https://api.anthropic.com"
+
+// usesAnthropicAPI reports whether requests go to Anthropic's own API,
+// directly or through a gateway proxy (Python's _uses_anthropic_api,
+// chat_models.py:1831-1842, #42365): no custom HTTP client stands in for
+// Python's client/async_client check (Python's subclass-override check has no
+// Go counterpart — the adapter has no client-owning subclass hooks), and the
+// base URL is unset-or-default, accepting both the bare API origin and the
+// Go default's /v1 suffix. Python's LangSmith-gateway clause has no Go
+// counterpart (the port has no gateway concept).
+func (m ChatModel) usesAnthropicAPI() bool {
+	if m.config.HTTPClient != nil {
+		return false
+	}
+	url := strings.TrimRight(m.config.BaseURL, "/")
+	if url == "" {
+		url = strings.TrimRight(defaultBaseURL, "/")
+	}
+	return url == anthropicAPIURL || url == strings.TrimRight(defaultBaseURL, "/")
+}
+
+// RequiresFinishSignal resolves the finish-signal requirement for this model
+// (Python ChatAnthropic._requires_finish_signal, chat_models.py:1821-1830,
+// #42365): an explicit require_finish_signal wins; the default is on only for
+// Anthropic's own API — the Claude API always ends a complete stream with a
+// message_delta event that carries a stop_reason (pause_turn counts as
+// suspended). Servers behind a custom base URL or HTTP client may not.
+// Implements language.FinishSignalChecker so core's StreamEvents projection
+// consults the same resolution.
+func (m ChatModel) RequiresFinishSignal() bool {
+	if enabled, ok := m.config.Extra[requireFinishSignalKey].(bool); ok {
+		return enabled
+	}
+	return m.usesAnthropicAPI()
+}
+
 // NewChatModel creates an Anthropic chat model adapter.
 func NewChatModel(opts ...modelconfig.Option) ChatModel {
 	cfg := modelconfig.New(opts...)
@@ -81,7 +126,10 @@ func (m ChatModel) Invoke(
 
 	response, err := m.createMessage(ctx, input)
 	if err != nil {
-		_ = emit(ctx, cfg, callbacks.EventChatModelError, nil, nil, err)
+		// chat_model_error carries the model input (#41820, Python
+		// _send_error) and the original error (#42294) so tracers can
+		// classify a cancelled run.
+		_ = emit(ctx, cfg, callbacks.EventChatModelError, input, nil, err)
 		return messages.Message{}, err
 	}
 
@@ -114,7 +162,10 @@ func (m ChatModel) Stream(
 	}
 	stream, err := m.createMessageStream(ctx, input, cfg)
 	if err != nil {
-		_ = emit(ctx, cfg, callbacks.EventChatModelError, nil, nil, err)
+		// chat_model_error carries the model input (#41820, Python
+		// _send_error) and the original error (#42294) so tracers can
+		// classify a cancelled run.
+		_ = emit(ctx, cfg, callbacks.EventChatModelError, input, nil, err)
 		return nil, err
 	}
 	return stream, nil

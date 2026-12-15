@@ -16,6 +16,7 @@ import (
 
 	"github.com/projanvil/langchain-golang/core/callbacks"
 	"github.com/projanvil/langchain-golang/core/httpclient"
+	"github.com/projanvil/langchain-golang/core/lcerrors"
 	"github.com/projanvil/langchain-golang/core/messages"
 	"github.com/projanvil/langchain-golang/core/runnables"
 	"github.com/projanvil/langchain-golang/core/streamevents"
@@ -74,28 +75,34 @@ func (m ChatModel) createResponseStream(
 		body:              resp.Body,
 		scanner:           providerutil.NewSSEScanner(resp.Body),
 		cfg:               cfg,
+		input:             input,
 		toolCalls:         make(map[int]*streamToolCall),
 		textBlocks:        make(map[int]*streamTextBlock),
 		reasoningBlocks:   make(map[int]*streamReasoningBlock),
 		itemOutputIndices: make(map[string]int),
 		// base.py:1787-1789: counters start at -1 so the first block lands on
 		// index 0.
-		currentIndex:       -1,
-		currentOutputIndex: -1,
-		currentSubIndex:    -1,
-		toolIndexByID:      make(map[string]int),
-		toolArgsByID:       make(map[string]string),
-		chunkTimeout:       m.streamChunkTimeout,
-		model:              m.config.Model,
+		currentIndex:        -1,
+		currentOutputIndex:  -1,
+		currentSubIndex:     -1,
+		toolIndexByID:       make(map[string]int),
+		toolArgsByID:        make(map[string]string),
+		chunkTimeout:        m.streamChunkTimeout,
+		model:               m.config.Model,
+		requireFinishSignal: m.RequiresFinishSignal(),
+		className:           "ChatOpenAI",
 	}, nil
 }
 
 type responseStream struct {
-	ctx               context.Context
-	cancel            context.CancelFunc
-	body              io.Closer
-	scanner           *bufio.Scanner
-	cfg               runnables.Config
+	ctx     context.Context
+	cancel  context.CancelFunc
+	body    io.Closer
+	scanner *bufio.Scanner
+	cfg     runnables.Config
+	// input snapshots the model input so chat_model_error carries it
+	// (#41820): Python's _send_error reports data["input"] for failed runs.
+	input             []messages.Message
 	done              bool
 	eventName         string
 	data              []string
@@ -121,7 +128,52 @@ type responseStream struct {
 	chunkTimeout    time.Duration
 	model           string
 	chunksReceived  int
-	guard           chunkTimeoutGuard
+	// requireFinishSignal mirrors the resolved Python
+	// _requires_finish_signal (#42351): when true, a stream that ends without
+	// response.completed / response.incomplete (no chunk carrying a finish
+	// field) raises IncompleteStreamError instead of returning the truncated
+	// reply as complete.
+	requireFinishSignal bool
+	// className is the Python class name used in the per-model error text
+	// (_incomplete_stream_error).
+	className string
+	// finishSignalSeen records whether any delivered chunk carried a finish
+	// signal (finish_reason / normalized_finish_reason / finish_state);
+	// checked at the stream-end raise sites.
+	finishSignalSeen bool
+	// aggregate state mirrors Python's merge_chat_generation_chunks for the
+	// partial-reply payload of the stream-end error (#42321): content
+	// concatenates, usage sums, metadata/kwargs merge. Assembled content
+	// blocks and tool calls stay the consumer's chunk-merge job — the error
+	// carries the streamed text, not a re-assembly.
+	aggContent  string
+	aggUsage    messages.UsageMetadata
+	aggMetadata map[string]any
+	aggKwargs   map[string]any
+	guard       chunkTimeoutGuard
+}
+
+// accumulatePartial folds one delivered chunk into the stream-end aggregate
+// used for the IncompleteStreamError's RawMessage (merge_chat_generation_chunks
+// parity with the Chat Completions stream's accumulate).
+func (s *responseStream) accumulatePartial(chunk messages.Message) {
+	s.aggContent += chunk.Content
+	s.aggUsage = messages.AddUsage(s.aggUsage, chunk.UsageMetadata)
+	if len(chunk.ResponseMetadata) > 0 {
+		s.aggMetadata = messages.MergeDicts(s.aggMetadata, chunk.ResponseMetadata)
+	}
+	if len(chunk.AdditionalKwargs) > 0 {
+		s.aggKwargs = messages.MergeDicts(s.aggKwargs, chunk.AdditionalKwargs)
+	}
+}
+
+// partialAggregate assembles the merged partial reply for the error payload.
+func (s *responseStream) partialAggregate() messages.Message {
+	out := messages.AI(s.aggContent)
+	out.UsageMetadata = s.aggUsage
+	out.ResponseMetadata = s.aggMetadata
+	out.AdditionalKwargs = s.aggKwargs
+	return out
 }
 
 // Next arms the per-chunk timeout (stream_chunk_timeout, spec 4.6) around the
@@ -134,6 +186,10 @@ func (s *responseStream) Next(ctx context.Context) (messages.Message, bool, erro
 	chunk, ok, err := s.next(ctx)
 	if err == nil && ok {
 		s.chunksReceived++
+		s.accumulatePartial(chunk)
+		if !s.finishSignalSeen && streamevents.HasFinishSignal(chunk.ResponseMetadata) {
+			s.finishSignalSeen = true
+		}
 		return chunk, true, nil
 	}
 	if !ok && s.guard.fired.Load() {
@@ -143,6 +199,24 @@ func (s *responseStream) Next(ctx context.Context) (messages.Message, bool, erro
 		return messages.Message{}, false, err
 	}
 	return chunk, ok, err
+}
+
+// checkFinishSignalAtEnd raises IncompleteStreamError when the stream ended
+// without a finish signal and one was required (#42321): OpenAI's Responses
+// API always ends with response.completed / response.incomplete, whose final
+// chunk carries the finish fields — a body that stops earlier is truncated.
+// Consumers have already seen the content chunks, so the error surfaces after
+// the partial reply. A truly empty stream keeps the existing behavior
+// (Python: `if not chunks` early return, chat_models.py:623-625).
+func (s *responseStream) checkFinishSignalAtEnd(ctx context.Context) error {
+	if !s.requireFinishSignal || s.chunksReceived == 0 || s.finishSignalSeen {
+		return nil
+	}
+	partial := s.partialAggregate()
+	err := lcerrors.NewIncompleteStreamError(s.className, &partial)
+	s.done = true
+	_ = s.emitError(ctx, err)
+	return err
 }
 
 func (s *responseStream) next(ctx context.Context) (messages.Message, bool, error) {
@@ -160,6 +234,12 @@ func (s *responseStream) next(ctx context.Context) (messages.Message, bool, erro
 				return messages.Message{}, false, err
 			}
 			s.done = true
+			// The body ended before a terminal event: when a finish signal is
+			// required, a truncated stream raises after the delivered chunks
+			// (#42321).
+			if err := s.checkFinishSignalAtEnd(ctx); err != nil {
+				return messages.Message{}, false, err
+			}
 			if err := emit(ctx, s.cfg, callbacks.EventChatModelEnd, nil, nil, nil); err != nil {
 				return messages.Message{}, false, err
 			}
@@ -200,6 +280,11 @@ func (s *responseStream) consumeEvent(ctx context.Context) (messages.Message, bo
 	}
 	data := strings.Join(s.data, "\n")
 	if data == "[DONE]" {
+		// A [DONE] without response.completed / response.incomplete carries no
+		// finish fields: raise when one is required (#42321).
+		if err := s.checkFinishSignalAtEnd(ctx); err != nil {
+			return messages.Message{}, false, err
+		}
 		s.done = true
 		if err := emit(ctx, s.cfg, callbacks.EventChatModelEnd, nil, nil, nil); err != nil {
 			return messages.Message{}, false, err
@@ -654,7 +739,7 @@ func (s *responseStream) functionCallIndex(itemID string, outputIdx int) int {
 }
 
 func (s *responseStream) emitError(ctx context.Context, err error) error {
-	return emit(ctx, s.cfg, callbacks.EventChatModelError, nil, nil, err)
+	return emit(ctx, s.cfg, callbacks.EventChatModelError, s.input, nil, err)
 }
 
 // argsByID returns the streamed args accumulation for the item id, falling

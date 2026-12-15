@@ -101,7 +101,7 @@ agent, _ := agents.CreateAgent(model, tools,
 )
 ```
 
-Fifteen middleware modules ship in-tree:
+Sixteen middleware modules ship in-tree:
 
 | Middleware | Purpose |
 |------------|---------|
@@ -116,6 +116,7 @@ Fifteen middleware modules ship in-tree:
 | `NewContextEditingMiddleware` | Mutate the model-call context |
 | `NewFilesystemFileSearchMiddleware` | Ripgrep-backed file search tool |
 | `NewProviderToolSearchMiddleware` | Provider-side tool search |
+| `NewToolSearchMiddleware` | Client-side tool search (bind / dispatch / native / search-only modes, #42055-#42248) with `NewBM25ToolRetriever` / `NewEmbeddingToolRetriever` |
 | `NewShellToolMiddleware` | Persistent shell session tool |
 | `NewTodoListMiddleware` | Task-tracking tool |
 | `NewLLMToolEmulator` | Emulate tool calls via the LLM |

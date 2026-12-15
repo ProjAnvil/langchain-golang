@@ -287,6 +287,20 @@ type Saver interface {
 	// Python's naive behavior and records the warning only — documentation,
 	// no behavioral change.
 	Prune(ctx context.Context, threadIDs []string, strategy PruneStrategy) error
+	// GetTranscript reads a transcript up to ref.Head in the thread and
+	// namespace of cfg — the beta transcript API of Python's
+	// BaseCheckpointSaver.get_transcript (base/__init__.py:616, #10089).
+	// The method is on the interface because Python's contract puts it on
+	// the base class (raising NotImplementedError); the Go analog of that
+	// failure is ErrTranscriptNotSupported, returned by every saver except
+	// MemorySaver (Python's InMemorySaver is likewise the only implementor).
+	// A graph using the beta channels.TranscriptChannel with such a saver
+	// fails earlier, at its first checkpoint write: the serde registry
+	// rejects a TranscriptWrite the same way Python's Postgres/SQLite
+	// serializers raise TypeError on a _TranscriptWrite (#10097).
+	// Python also defines the async twin aget_transcript; Go's
+	// context-based API needs no second method.
+	GetTranscript(ctx context.Context, cfg Config, ref TranscriptRef) (Transcript, error)
 }
 
 // PruneStrategy selects how Saver.Prune trims a thread's checkpoints,

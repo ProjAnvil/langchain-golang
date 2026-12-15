@@ -2,11 +2,13 @@ package middleware
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/projanvil/langchain-golang/core/messages"
 	"github.com/projanvil/langchain-golang/core/tools"
+	agenttools "github.com/projanvil/langchain-golang/langchain/tools"
 )
 
 type ToolHandler func(context.Context, ToolCallRequest) (messages.Message, error)
@@ -144,7 +146,25 @@ func (m *ToolRetryMiddleware) WrapToolCall(ctx context.Context, request ToolCall
 			return response, nil
 		}
 		attemptsMade := attempt + 1
-		if !m.RetryOn(err) || attempt == m.MaxRetries {
+		// A decline sentinel propagates like a control-flow signal (Python's
+		// `except GraphBubbleUp: raise` clause): the wrap layer that raised it
+		// refused conversion so the error can fail the run — retrying would
+		// defeat that refusal, and on_failure must never convert it (Python's
+		// wrap_tool_call contract: exceptions not matched by retry_on are
+		// re-raised immediately, without on_failure).
+		var declined *agenttools.UnhandledToolError
+		if errors.As(err, &declined) {
+			return messages.Message{}, err
+		}
+		// Python parity (tool_retry.py: `if not should_retry_exception(...):
+		// raise`): an error RetryOn rejects propagates IMMEDIATELY, bypassing
+		// on_failure — e.g. a blocked PIIDetectionError (langchain PR #41580,
+		// is_retryable = False) re-raises instead of becoming a "continue"
+		// failure message (mirrors ModelRetryMiddleware's refusal handling).
+		if !m.RetryOn(err) {
+			return messages.Message{}, err
+		}
+		if attempt == m.MaxRetries {
 			return m.handleFailure(toolName, request.ToolCall.ID, err, attemptsMade)
 		}
 		delay := calculateRetryDelay(attempt, m.BackoffFactor, m.InitialDelay, m.MaxDelay, m.Jitter)

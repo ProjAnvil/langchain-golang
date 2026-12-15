@@ -118,7 +118,7 @@ func (m *FakeLLM) Stream(ctx context.Context, input string, opts ...runnables.Op
 		if err := emitLLMEvent(ctx, cfg, callbacks.EventLLMStart, input, nil, nil); err != nil {
 			return nil, err
 		}
-		return newLLMCallbackStream(cfg, runnables.NewSliceStream(chunks)), nil
+		return newLLMCallbackStream(cfg, input, runnables.NewSliceStream(chunks)), nil
 	}
 
 	response, err := m.Invoke(ctx, input, opts...)
@@ -224,19 +224,24 @@ func emitLLMEvent(
 }
 
 type llmCallbackStream struct {
-	cfg    runnables.Config
+	cfg runnables.Config
+	// input snapshots the prompt from the start event so the error path can
+	// attach it to llm_error (#41820): Python's _send_error reports the
+	// failing run's input in data["input"] (it covers legacy text-completion
+	// models alongside chat models).
+	input  string
 	stream runnables.Stream[string]
 	ended  bool
 }
 
-func newLLMCallbackStream(cfg runnables.Config, stream runnables.Stream[string]) *llmCallbackStream {
-	return &llmCallbackStream{cfg: cfg, stream: stream}
+func newLLMCallbackStream(cfg runnables.Config, input string, stream runnables.Stream[string]) *llmCallbackStream {
+	return &llmCallbackStream{cfg: cfg, input: input, stream: stream}
 }
 
 func (s *llmCallbackStream) Next(ctx context.Context) (string, bool, error) {
 	chunk, ok, err := s.stream.Next(ctx)
 	if err != nil {
-		_ = emitLLMEvent(ctx, s.cfg, callbacks.EventLLMError, nil, nil, err)
+		_ = emitLLMEvent(ctx, s.cfg, callbacks.EventLLMError, s.input, nil, err)
 		return "", false, err
 	}
 	if !ok {

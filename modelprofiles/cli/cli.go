@@ -180,7 +180,7 @@ func FetchProfiles(opts RefreshOptions) (Registry, error) {
 	_, _ = fmt.Fprintf(stdout, "Extracted %d models for %s\n", len(models), opts.Provider)
 
 	_, _ = fmt.Fprintln(stdout, "Loading augmentations...")
-	providerAug, modelAugs, err := LoadAugmentations(opts.DataDir)
+	providerAug, modelAugs, customModels, err := LoadAugmentations(opts.DataDir)
 	if err != nil {
 		return nil, err
 	}
@@ -189,25 +189,52 @@ func FetchProfiles(opts RefreshOptions) (Registry, error) {
 	for modelID, rawModelData := range models {
 		modelData, _ := rawModelData.(map[string]any)
 		base := ModelDataToProfile(modelData)
-		profiles[modelID] = ApplyOverrides(base, cacheProfiles[modelID], providerAug, modelAugs[modelID])
+		profiles[modelID] = ApplyOverrides(base, cacheProfiles[modelID], providerAug, customModels[modelID], modelAugs[modelID])
+	}
+
+	// Overrides naming a model models.dev no longer lists (and that has no
+	// custom_models entry) are skipped with a warning, mirroring Python's
+	// `_warn_orphaned_overrides`.
+	var orphaned []string
+	for modelID := range modelAugs {
+		if _, listed := models[modelID]; listed {
+			continue
+		}
+		if _, custom := customModels[modelID]; custom {
+			continue
+		}
+		orphaned = append(orphaned, modelID)
+	}
+	slices.Sort(orphaned)
+	if len(orphaned) > 0 {
+		_, _ = fmt.Fprintf(stderr, "Skipping %d overrides for models not in models.dev: %s\n",
+			len(orphaned), strings.Join(orphaned, ", "))
+		_, _ = fmt.Fprintln(stderr, "   Delete them from profile_augmentations.toml, or move them to `[custom_models.\"<model>\"]` to keep emitting them.")
 	}
 
 	var extraModels []string
-	for modelID := range modelAugs {
+	for modelID := range customModels {
 		if _, exists := models[modelID]; !exists {
 			extraModels = append(extraModels, modelID)
 		}
 	}
 	slices.Sort(extraModels)
 	if len(extraModels) > 0 {
-		_, _ = fmt.Fprintf(stdout, "Adding %d models from augmentations only...\n", len(extraModels))
+		_, _ = fmt.Fprintf(stdout, "Adding %d custom models from augmentations...\n", len(extraModels))
 	}
 	for _, modelID := range extraModels {
-		profiles[modelID] = ApplyOverrides(Profile{}, cacheProfiles[modelID], providerAug, modelAugs[modelID])
+		profiles[modelID] = ApplyOverrides(cacheProfiles[modelID], providerAug, customModels[modelID], modelAugs[modelID])
 	}
 
 	for _, modelID := range slices.Sorted(maps.Keys(profiles)) {
 		profile := profiles[modelID]
+		// Python warns when a default is documented without the levels it
+		// picks from (#42476); defaults are never inferred here.
+		if _, hasDefault := profile[modelprofiles.FieldReasoningEffortDefault]; hasDefault {
+			if !hasEffortLevels(profile) {
+				_, _ = fmt.Fprintf(stderr, "warning: %s: reasoning_effort_default is set without any reasoning_effort_levels\n", modelID)
+			}
+		}
 		value, keep := NormalizeCache(profile[modelprofiles.FieldCache], modelID, func(msg string) {
 			_, _ = fmt.Fprintln(stderr, "warning: "+msg)
 		})
@@ -226,6 +253,13 @@ func FetchProfiles(opts RefreshOptions) (Registry, error) {
 			strings.Join(unknown, ", "))
 	}
 	return profiles, nil
+}
+
+// hasEffortLevels reports whether the profile carries a usable
+// reasoning_effort_levels list.
+func hasEffortLevels(profile Profile) bool {
+	levels, ok := profile[modelprofiles.FieldReasoningEffortLevels].([]any)
+	return ok && len(levels) > 0
 }
 
 func fetchModelsDevData(client *http.Client, apiURL string) (map[string]any, error) {
@@ -261,6 +295,7 @@ func ModelDataToProfile(modelData map[string]any) Profile {
 	modalities, _ := modelData["modalities"].(map[string]any)
 	inputModalities := toStringSet(modalities["input"])
 	outputModalities := toStringSet(modalities["output"])
+	effortLevels := reasoningEffortLevels(modelData)
 
 	var pdfInputs any
 	if inputModalities["pdf"] {
@@ -270,32 +305,33 @@ func ModelDataToProfile(modelData map[string]any) Profile {
 	}
 
 	raw := Profile{
-		modelprofiles.FieldName:             modelData["name"],
-		modelprofiles.FieldStatus:           modelData["status"],
-		modelprofiles.FieldReleaseDate:      modelData["release_date"],
-		modelprofiles.FieldLastUpdated:      modelData["last_updated"],
-		modelprofiles.FieldOpenWeights:      modelData["open_weights"],
-		modelprofiles.FieldMaxInputTokens:   limit["context"],
-		modelprofiles.FieldMaxOutputTokens:  limit["output"],
-		modelprofiles.FieldTextInputs:       inputModalities["text"],
-		modelprofiles.FieldImageInputs:      inputModalities["image"],
-		modelprofiles.FieldAudioInputs:      inputModalities["audio"],
-		modelprofiles.FieldPDFInputs:        pdfInputs,
-		modelprofiles.FieldVideoInputs:      inputModalities["video"],
-		modelprofiles.FieldTextOutputs:      outputModalities["text"],
-		modelprofiles.FieldImageOutputs:     outputModalities["image"],
-		modelprofiles.FieldAudioOutputs:     outputModalities["audio"],
-		modelprofiles.FieldVideoOutputs:     outputModalities["video"],
-		modelprofiles.FieldReasoningOutput:  modelData["reasoning"],
-		modelprofiles.FieldToolCalling:      modelData["tool_call"],
-		modelprofiles.FieldToolChoice:       modelData["tool_choice"],
-		modelprofiles.FieldToolCallStream:   modelData["tool_call_streaming"],
-		modelprofiles.FieldStructuredOutput: modelData["structured_output"],
-		modelprofiles.FieldAttachment:       modelData["attachment"],
-		modelprofiles.FieldTemperature:      modelData["temperature"],
-		modelprofiles.FieldImageURLInputs:   modelData["image_url_inputs"],
-		modelprofiles.FieldImageToolMsg:     modelData["image_tool_message"],
-		modelprofiles.FieldPDFToolMsg:       modelData["pdf_tool_message"],
+		modelprofiles.FieldName:                  modelData["name"],
+		modelprofiles.FieldStatus:                modelData["status"],
+		modelprofiles.FieldReleaseDate:           modelData["release_date"],
+		modelprofiles.FieldLastUpdated:           modelData["last_updated"],
+		modelprofiles.FieldOpenWeights:           modelData["open_weights"],
+		modelprofiles.FieldMaxInputTokens:        limit["context"],
+		modelprofiles.FieldMaxOutputTokens:       limit["output"],
+		modelprofiles.FieldTextInputs:            inputModalities["text"],
+		modelprofiles.FieldImageInputs:           inputModalities["image"],
+		modelprofiles.FieldAudioInputs:           inputModalities["audio"],
+		modelprofiles.FieldPDFInputs:             pdfInputs,
+		modelprofiles.FieldVideoInputs:           inputModalities["video"],
+		modelprofiles.FieldTextOutputs:           outputModalities["text"],
+		modelprofiles.FieldImageOutputs:          outputModalities["image"],
+		modelprofiles.FieldAudioOutputs:          outputModalities["audio"],
+		modelprofiles.FieldVideoOutputs:          outputModalities["video"],
+		modelprofiles.FieldReasoningOutput:       modelData["reasoning"],
+		modelprofiles.FieldReasoningEffortLevels: effortLevels,
+		modelprofiles.FieldToolCalling:           modelData["tool_call"],
+		modelprofiles.FieldToolChoice:            modelData["tool_choice"],
+		modelprofiles.FieldToolCallStream:        modelData["tool_call_streaming"],
+		modelprofiles.FieldStructuredOutput:      modelData["structured_output"],
+		modelprofiles.FieldAttachment:            modelData["attachment"],
+		modelprofiles.FieldTemperature:           modelData["temperature"],
+		modelprofiles.FieldImageURLInputs:        modelData["image_url_inputs"],
+		modelprofiles.FieldImageToolMsg:          modelData["image_tool_message"],
+		modelprofiles.FieldPDFToolMsg:            modelData["pdf_tool_message"],
 	}
 
 	profile := Profile{}
@@ -305,6 +341,43 @@ func ModelDataToProfile(modelData map[string]any) Profile {
 		}
 	}
 	return profile
+}
+
+// reasoningEffortLevels reads effort entries from models.dev
+// reasoning_options so a refresh populates reasoning_effort_levels without a
+// manual override (Python #42476). The first option whose values are all
+// non-empty strings wins; malformed entries are skipped.
+func reasoningEffortLevels(modelData map[string]any) any {
+	options, _ := modelData["reasoning_options"].([]any)
+	for _, raw := range options {
+		option, _ := raw.(map[string]any)
+		if option["type"] != "effort" {
+			continue
+		}
+		values, _ := option["values"].([]any)
+		levels := make([]any, 0, len(values))
+		for _, v := range values {
+			if v == nil {
+				continue
+			}
+			levels = append(levels, v)
+		}
+		if len(levels) == 0 {
+			continue
+		}
+		valid := true
+		for _, v := range levels {
+			s, ok := v.(string)
+			if !ok || strings.TrimSpace(s) == "" {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			return levels
+		}
+	}
+	return nil
 }
 
 // ApplyOverrides merges provider- and model-level overrides onto profile,
@@ -328,14 +401,14 @@ func ApplyOverrides(profile Profile, overrides ...Profile) Profile {
 // mirroring Python's `_load_augmentations`. A missing file is not an error:
 // it returns empty results, matching Python's `if not aug_file.exists()`
 // short-circuit.
-func LoadAugmentations(dataDir string) (providerAug Profile, modelAugs map[string]Profile, err error) {
+func LoadAugmentations(dataDir string) (providerAug Profile, modelAugs, customModels map[string]Profile, err error) {
 	path := filepath.Join(dataDir, augmentationsFileName)
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return Profile{}, map[string]Profile{}, nil
+			return Profile{}, map[string]Profile{}, map[string]Profile{}, nil
 		}
-		return nil, nil, fmt.Errorf("failed to read augmentations file: %w", err)
+		return nil, nil, nil, fmt.Errorf("failed to read augmentations file: %w", err)
 	}
 	return ParseAugmentations(data)
 }
@@ -343,28 +416,34 @@ func LoadAugmentations(dataDir string) (providerAug Profile, modelAugs map[strin
 // ParseAugmentations parses the contents of a profile_augmentations.toml
 // file. Top-level scalar entries under `[overrides]` become provider-level
 // overrides; sub-tables under `[overrides."<model-id>"]` become per-model
-// overrides. All other top-level keys (e.g. `provider = "..."`) are ignored,
-// matching Python behavior.
-func ParseAugmentations(data []byte) (providerAug Profile, modelAugs map[string]Profile, err error) {
+// overrides; sub-tables under `[custom_models."<model-id>"]` define models
+// that models.dev does not list, so they are emitted even without upstream
+// data (Python's `_load_augmentations` custom_models support). All other
+// top-level keys (e.g. `provider = "..."`) are ignored, matching Python
+// behavior.
+func ParseAugmentations(data []byte) (providerAug Profile, modelAugs, customModels map[string]Profile, err error) {
 	doc, err := parseTOMLSubset(data)
 	if err != nil {
-		return nil, nil, fmt.Errorf("invalid TOML syntax in augmentations file: %w", err)
+		return nil, nil, nil, fmt.Errorf("invalid TOML syntax in augmentations file: %w", err)
 	}
 
 	providerAug = Profile{}
 	modelAugs = map[string]Profile{}
+	customModels = map[string]Profile{}
 
 	overridesRaw, ok := doc["overrides"]
 	if !ok {
-		return providerAug, modelAugs, nil
+		overridesRaw = map[string]any{}
 	}
 	overrides, ok := overridesRaw.(map[string]any)
 	if !ok {
-		return nil, nil, fmt.Errorf("[overrides] must be a table")
+		return nil, nil, nil, fmt.Errorf("[overrides] must be a table")
 	}
 
 	for key, value := range overrides {
-		if table, isTable := value.(map[string]any); isTable {
+		// A nested "cache" table stays provider-level, mirroring Python's
+		// `isinstance(value, dict) and key != "cache"` split.
+		if table, isTable := value.(map[string]any); isTable && key != "cache" {
 			profile := Profile{}
 			maps.Copy(profile, table)
 			modelAugs[key] = profile
@@ -372,7 +451,25 @@ func ParseAugmentations(data []byte) (providerAug Profile, modelAugs map[string]
 			providerAug[key] = value
 		}
 	}
-	return providerAug, modelAugs, nil
+
+	customRaw, ok := doc["custom_models"]
+	if !ok {
+		return providerAug, modelAugs, customModels, nil
+	}
+	custom, ok := customRaw.(map[string]any)
+	if !ok {
+		return nil, nil, nil, fmt.Errorf("invalid `custom_models` in augmentations file: expected `[custom_models.\"<model>\"]` tables")
+	}
+	for key, value := range custom {
+		table, isTable := value.(map[string]any)
+		if !isTable {
+			return nil, nil, nil, fmt.Errorf("invalid `custom_models` in augmentations file: expected `[custom_models.\"<model>\"]` tables")
+		}
+		profile := Profile{}
+		maps.Copy(profile, table)
+		customModels[key] = profile
+	}
+	return providerAug, modelAugs, customModels, nil
 }
 
 // ValidateDataDir resolves dataDir to an absolute, cleaned path and reports

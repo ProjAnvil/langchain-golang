@@ -33,6 +33,48 @@ func FinishReasonFields(responseMetadata map[string]any, hasToolCalls bool, hasR
 	return fields
 }
 
+// HasFinishSignal reports whether a provider set any finish field, mirroring
+// Python's _has_finish_signal (_finish_reason.py, #42321): at least one of
+// finish_reason / normalized_finish_reason / finish_state must be present and
+// non-empty on the response metadata of a message or stream chunk — or on the
+// output of a message-finish event. Streams whose chunks never set one are
+// incomplete when the model requires a finish signal.
+func HasFinishSignal(responseMetadata map[string]any) bool {
+	for _, key := range finishReasonKeys {
+		// Python truthiness (`any(metadata.get(key))`, _finish_reason.py
+		// #42321): nil, "", false, zero numbers, and empty containers do
+		// not count as a signal.
+		switch value := responseMetadata[key]; value {
+		case nil, "", false:
+			continue
+		}
+		switch value := responseMetadata[key].(type) {
+		case int:
+			if value == 0 {
+				continue
+			}
+		case int64:
+			if value == 0 {
+				continue
+			}
+		case float64:
+			if value == 0 {
+				continue
+			}
+		case []any:
+			if len(value) == 0 {
+				continue
+			}
+		case map[string]any:
+			if len(value) == 0 {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
 // hasRefusalBlock reports whether the assembled message carries a refusal:
 // a RefusalBlock in its content blocks or an additional_kwargs refusal
 // (the Chat Completions spelling).

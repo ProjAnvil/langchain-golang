@@ -10,7 +10,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -216,6 +218,40 @@ func TestStreamEventsRetryGoldenSequence(t *testing.T) {
 	if errEvent.Data.Error == nil || !strings.Contains(errEvent.Data.Error.Error(), "transient") {
 		t.Fatalf("error payload %#v", errEvent.Data.Error)
 	}
+	// A failed step ends with its input in data.input (#41820, Python
+	// _send_error): the retried attempt's error carries the attempt input.
+	if errEvent.Data.Input != "x" {
+		t.Fatalf("attempt error input %#v, want %q", errEvent.Data.Input, "x")
+	}
+}
+
+// The exhausted-retry shape of Python's test_event_stream_with_retry golden
+// (#41820): when every attempt fails, both the attempt run and the retry run
+// close with on_chain_error, each carrying its own input.
+func TestStreamEventsRetryExhaustedGoldenSequence(t *testing.T) {
+	retryable, err := runnables.NewRetry(esFlakyFunc(99, "transient"), 1)
+	if err != nil {
+		t.Fatalf("new retry: %v", err)
+	}
+	events := esCollect(t, runnables.StreamEvents(
+		t.Context(), retryable, "x", runnables.StreamEventOptions{},
+	), "transient")
+	esAssertNames(t, events,
+		"on_chain_start:retry",
+		"on_chain_start:retry:attempt:1", "on_chain_error:retry:attempt:1",
+		"on_chain_error:retry",
+	)
+	for i, event := range events {
+		if event.Event != "on_chain_error" {
+			continue
+		}
+		if event.Data.Error == nil || !strings.Contains(event.Data.Error.Error(), "transient") {
+			t.Fatalf("event %d error payload %#v", i, event.Data.Error)
+		}
+		if event.Data.Input != "x" {
+			t.Fatalf("event %d error input %#v, want %q", i, event.Data.Input, "x")
+		}
+	}
 }
 
 func TestStreamEventsWithFallbacksGoldenSequence(t *testing.T) {
@@ -236,6 +272,109 @@ func TestStreamEventsWithFallbacksGoldenSequence(t *testing.T) {
 	root := events[0].RunID
 	if events[1].RunID == root || events[3].RunID == root || events[1].RunID == events[3].RunID {
 		t.Fatal("attempt runs must be distinct children of the root run")
+	}
+}
+
+// esFailFunc is a permanently failing func runnable (Python's _fail in
+// test_runnable_events_v2.py). Under WithFallbacks it surfaces as the
+// "fallback:primary" child run.
+func esFailFunc(msg string) runnables.Func[string, string] {
+	return runnables.NewFunc(
+		func(_ context.Context, _ string, _ ...runnables.Option) (string, error) {
+			return "", errors.New(msg)
+		},
+		schema.String(""), schema.String(""),
+	)
+}
+
+// Python test_run_that_raises_ends_with_error_event (#41820): a run that
+// raises ends with [start, error] — same run id, the exception in data.error,
+// and the step's input in data.input. The Python test's third leg (a failing
+// retriever) is not portable: Go retrievers emit no retriever lifecycle
+// callbacks yet, so on_retriever_error has no producer (documented on
+// callbackEventNames).
+func TestRunThatRaisesEndsWithErrorEvent(t *testing.T) {
+	t.Run("chain", func(t *testing.T) {
+		events := esCollect(t, runnables.StreamEvents(
+			t.Context(), esFailFunc("chain failed"), "hi", runnables.StreamEventOptions{},
+		), "chain failed")
+		if len(events) != 2 || events[0].Event != "on_chain_start" || events[1].Event != "on_chain_error" {
+			t.Fatalf("events %v, want [on_chain_start on_chain_error]", esNames(events))
+		}
+		if events[0].RunID == "" || events[0].RunID != events[1].RunID {
+			t.Fatalf("run ids %q/%q", events[0].RunID, events[1].RunID)
+		}
+		if events[1].Data.Error == nil || !strings.Contains(events[1].Data.Error.Error(), "chain failed") {
+			t.Fatalf("error payload %#v", events[1].Data.Error)
+		}
+		if events[1].Data.Input != "hi" {
+			t.Fatalf("error input %#v, want %q", events[1].Data.Input, "hi")
+		}
+	})
+
+	t.Run("chat_model", func(t *testing.T) {
+		input := []messages.Message{messages.Human("hi")}
+		model := language.NewFakeChatModel(language.WithStreamError(errors.New("model failed")))
+		events := esCollect(t, runnables.StreamEvents(
+			t.Context(), model, input, runnables.StreamEventOptions{},
+		), "model failed")
+		if len(events) != 2 || events[0].Event != "on_chat_model_start" || events[1].Event != "on_chat_model_error" {
+			t.Fatalf("events %v, want [on_chat_model_start on_chat_model_error]", esNames(events))
+		}
+		if events[0].RunID == "" || events[0].RunID != events[1].RunID {
+			t.Fatalf("run ids %q/%q", events[0].RunID, events[1].RunID)
+		}
+		if events[1].Data.Error == nil || !strings.Contains(events[1].Data.Error.Error(), "model failed") {
+			t.Fatalf("error payload %#v", events[1].Data.Error)
+		}
+		// Python asserts data.input == {"messages": [[HumanMessage("hi")]]}:
+		// the Go chat-model run's input is the message slice itself.
+		got, ok := events[1].Data.Input.([]messages.Message)
+		if !ok || !reflect.DeepEqual(got, input) {
+			t.Fatalf("error input %#v, want the model input", events[1].Data.Input)
+		}
+	})
+}
+
+// Python test_failed_child_of_a_run_that_recovers_still_ends (#41820): a
+// failed child inside a fallback chain still closes with on_chain_error, so
+// every started run has a matching terminal event even though the overall run
+// recovers.
+func TestFailedChildOfARunThatRecoversStillEnds(t *testing.T) {
+	recovering, err := runnables.NewWithFallbacks(esFailFunc("chain failed"), esUpper())
+	if err != nil {
+		t.Fatalf("new fallbacks: %v", err)
+	}
+	events := esCollect(t, runnables.StreamEvents(
+		t.Context(), recovering, "hi", runnables.StreamEventOptions{},
+	), "")
+	var startIDs, endIDs []string
+	for _, event := range events {
+		switch {
+		case strings.HasSuffix(event.Event, "_start"):
+			startIDs = append(startIDs, event.RunID)
+		case strings.HasSuffix(event.Event, "_end"), strings.HasSuffix(event.Event, "_error"):
+			endIDs = append(endIDs, event.RunID)
+		}
+	}
+	slices.Sort(startIDs)
+	slices.Sort(endIDs)
+	if fmt.Sprint(startIDs) != fmt.Sprint(endIDs) {
+		t.Fatalf("starts %v do not pair with terminals %v", startIDs, endIDs)
+	}
+	var errorNames []string
+	for _, event := range events {
+		if event.Event == "on_chain_error" {
+			errorNames = append(errorNames, event.Name)
+			if event.Data.Input != "hi" {
+				t.Fatalf("error input %#v, want %q", event.Data.Input, "hi")
+			}
+		}
+	}
+	// Python asserts the error event name is the failing runnable's ("_fail");
+	// Go's WithFallbacks names its primary child "fallback:primary".
+	if fmt.Sprint(errorNames) != "[fallback:primary]" {
+		t.Fatalf("error event names %v, want [fallback:primary]", errorNames)
 	}
 }
 

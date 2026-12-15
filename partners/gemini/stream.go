@@ -56,6 +56,7 @@ func (m ChatModel) createStream(
 		pump:   pumpDone,
 		cancel: cancel,
 		cfg:    cfg,
+		input:  input,
 		output: messages.AI(""),
 	}, nil
 }
@@ -71,11 +72,15 @@ type streamItem struct {
 // the API reports cumulative counts on every response, so re-emitting them
 // per chunk would overcount aggregating consumers.
 type genaiStream struct {
-	model  string
-	items  <-chan streamItem
-	pump   chan struct{}
+	model string
+	items <-chan streamItem
+	pump  chan struct{}
+	// cancel stops the pump and cancels the underlying HTTP request.
 	cancel context.CancelFunc
 	cfg    runnables.Config
+	// input snapshots the model input so chat_model_error carries it
+	// (#41820): Python's _send_error reports data["input"] for failed runs.
+	input []messages.Message
 
 	finished      bool
 	ended         bool
@@ -127,7 +132,7 @@ func (s *genaiStream) Next(ctx context.Context) (messages.Message, bool, error) 
 			s.finished = true
 			s.ended = true
 			err := fmt.Errorf("gemini %s: stream canceled: %w", s.model, ctx.Err())
-			_ = emit(ctx, s.cfg, callbacks.EventChatModelError, nil, nil, err)
+			_ = emit(ctx, s.cfg, callbacks.EventChatModelError, s.input, nil, err)
 			return messages.Message{}, false, err
 		case item, ok := <-s.items:
 			if !ok {
@@ -138,7 +143,7 @@ func (s *genaiStream) Next(ctx context.Context) (messages.Message, bool, error) 
 				s.finished = true
 				s.ended = true
 				err := mapGenerateError("stream", s.model, item.err)
-				_ = emit(ctx, s.cfg, callbacks.EventChatModelError, nil, nil, err)
+				_ = emit(ctx, s.cfg, callbacks.EventChatModelError, s.input, nil, err)
 				return messages.Message{}, false, err
 			}
 			if chunk, yield := s.handleResponse(item.response); yield {

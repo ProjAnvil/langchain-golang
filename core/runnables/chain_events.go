@@ -48,6 +48,14 @@ type chainRun struct {
 	name     string
 	tags     []string
 	metadata map[string]any
+	// input snapshots the start input so the fail path can attach it to
+	// chain_error (#41820): Python's v2 event handler reports the failing
+	// step's input in data["input"], preferring the explicit on_chain_error
+	// inputs over the run-info inputs (`inputs or run_info["inputs"]`). Go
+	// has no fail site with inputs distinct from the start input, so the
+	// captured start input is the single source and the precedence resolves
+	// to it unconditionally.
+	input any
 }
 
 // startChainRun begins a chain run for one combinator invocation: it emits
@@ -83,6 +91,7 @@ func startChainRunWithConfig(ctx context.Context, cfg Config, defaultName string
 		name:     name,
 		tags:     cfg.Tags,
 		metadata: cfg.Metadata,
+		input:    input,
 	}
 	run.emit(ctx, callbacks.Event{Kind: callbacks.EventChainStart, Input: input})
 	return callbacks.ContextWithManager(ctx, cfg.Callbacks), run
@@ -136,12 +145,20 @@ func (c *chainRun) end(ctx context.Context, output any) {
 	c.emit(ctx, callbacks.Event{Kind: callbacks.EventChainEnd, Output: output})
 }
 
-// fail emits chain_error for err. No-op on a nil run or nil error.
+// fail emits chain_error for err, carrying the run's start input so the v2
+// event surface can report data["input"] for the failed step (#41820, Python
+// _send_error: data = {"error": error, "input": inputs}). No-op on a nil run
+// or nil error.
 func (c *chainRun) fail(ctx context.Context, err error) {
 	if c == nil || err == nil {
 		return
 	}
-	c.emit(ctx, callbacks.Event{Kind: callbacks.EventChainError, Error: err.Error()})
+	c.emit(ctx, callbacks.Event{
+		Kind:  callbacks.EventChainError,
+		Error: err.Error(),
+		Err:   err,
+		Input: c.input,
+	})
 }
 
 // chunk emits chain_stream for one streamed value. No-op on a nil run.

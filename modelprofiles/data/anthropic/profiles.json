@@ -267,6 +267,13 @@
         "open_weights": false,
         "pdf_inputs": true,
         "pdf_tool_message": true,
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+        ],
         "reasoning_output": true,
         "release_date": "2026-10-07",
         "structured_output": false,

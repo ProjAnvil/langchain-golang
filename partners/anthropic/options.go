@@ -7,10 +7,11 @@ import (
 )
 
 const (
-	topPKey          = "anthropic_top_p"
-	topKKey          = "anthropic_top_k"
-	stopSequencesKey = "anthropic_stop_sequences"
-	streamUsageKey   = "anthropic_stream_usage"
+	topPKey                = "anthropic_top_p"
+	topKKey                = "anthropic_top_k"
+	stopSequencesKey       = "anthropic_stop_sequences"
+	streamUsageKey         = "anthropic_stream_usage"
+	requireFinishSignalKey = "anthropic_require_finish_signal"
 )
 
 // WithBetaHeaders sets the anthropic-beta request header to enable beta
@@ -51,4 +52,14 @@ func WithStopSequences(sequences []string) modelconfig.Option {
 // callback-only surface.
 func WithStreamUsage(enabled bool) modelconfig.Option {
 	return modelconfig.WithExtra(streamUsageKey, enabled)
+}
+
+// WithRequireFinishSignal pins the require_finish_signal tri-state, mirroring
+// Python ChatAnthropic(require_finish_signal=...) (#42365): when true a
+// stream that ends without a message_delta stop_reason raises
+// lcerrors.IncompleteStreamError; when false it never does. Unset (the
+// default) defers to RequiresFinishSignal's own-API resolution — on for
+// Anthropic's own API, off for custom base URLs and clients.
+func WithRequireFinishSignal(enabled bool) modelconfig.Option {
+	return modelconfig.WithExtra(requireFinishSignalKey, enabled)
 }

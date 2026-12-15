@@ -450,6 +450,13 @@ func StreamEventFromCallback(e callbacks.Event, parentIDs []string, agg *chatMod
 		if e.Error != "" {
 			data.Error = errors.New(e.Error)
 		}
+		// A failed run ends with the step's input in data["input"], mirroring
+		// Python's _send_error (event_stream.py, #41820): `{"error": error,
+		// "input": inputs}`. The producer attaches the start input (see
+		// chainRun.fail and the chat-model error emissions); a nil Input
+		// projects as absent, matching Python's inputs=None fallback when a
+		// run raised before its start recorded any.
+		data.Input = e.Input
 	}
 	return newStreamEvent(name, e, parentIDs, data)
 }
@@ -470,6 +477,12 @@ func newStreamEvent(event string, e callbacks.Event, parentIDs []string, data St
 // StandardStreamEvent). Kinds absent from the map project to no event.
 // chat_model_protocol is absent by intent: protocol events project through
 // the aggregator path in StreamEventFromCallback.
+//
+// EventRetrieverError maps here (on_retriever_error, #41820) but no Go
+// retriever emits retriever lifecycle callbacks yet — the retriever leg of
+// the Python fix (a retriever that raises ends with on_retriever_error) is
+// therefore projected but never produced; building retriever instrumentation
+// is a pre-existing, separately-tracked gap.
 var callbackEventNames = map[callbacks.EventKind]string{
 	callbacks.EventChainStart:      "on_chain_start",
 	callbacks.EventChainStream:     "on_chain_stream",
