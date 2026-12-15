@@ -168,7 +168,13 @@ func (r ParentDocumentRetriever) GetRelevantDocuments(
 		return nil, err
 	}
 
-	children, err := r.childRetriever.GetRelevantDocuments(ctx, query)
+	// Invoke routes the child-chunk search through the callback boundary:
+	// under an active callback manager the child retriever run nests inside
+	// this retriever's own run. (Python's parent_document_retriever.py calls
+	// the vectorstore directly and has no nested retriever run; the Go port
+	// models the search as a child Retriever, so it participates in the run
+	// tree.)
+	children, err := Invoke(ctx, r.childRetriever, query)
 	if err != nil {
 		return nil, err
 	}

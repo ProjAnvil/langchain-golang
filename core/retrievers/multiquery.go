@@ -152,7 +152,11 @@ func (r MultiQueryRetriever) GetRelevantDocuments(
 		runnables.NewConfig(),
 		variants,
 		func(ctx context.Context, variant string) ([]documents.Document, error) {
-			return r.base.GetRelevantDocuments(ctx, variant)
+			// Invoke routes the base retrieval through the callback boundary
+			// (multi_query.py passes run_manager.get_child() to
+			// self.retriever.invoke): under an active manager each variant's
+			// base run is a child of this retriever's own run.
+			return Invoke(ctx, r.base, variant)
 		},
 	)
 	if err != nil {

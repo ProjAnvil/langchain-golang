@@ -52,12 +52,20 @@ func (r MergerRetriever) GetRelevantDocuments(
 		return nil, err
 	}
 
+	// Each member routes through the callback boundary with the per-member
+	// tag Python's merger_retriever.py attaches
+	// (run_manager.get_child(f"retriever_{i + 1}")); under an active manager
+	// every member run is a child of this retriever's own run.
+	indexes := make([]int, len(r.retrievers))
+	for i := range indexes {
+		indexes[i] = i
+	}
 	results, err := runnables.ParallelMap(
 		ctx,
 		runnables.NewConfig(),
-		r.retrievers,
-		func(ctx context.Context, member Retriever) ([]documents.Document, error) {
-			return member.GetRelevantDocuments(ctx, query)
+		indexes,
+		func(ctx context.Context, i int) ([]documents.Document, error) {
+			return Invoke(ctx, r.retrievers[i], query, runnables.WithTags(fmt.Sprintf("retriever_%d", i+1)))
 		},
 	)
 	if err != nil {

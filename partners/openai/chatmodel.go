@@ -70,6 +70,27 @@ type ChatModel struct {
 	// this (base.py:7-11 module docstring delegates non-standard fields to
 	// provider packages).
 	reasoningContentKwargs bool
+	// reasoningDetailsKwargs opts the Chat Completions paths into additionally
+	// capturing the OpenRouter `reasoning_details` arrays (response message
+	// field and stream deltas) in additional_kwargs["reasoning_details"],
+	// list-concatenating across chunks like Python's AIMessageChunk.__add__
+	// (merge_lists). This is the Go stand-in for
+	// langchain_openrouter._convert_dict_to_message/_convert_chunk_to_message_chunk
+	// (chat_models.py:1366-1369, 1453-1456). It is deliberately separate from
+	// reasoningContentKwargs so deepseek's wire contract stays unchanged —
+	// langchain_deepseek does NOT capture reasoning_details (chat_models.py:
+	// 435-487 captures only the reasoning text).
+	reasoningDetailsKwargs bool
+	// reasoningReplay opts the Chat Completions request builder into
+	// serializing assistant-message reasoning kwargs back onto the wire:
+	// additional_kwargs["reasoning_content"] becomes the `reasoning` field and
+	// additional_kwargs["reasoning_details"] the `reasoning_details` field
+	// (merged with the faithful port of _merge_reasoning_details and with
+	// `rs_`-prefixed ephemeral ids stripped, mirroring
+	// langchain_openrouter._convert_message_to_dict, chat_models.py:1366-1369).
+	// Required for multi-turn tool loops against OpenRouter, which rejects
+	// fragmented details with BadRequestResponseError otherwise.
+	reasoningReplay bool
 	// Sampling knobs mirroring Python BaseChatOpenAI's optional fields
 	// (chat_models/base.py:753-781, 963). All are sent on the Chat
 	// Completions API; only top_p also applies to the Responses API
@@ -290,6 +311,41 @@ func (m ChatModel) WithReasoningEffort(effort string) ChatModel {
 func (m ChatModel) WithReasoningContentKwargs() ChatModel {
 	next := m
 	next.reasoningContentKwargs = true
+	return next
+}
+
+// WithReasoningDetailsKwargs returns a copy of the model that additionally
+// captures OpenRouter's `reasoning_details` arrays on the Chat Completions
+// paths: the non-stream message carries the response's details whole and each
+// stream chunk carries its delta's slice, both in
+// additional_kwargs["reasoning_details"] (truthy-gated like Python's
+// `if reasoning_details := ...` — an empty array does not surface). Mirrors
+// langchain_openrouter._convert_dict_to_message / _convert_chunk_to_message_chunk
+// (chat_models.py:1366-1369, 1453-1456). Independent from
+// WithReasoningContentKwargs so providers that must not capture details
+// (deepseek) keep their exact wire contract; OpenRouter composes both
+// options. The stream-end aggregate list-concatenates the slices like
+// Python's chunk __add__ (merge_lists).
+func (m ChatModel) WithReasoningDetailsKwargs() ChatModel {
+	next := m
+	next.reasoningDetailsKwargs = true
+	return next
+}
+
+// WithReasoningReplay returns a copy of the model that serializes
+// assistant-message reasoning kwargs back onto the Chat Completions wire:
+// additional_kwargs["reasoning_content"] rides the `reasoning` field and
+// additional_kwargs["reasoning_details"] the `reasoning_details` field, the
+// latter merged (consecutive same-(type, index) fragments collapsed, text
+// concatenated, other keys last-non-None-wins) and stripped of `rs_`-prefixed
+// ephemeral ids. This is the Go stand-in for
+// langchain_openrouter._convert_message_to_dict's assistant branch
+// (chat_models.py:1320-1329), which is required for multi-turn conversations:
+// the fragmented details streaming produced are rejected by the provider with
+// BadRequestResponseError (`Invalid signature`) when replayed unmerged.
+func (m ChatModel) WithReasoningReplay() ChatModel {
+	next := m
+	next.reasoningReplay = true
 	return next
 }
 

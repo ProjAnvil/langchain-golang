@@ -67,7 +67,11 @@ func (r ContextualCompressionRetriever) GetRelevantDocuments(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	docs, err := r.baseRetriever.GetRelevantDocuments(ctx, query)
+	// Invoke routes the base retrieval through the callback boundary: under
+	// an active callback manager the base run is a child of this retriever's
+	// own run (Python's contextual_compression.py passes
+	// run_manager.get_child() to base_retriever.invoke).
+	docs, err := Invoke(ctx, r.baseRetriever, query)
 	if err != nil {
 		return nil, err
 	}

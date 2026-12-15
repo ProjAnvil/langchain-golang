@@ -476,13 +476,10 @@ func newStreamEvent(event string, e callbacks.Event, parentIDs []string, data St
 // callbackEventNames maps callback kinds to the v2 event names (Python
 // StandardStreamEvent). Kinds absent from the map project to no event.
 // chat_model_protocol is absent by intent: protocol events project through
-// the aggregator path in StreamEventFromCallback.
-//
-// EventRetrieverError maps here (on_retriever_error, #41820) but no Go
-// retriever emits retriever lifecycle callbacks yet — the retriever leg of
-// the Python fix (a retriever that raises ends with on_retriever_error) is
-// therefore projected but never produced; building retriever instrumentation
-// is a pre-existing, separately-tracked gap.
+// the aggregator path in StreamEventFromCallback. The retriever kinds have a
+// producer since the retriever callback boundary (core/retrievers Invoke /
+// AsRunnable, #41820): a retriever that fails now ends its run with
+// on_retriever_error carrying data.error + data.input.
 var callbackEventNames = map[callbacks.EventKind]string{
 	callbacks.EventChainStart:      "on_chain_start",
 	callbacks.EventChainStream:     "on_chain_stream",

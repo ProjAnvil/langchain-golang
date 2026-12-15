@@ -15,10 +15,11 @@ import (
 // TestProvidersTable pins the static descriptor for every provider this
 // package registers: registry name, default base URL (the Python SDK default
 // each langchain_* package relies on), API key env var, base URL env var,
-// default model, and the reasoning surfacing opt-in (deepseek only — Python's
-// langchain_deepseek subclasses the shared conversion). These values are the
-// contract Python parity is built on, so they are asserted verbatim rather
-// than derived.
+// default model, the reasoning surfacing opt-ins (deepseek: text only;
+// openrouter: text + reasoning_details capture and outbound replay — the
+// Python subclass behaviors), and fireworks' pinned finish-signal default
+// (#42352). These values are the contract Python parity is built on, so they
+// are asserted verbatim rather than derived.
 func TestProvidersTable(t *testing.T) {
 	want := map[string]CompatProvider{
 		"deepseek": {
@@ -30,11 +31,12 @@ func TestProvidersTable(t *testing.T) {
 			surfaceReasoning: true,
 		},
 		"fireworks": {
-			Name:           "fireworks",
-			DefaultBaseURL: "https://api.fireworks.ai/inference/v1",
-			DefaultModel:   "accounts/fireworks/models/llama-v3p1-8b-instruct",
-			APIKeyEnv:      "FIREWORKS_API_KEY",
-			BaseURLEnv:     "FIREWORKS_API_BASE",
+			Name:                "fireworks",
+			DefaultBaseURL:      "https://api.fireworks.ai/inference/v1",
+			DefaultModel:        "accounts/fireworks/models/llama-v3p1-8b-instruct",
+			APIKeyEnv:           "FIREWORKS_API_KEY",
+			BaseURLEnv:          "FIREWORKS_API_BASE",
+			requireFinishSignal: true,
 		},
 		"groq": {
 			Name:           "groq",
@@ -51,11 +53,14 @@ func TestProvidersTable(t *testing.T) {
 			BaseURLEnv:     "MISTRAL_BASE_URL",
 		},
 		"openrouter": {
-			Name:           "openrouter",
-			DefaultBaseURL: "https://openrouter.ai/api/v1",
-			DefaultModel:   "openrouter/auto",
-			APIKeyEnv:      "OPENROUTER_API_KEY",
-			BaseURLEnv:     "OPENROUTER_API_BASE",
+			Name:                    "openrouter",
+			DefaultBaseURL:          "https://openrouter.ai/api/v1",
+			DefaultModel:            "openrouter/auto",
+			APIKeyEnv:               "OPENROUTER_API_KEY",
+			BaseURLEnv:              "OPENROUTER_API_BASE",
+			surfaceReasoning:        true,
+			surfaceReasoningDetails: true,
+			replayReasoning:         true,
 		},
 		"perplexity": {
 			Name:           "perplexity",
@@ -98,6 +103,15 @@ func TestProvidersTable(t *testing.T) {
 		}
 		if got.surfaceReasoning != exp.surfaceReasoning {
 			t.Errorf("%s surfaceReasoning: got %v want %v", got.Name, got.surfaceReasoning, exp.surfaceReasoning)
+		}
+		if got.surfaceReasoningDetails != exp.surfaceReasoningDetails {
+			t.Errorf("%s surfaceReasoningDetails: got %v want %v", got.Name, got.surfaceReasoningDetails, exp.surfaceReasoningDetails)
+		}
+		if got.replayReasoning != exp.replayReasoning {
+			t.Errorf("%s replayReasoning: got %v want %v", got.Name, got.replayReasoning, exp.replayReasoning)
+		}
+		if got.requireFinishSignal != exp.requireFinishSignal {
+			t.Errorf("%s requireFinishSignal: got %v want %v", got.Name, got.requireFinishSignal, exp.requireFinishSignal)
 		}
 	}
 

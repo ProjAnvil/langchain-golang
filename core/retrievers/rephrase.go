@@ -95,5 +95,9 @@ func (r RePhraseQueryRetriever) GetRelevantDocuments(
 		return nil, fmt.Errorf("re-phrase query: %w", err)
 	}
 	rephrased = strings.TrimSpace(rephrased)
-	return r.retriever.GetRelevantDocuments(ctx, rephrased)
+	// Invoke routes the wrapped retrieval through the callback boundary
+	// (re_phraser.py passes run_manager.get_child() to self.retriever.invoke):
+	// under an active manager the wrapped run is a child of this retriever's
+	// own run.
+	return Invoke(ctx, r.retriever, rephrased)
 }

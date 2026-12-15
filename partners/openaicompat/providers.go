@@ -68,8 +68,41 @@ type CompatProvider struct {
 	// additional_kwargs["reasoning_content"]. This is the Go stand-in for the
 	// Python provider package subclassing BaseChatOpenAI's conversion
 	// (langchain_deepseek.ChatDeepSeek, chat_models.py:435-448, 470-487);
-	// currently deepseek only.
+	// currently deepseek and openrouter.
 	surfaceReasoning bool
+	// surfaceReasoningDetails additionally opts the provider's ChatModel into
+	// the OpenRouter reasoning_details capture (WithReasoningDetailsKwargs):
+	// the non-stream message and each stream chunk carry the structured
+	// reasoning_details array in additional_kwargs["reasoning_details"],
+	// list-concatenating across chunks like Python's chunk add. Mirrors
+	// langchain_openrouter._convert_dict_to_message /
+	// _convert_chunk_to_message_chunk (chat_models.py:1366-1369, 1453-1456).
+	// Deliberately separate from surfaceReasoning: langchain_deepseek does
+	// NOT capture reasoning_details, so deepseek's wire contract is preserved
+	// by leaving this off there.
+	surfaceReasoningDetails bool
+	// replayReasoning opts the provider's ChatModel into outbound reasoning
+	// replay (WithReasoningReplay): assistant messages carrying the captured
+	// kwargs serialize `reasoning` / `reasoning_details` back onto the wire,
+	// the details merged (consecutive same-(type, index) fragments collapsed)
+	// and `rs_`-prefixed ephemeral ids stripped — the Go stand-in for
+	// langchain_openrouter._convert_message_to_dict's assistant branch
+	// (chat_models.py:1320-1329), required for multi-turn tool loops.
+	replayReasoning bool
+	// requireFinishSignal pins the built ChatModel's finish-signal check on
+	// (WithRequireFinishSignal(true)), the Go stand-in for a Python
+	// integration overriding _requires_finish_signal to
+	// `require_finish_signal is not False` (langchain_fireworks.ChatFireworks,
+	// commit 044f21ae56 / #42352): the check is ON by default even behind a
+	// custom base URL, and only an explicit opt-out turns it off. In Go the
+	// opt-out is calling WithRequireFinishSignal(false) on the returned model
+	// — the option overwrites the pin (last write wins). The factory cannot
+	// see a user's pre-set constructor value the way Python's
+	// require_finish_signal=False field would be visible inside the class: it
+	// receives only (model string, opts map), so the pin is applied last and
+	// a later explicit WithRequireFinishSignal(false) on the returned value
+	// is the documented opt-out ordering.
+	requireFinishSignal bool
 }
 
 // headerDefault is one default request header with an env override.
@@ -98,6 +131,9 @@ var providers = []CompatProvider{
 		// and each stream chunk carry the reasoning text in
 		// additional_kwargs["reasoning_content"], with OpenRouter's
 		// "reasoning" spelling as fallback (DeepSeek models via OpenRouter).
+		// reasoning_details is deliberately NOT captured: Python deepseek
+		// reads only the reasoning text, so surfaceReasoningDetails stays off
+		// and the shared details hook cannot change deepseek's wire contract.
 		//
 		// Known limitations vs Python:
 		//   - Python routes strict structured output through a beta base URL
@@ -118,11 +154,23 @@ var providers = []CompatProvider{
 		// DefaultModel is the package's historic default, removed from
 		// Python in April 2025 (the model is now required there); model IDs
 		// are "accounts/fireworks/models/..." namespaced.
-		Name:           "fireworks",
-		DefaultBaseURL: "https://api.fireworks.ai/inference/v1",
-		DefaultModel:   "accounts/fireworks/models/llama-v3p1-8b-instruct",
-		APIKeyEnv:      "FIREWORKS_API_KEY",
-		BaseURLEnv:     "FIREWORKS_API_BASE",
+		//
+		// The finish-signal check is pinned ON (requireFinishSignal,
+		// WithRequireFinishSignal(true)) mirroring ChatFireworks'
+		// _requires_finish_signal override — `self.require_finish_signal is
+		// not False` (commit 044f21ae56 / #42352): Fireworks ends every
+		// complete chat stream with a finish_reason chunk, so a stream
+		// without one was cut off, custom base URL included. Opt-out in Go:
+		// WithRequireFinishSignal(false) on the returned model overwrites the
+		// pin (the factory only receives model string + opts map, so it
+		// cannot observe a Python-style constructor require_finish_signal=
+		// False; the later call is the documented ordering).
+		Name:                "fireworks",
+		DefaultBaseURL:      "https://api.fireworks.ai/inference/v1",
+		DefaultModel:        "accounts/fireworks/models/llama-v3p1-8b-instruct",
+		APIKeyEnv:           "FIREWORKS_API_KEY",
+		BaseURLEnv:          "FIREWORKS_API_BASE",
+		requireFinishSignal: true,
 	},
 	{
 		// langchain_groq.ChatGroq uses the groq SDK (default base
@@ -176,16 +224,27 @@ var providers = []CompatProvider{
 		// Python requires an explicit model, so this default is Go-side
 		// sugar for Resolve calls without a model.
 		//
+		// The response reasoning fields mirror the Python subclass overrides
+		// (chat_models.py:1320-1329, 1366-1369, 1453-1456): `reasoning` and
+		// `reasoning_details` surface in additional_kwargs on the non-stream
+		// message and per stream chunk (details list-concatenating across
+		// chunks), and assistant messages replay both onto the wire
+		// (reasoning_details merged and `rs_` ids stripped) so multi-turn
+		// tool loops round-trip. Both the capture and replay are
+		// openrouter-only opt-ins: langchain_deepseek captures the reasoning
+		// text but not reasoning_details.
+		//
 		// Known limitations vs Python: provider routing prefs (route,
-		// provider order, plugins), OpenRouter-only fallback metadata, and the
-		// response reasoning fields (reasoning / reasoning_details into
-		// additional_kwargs and their multi-turn replay, chat_models.py:1320-
-		// 1329, 1366-1369, 1453-1456) are not modeled.
-		Name:           "openrouter",
-		DefaultBaseURL: "https://openrouter.ai/api/v1",
-		DefaultModel:   "openrouter/auto",
-		APIKeyEnv:      "OPENROUTER_API_KEY",
-		BaseURLEnv:     "OPENROUTER_API_BASE",
+		// provider order, plugins) and OpenRouter-only fallback metadata are
+		// not modeled.
+		Name:                    "openrouter",
+		DefaultBaseURL:          "https://openrouter.ai/api/v1",
+		DefaultModel:            "openrouter/auto",
+		APIKeyEnv:               "OPENROUTER_API_KEY",
+		BaseURLEnv:              "OPENROUTER_API_BASE",
+		surfaceReasoning:        true,
+		surfaceReasoningDetails: true,
+		replayReasoning:         true,
 		defaultHeaders: []headerDefault{
 			{Header: "HTTP-Referer", Env: "OPENROUTER_APP_URL", Fallback: "https://docs.langchain.com"},
 			{Header: "X-Title", Env: "OPENROUTER_APP_TITLE", Fallback: "LangChain"},
@@ -275,6 +334,19 @@ func compatFactory(p CompatProvider) chatmodels.ProviderFactory {
 		chatModel := openaipartner.NewChatModel(configOpts...).WithChatCompletions()
 		if p.surfaceReasoning {
 			chatModel = chatModel.WithReasoningContentKwargs()
+		}
+		if p.surfaceReasoningDetails {
+			chatModel = chatModel.WithReasoningDetailsKwargs()
+		}
+		if p.replayReasoning {
+			chatModel = chatModel.WithReasoningReplay()
+		}
+		// Pinned last: the returned value carries the pin, and a user's
+		// explicit WithRequireFinishSignal(false) on it overwrites the pin
+		// (last write wins) — the documented opt-out ordering, since the
+		// factory cannot see a Python-style pre-set constructor false.
+		if p.requireFinishSignal {
+			chatModel = chatModel.WithRequireFinishSignal(true)
 		}
 		return chatModel, nil
 	}
