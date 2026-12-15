@@ -105,6 +105,36 @@ func (m AzureChatModel) WithStreamChunkTimeout(d time.Duration) AzureChatModel {
 	return next
 }
 
+// WithRequireFinishSignal returns a copy of the model with
+// require_finish_signal pinned, passing through to the embedded ChatModel
+// (mirrors ChatModel.WithRequireFinishSignal, #42351).
+func (m AzureChatModel) WithRequireFinishSignal(enabled bool) AzureChatModel {
+	next := m
+	next.chat = m.chat.WithRequireFinishSignal(enabled)
+	return next
+}
+
+// RequiresFinishSignal implements language.FinishSignalChecker with the Azure
+// resolution: an explicit WithRequireFinishSignal pin wins; the default is
+// off. Python's AzureChatOpenAI inherits BaseChatOpenAI's
+// _requires_finish_signal (base.py:2091-2100) but its openai_api_base is
+// always set, so the own-API default resolves False there (#42351) — the
+// embedded ChatModel's own resolution cannot be reused because its
+// unset-or-default base URL heuristic would wrongly treat the Azure wrapper's
+// default config as own-API.
+func (m AzureChatModel) RequiresFinishSignal() bool {
+	return m.finishSignalRequired()
+}
+
+// finishSignalRequired resolves the finish-signal requirement for the Azure
+// stream path (see RequiresFinishSignal).
+func (m AzureChatModel) finishSignalRequired() bool {
+	if m.chat.requireFinishSignal != nil {
+		return *m.chat.requireFinishSignal
+	}
+	return false
+}
+
 func (m AzureChatModel) Invoke(ctx context.Context, input []messages.Message, opts ...runnables.Option) (messages.Message, error) {
 	request, err := m.chat.buildChatCompletionsRequest(input)
 	if err != nil {
@@ -186,13 +216,15 @@ func (m AzureChatModel) createStream(ctx context.Context, input []messages.Messa
 	}
 
 	return &chatCompletionsStream{
-		ctx:          ctx,
-		cancel:       cancel,
-		body:         resp.Body,
-		scanner:      bufio.NewScanner(resp.Body),
-		cfg:          cfg,
-		toolCalls:    make(map[int]*streamToolCall),
-		chunkTimeout: m.chat.streamChunkTimeout,
-		model:        m.chat.config.Model,
+		ctx:                 ctx,
+		cancel:              cancel,
+		body:                resp.Body,
+		scanner:             bufio.NewScanner(resp.Body),
+		cfg:                 cfg,
+		toolCalls:           make(map[int]*streamToolCall),
+		chunkTimeout:        m.chat.streamChunkTimeout,
+		model:               m.chat.config.Model,
+		requireFinishSignal: m.finishSignalRequired(),
+		className:           "AzureChatOpenAI",
 	}, nil
 }

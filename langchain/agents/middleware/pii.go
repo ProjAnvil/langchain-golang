@@ -2,12 +2,15 @@ package middleware
 
 import (
 	"context"
+	"errors"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
 
+	"github.com/projanvil/langchain-golang/core/callbacks"
 	"github.com/projanvil/langchain-golang/core/messages"
+	agenttools "github.com/projanvil/langchain-golang/langchain/tools"
 )
 
 type PIIMiddleware struct {
@@ -94,7 +97,10 @@ func (m *PIIMiddleware) BeforeModel(ctx context.Context, state map[string]any) (
 	modified := false
 	if m.ApplyToInput {
 		for i := len(next) - 1; i >= 0; i-- {
-			if next[i].Role != messages.RoleHuman || next[i].Content == "" {
+			if next[i].Role != messages.RoleHuman {
+				continue
+			}
+			if next[i].Content == "" && len(next[i].ContentBlocks) == 0 {
 				continue
 			}
 			updated, matches, err := m.rule.Apply(next[i].Content)
@@ -103,6 +109,17 @@ func (m *PIIMiddleware) BeforeModel(ctx context.Context, state map[string]any) (
 			}
 			if len(matches) > 0 {
 				next[i].Content = updated
+				modified = true
+			}
+			// Block-list content (Python passes the whole content — string or
+			// block list — through _process_content, pii.py:730): redact the
+			// text of each block in place, preserving the block shapes.
+			blocks, blocksChanged, berr := m.redactContentBlocks(next[i].ContentBlocks)
+			if berr != nil {
+				return nil, berr
+			}
+			if blocksChanged {
+				next[i].ContentBlocks = blocks
 				modified = true
 			}
 			break
@@ -118,7 +135,10 @@ func (m *PIIMiddleware) BeforeModel(ctx context.Context, state map[string]any) (
 		}
 		if lastAI >= 0 {
 			for i := lastAI + 1; i < len(next); i++ {
-				if next[i].Role != messages.RoleTool || next[i].Content == "" {
+				if next[i].Role != messages.RoleTool {
+					continue
+				}
+				if next[i].Content == "" && len(next[i].ContentBlocks) == 0 {
 					continue
 				}
 				updated, matches, err := m.rule.Apply(next[i].Content)
@@ -127,6 +147,14 @@ func (m *PIIMiddleware) BeforeModel(ctx context.Context, state map[string]any) (
 				}
 				if len(matches) > 0 {
 					next[i].Content = updated
+					modified = true
+				}
+				blocks, blocksChanged, berr := m.redactContentBlocks(next[i].ContentBlocks)
+				if berr != nil {
+					return nil, berr
+				}
+				if blocksChanged {
+					next[i].ContentBlocks = blocks
 					modified = true
 				}
 			}
@@ -164,6 +192,132 @@ func (m *PIIMiddleware) AfterModel(ctx context.Context, state map[string]any) (m
 	return nil, nil
 }
 
+// WrapModelCall implements WrapModelCallHook (Python's
+// `AgentMiddleware.wrap_model_call`, langchain PR #41580): with
+// apply_to_output, the model call runs hidden from the messages stream and its
+// AIMessages are redacted BEFORE the model node writes them to state — so
+// stream() consumers, checkpoints and state history never see the raw text,
+// and the reply reaches the messages projection once, as a whole message.
+// Without apply_to_output the hook is a pass-through.
+//
+// Stream hiding rides the CONTEXT, not the model: the call runs under
+// callbacks.WithInternalCall (the Go analog of Python's TAG_NOSTREAM), which
+// the graph's messages-mode bridge drops. Because the marker is a context
+// value, a model swapped in by a later middleware is covered too, and nothing
+// can be un-hidden by a model carrying its own stream preferences. Trade-offs
+// match Python: model tokens no longer stream (the model node suppresses
+// model_delta emissions for hidden calls — see invokeModelStreaming), while
+// tracing-style surfaces keep seeing the raw reply.
+//
+// Raises (returns) PIIDetectionError under the block strategy before any PII
+// is written, so a ModelFallbackMiddleware listed BEFORE this middleware sees
+// the raise and tries its fallback models.
+func (m *PIIMiddleware) WrapModelCall(ctx context.Context, request ModelRequest, handler ModelHandler) (ModelResponse, error) {
+	if !m.ApplyToOutput {
+		return handler(ctx, request)
+	}
+	response, err := handler(callbacks.WithInternalCall(ctx), request)
+	if err != nil {
+		return ModelResponse{}, err
+	}
+	result := make([]messages.Message, len(response.Result))
+	changedAny := false
+	for i, msg := range response.Result {
+		if msg.Role != messages.RoleAI {
+			result[i] = msg
+			continue
+		}
+		redacted, changed, rerr := m.redactAIMessage(msg)
+		if rerr != nil {
+			return ModelResponse{}, rerr
+		}
+		result[i] = redacted
+		changedAny = changedAny || changed
+	}
+	if !changedAny {
+		return response, nil
+	}
+	response.Result = result
+	return response, nil
+}
+
+// WrapToolCall implements WrapToolCallHook (Python's
+// `AgentMiddleware.wrap_tool_call`, langchain PR #41580): with
+// apply_to_tool_results, the tool's result message is redacted BEFORE the
+// tools node writes it — covering the tools-mode tool-finished payload, the
+// agent's tool_end event and the state update, which all derive from the wrap
+// chain's return value. Without apply_to_tool_results the hook is a
+// pass-through.
+//
+// Divergences from Python, both driven by the Go port's shape:
+//   - Python additionally tags the invoked tool copy with TAG_NOSTREAM so the
+//     tool's lifecycle events drop out of the tools stream mode entirely. The
+//     Go tools stream mode is fed by langgraph's tools bridge, which ignores
+//     the event context (and the emit sites sit outside this wrap chain), so
+//     the lifecycle events still appear; their RESULT-bearing payloads carry
+//     the redacted content, so no PII streams with them.
+//   - Python's wrap_tool_call also redacts the ToolMessages inside a Command
+//     update or a list result. The Go wrap chain is message-only: a Command
+//     rides Result.Artifact past it (create_agent's tools node), so
+//     Command/list shapes have no wrap-chain hook. The BeforeModel backstop
+//     (apply_to_tool_results) still redacts committed tool messages before
+//     the next model call.
+//
+// Under the block strategy the raise fails the run: PIIDetectionError is
+// returned wrapped in agenttools.UnhandledToolError — the sentinel the
+// ToolNode's runOne-level conversion unwraps to re-raise the original error
+// unconverted (Python's create_agent ToolNode uses the default
+// handle_tool_errors, whose handler re-raises every non-invocation error, so
+// the exception propagates there too) — before any PII streams or persists.
+func (m *PIIMiddleware) WrapToolCall(ctx context.Context, request ToolCallRequest, handler ToolHandler) (messages.Message, error) {
+	if !m.ApplyToToolResults {
+		return handler(ctx, request)
+	}
+	msg, err := handler(ctx, request)
+	if err != nil {
+		return messages.Message{}, err
+	}
+	if msg.Content == "" && len(msg.ContentBlocks) == 0 {
+		return msg, nil
+	}
+	if msg.Content != "" {
+		redacted, matches, rerr := m.rule.Apply(msg.Content)
+		if rerr != nil {
+			var piiErr PIIDetectionError
+			if errors.As(rerr, &piiErr) {
+				// Python: the exception propagates (the ToolNode's default error
+				// handler re-raises it), failing the run before anything is
+				// written; the Go conversion gate needs the decline sentinel.
+				return messages.Message{}, &agenttools.UnhandledToolError{Err: rerr}
+			}
+			return messages.Message{}, rerr
+		}
+		if len(matches) > 0 {
+			msg.Content = redacted
+		}
+	}
+	// Block-list results (Python's _redact_tool_result routes the ToolMessage
+	// through _redact_message → _process_content, which handles block content):
+	// redact block text before the message lands in state.
+	blocks, blocksChanged, berr := m.redactContentBlocks(msg.ContentBlocks)
+	if berr != nil {
+		var piiErr PIIDetectionError
+		if errors.As(berr, &piiErr) {
+			return messages.Message{}, &agenttools.UnhandledToolError{Err: berr}
+		}
+		return messages.Message{}, berr
+	}
+	if blocksChanged {
+		msg.ContentBlocks = blocks
+	}
+	return msg, nil
+}
+
+// redactAIMessage redacts an AI message's content surfaces: the plain Content
+// string, each text-bearing block of ContentBlocks (langchain PR #41580 —
+// partners send block-list content alongside the plain string, and blocks that
+// passed through raw would land PII in state/checkpoints AND re-send it to the
+// provider on the next turn), tool-call args, and invalid-tool-call args.
 func (m *PIIMiddleware) redactAIMessage(message messages.Message) (messages.Message, bool, error) {
 	changed := false
 	if message.Content != "" {
@@ -173,6 +327,16 @@ func (m *PIIMiddleware) redactAIMessage(message messages.Message) (messages.Mess
 		}
 		if len(matches) > 0 {
 			message.Content = updated
+			changed = true
+		}
+	}
+	if len(message.ContentBlocks) > 0 {
+		blocks, blocksChanged, err := m.redactContentBlocks(message.ContentBlocks)
+		if err != nil {
+			return messages.Message{}, false, err
+		}
+		if blocksChanged {
+			message.ContentBlocks = blocks
 			changed = true
 		}
 	}
@@ -222,6 +386,70 @@ func (m *PIIMiddleware) redactMapStrings(input map[string]any) (map[string]any, 
 		if len(matches) > 0 {
 			out[key] = updated
 			changed = true
+		}
+	}
+	return out, changed, nil
+}
+
+// redactContentBlocks redacts the text of each text-bearing block in blocks,
+// mirroring Python's _process_content block-list branch (pii.py:730-750, which
+// processes every block's "text" value): a TextBlock's or PlainTextBlock's
+// Text, and the "text" key of a NonStandardContentBlock's payload (the escape
+// hatch provider dict blocks land in), are redacted in place; non-text blocks
+// (image/audio/file/video, reasoning — whose field is "reasoning", not
+// "text" — refusal, tool-call blocks) pass through untouched; the block list
+// keeps its shape and order, so block-list content never collapses into a
+// stringified repr.
+func (m *PIIMiddleware) redactContentBlocks(blocks []messages.ContentBlock) ([]messages.ContentBlock, bool, error) {
+	if len(blocks) == 0 {
+		return nil, false, nil
+	}
+	out := make([]messages.ContentBlock, len(blocks))
+	changed := false
+	for i, block := range blocks {
+		switch b := block.(type) {
+		case messages.TextBlock:
+			if b.Text != "" {
+				updated, matches, err := m.rule.Apply(b.Text)
+				if err != nil {
+					return nil, false, err
+				}
+				if len(matches) > 0 {
+					b.Text = updated
+					changed = true
+				}
+			}
+			out[i] = b
+		case messages.PlainTextBlock:
+			if b.Text != "" {
+				updated, matches, err := m.rule.Apply(b.Text)
+				if err != nil {
+					return nil, false, err
+				}
+				if len(matches) > 0 {
+					b.Text = updated
+					changed = true
+				}
+			}
+			out[i] = b
+		case messages.NonStandardContentBlock:
+			if text, ok := b.Value["text"].(string); ok && text != "" {
+				updated, matches, err := m.rule.Apply(text)
+				if err != nil {
+					return nil, false, err
+				}
+				if len(matches) > 0 {
+					// Copy-on-write: clone the payload so the caller's block
+					// (and every other holder of the map) keeps its original.
+					value := cloneAnyMap(b.Value)
+					value["text"] = updated
+					b.Value = value
+					changed = true
+				}
+			}
+			out[i] = b
+		default:
+			out[i] = block
 		}
 	}
 	return out, changed, nil

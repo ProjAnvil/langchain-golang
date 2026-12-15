@@ -100,6 +100,20 @@ type ToolBinder interface {
 	BindToolsWithOptions(boundTools []tools.Tool, opts BindToolsOptions) (ChatModel, error)
 }
 
+// FinishSignalChecker is the optional capability interface for chat models
+// that know whether their streams must end with a finish signal. It is the Go
+// stand-in for Python's require_finish_signal tri-state plus the integration
+// override of _requires_finish_signal (chat_models.py:618-641, #42321):
+// Python's BaseChatModel defaults the check off (bool(None)) and integrations
+// whose APIs always send a finish signal override the hook to
+// `require_finish_signal is not False`; Go has no base-class hook, so models
+// implement RequiresFinishSignal() to report the effective value and
+// StreamEvents consults the interface. Core's default stays off: a ChatModel
+// that does not implement the interface is never checked.
+type FinishSignalChecker interface {
+	RequiresFinishSignal() bool
+}
+
 // FakeChatModel is a deterministic chat model for unit tests and standard
 // conformance suites.
 type FakeChatModel struct {
@@ -107,6 +121,8 @@ type FakeChatModel struct {
 	responses       []messages.Message
 	responseIdx     int
 	streamChunks    []messages.Message
+	invokeError     error
+	streamError     error
 	boundTools      []tools.Tool
 	boundToolChoice ToolChoice
 	capabilities    ChatModelCapabilities
@@ -145,6 +161,35 @@ func WithStreamChunks(chunks ...messages.Message) FakeChatModelOption {
 	}
 }
 
+// WithInvokeError makes Invoke fail with err right after the start event
+// (#41820 test support): the emitted chat_model_error carries the model
+// input, the same shape the partner adapters emit on invoke failures.
+func WithInvokeError(err error) FakeChatModelOption {
+	return func(model *FakeChatModel) {
+		model.invokeError = err
+	}
+}
+
+// WithStreamError makes Stream fail on the first pull (#41820 test support):
+// the start event is emitted, then the wrapped stream errors and
+// callbackStream emits chat_model_error carrying the model input.
+func WithStreamError(err error) FakeChatModelOption {
+	return func(model *FakeChatModel) {
+		model.streamError = err
+	}
+}
+
+// errStream is a Stream whose first Next returns a fixed error.
+type errStream struct {
+	err error
+}
+
+func (s *errStream) Next(context.Context) (messages.Message, bool, error) {
+	return messages.Message{}, false, s.err
+}
+
+func (s *errStream) Close() error { return nil }
+
 // WithCapabilities configures model capabilities.
 func WithCapabilities(capabilities ChatModelCapabilities) FakeChatModelOption {
 	return func(model *FakeChatModel) {
@@ -178,6 +223,13 @@ func (m *FakeChatModel) Invoke(
 	cfg := runnables.NewConfig(opts...)
 	if err := emitChatEvent(ctx, cfg, callbacks.EventChatModelStart, input, nil, nil); err != nil {
 		return messages.Message{}, err
+	}
+
+	if m.invokeError != nil {
+		if err := emitChatEvent(ctx, cfg, callbacks.EventChatModelError, input, nil, m.invokeError); err != nil {
+			return messages.Message{}, err
+		}
+		return messages.Message{}, m.invokeError
 	}
 
 	m.mu.Lock()
@@ -230,7 +282,19 @@ func (m *FakeChatModel) Stream(
 ) (runnables.Stream[messages.Message], error) {
 	m.mu.Lock()
 	chunks := append([]messages.Message(nil), m.streamChunks...)
+	streamErr := m.streamError
 	m.mu.Unlock()
+
+	if streamErr != nil {
+		if err := m.acquireRateLimit(ctx); err != nil {
+			return nil, err
+		}
+		cfg := runnables.NewConfig(opts...)
+		if err := emitChatEvent(ctx, cfg, callbacks.EventChatModelStart, input, nil, nil); err != nil {
+			return nil, err
+		}
+		return newCallbackStream(ctx, cfg, input, &errStream{err: streamErr}), nil
+	}
 
 	if len(chunks) > 0 {
 		if err := m.acquireRateLimit(ctx); err != nil {
@@ -240,7 +304,7 @@ func (m *FakeChatModel) Stream(
 		if err := emitChatEvent(ctx, cfg, callbacks.EventChatModelStart, input, nil, nil); err != nil {
 			return nil, err
 		}
-		return newCallbackStream(ctx, cfg, runnables.NewSliceStream(chunks)), nil
+		return newCallbackStream(ctx, cfg, input, runnables.NewSliceStream(chunks)), nil
 	}
 
 	response, err := m.Invoke(ctx, input, opts...)
@@ -300,6 +364,8 @@ func (m *FakeChatModel) bindTools(boundTools []tools.Tool, opts BindToolsOptions
 		responses:       append([]messages.Message(nil), m.responses...),
 		responseIdx:     m.responseIdx,
 		streamChunks:    append([]messages.Message(nil), m.streamChunks...),
+		invokeError:     m.invokeError,
+		streamError:     m.streamError,
 		boundTools:      append([]tools.Tool(nil), boundTools...),
 		boundToolChoice: opts.ToolChoice,
 		capabilities:    m.capabilities,
@@ -381,9 +447,13 @@ func emitChatEvent(
 }
 
 type callbackStream struct {
-	ctx        context.Context
-	cfg        runnables.Config
-	stream     runnables.Stream[messages.Message]
+	ctx    context.Context
+	cfg    runnables.Config
+	stream runnables.Stream[messages.Message]
+	// input snapshots the model input from the start event so the error path
+	// can attach it to chat_model_error (#41820): Python's _send_error
+	// reports the failing run's input in data["input"].
+	input      []messages.Message
 	ended      bool
 	providerID string
 	runID      string
@@ -392,12 +462,14 @@ type callbackStream struct {
 func newCallbackStream(
 	ctx context.Context,
 	cfg runnables.Config,
+	input []messages.Message,
 	stream runnables.Stream[messages.Message],
 ) *callbackStream {
 	return &callbackStream{
 		ctx:    ctx,
 		cfg:    cfg,
 		stream: stream,
+		input:  input,
 		// Python's BaseChatModel sets lc_run--<run id> when a reply has no
 		// provider id (#42050/#42069).
 		runID: messages.RunIDPrefix + "-" + cfg.RunID,
@@ -407,7 +479,7 @@ func newCallbackStream(
 func (s *callbackStream) Next(ctx context.Context) (messages.Message, bool, error) {
 	chunk, ok, err := s.stream.Next(ctx)
 	if err != nil {
-		_ = emitChatEvent(ctx, s.cfg, callbacks.EventChatModelError, nil, nil, err)
+		_ = emitChatEvent(ctx, s.cfg, callbacks.EventChatModelError, s.input, nil, err)
 		return messages.Message{}, false, err
 	}
 	if !ok {

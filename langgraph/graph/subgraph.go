@@ -269,6 +269,12 @@ func invokeSubgraph(ctx context.Context, name string, child *CompiledGraph, stat
 	// or without checkpointing, so the rebuilt Options above carry it too.
 	if m, ok := ctx.Value(executionMetaKey{}).(executionMeta); ok {
 		opts.RecursionLimit = m.opts.RecursionLimit
+		// Options.RunID is deliberately NOT propagated (#9991): a nested run
+		// never derives its input message ids from a run id (Python passes
+		// configurable["run_id"] into ensure_message_ids only for
+		// `not is_nested` loops), so the wrapper leaves the child's RunID
+		// empty — a graph a node invokes must not stamp its input with the
+		// caller's ids.
 		// Likewise propagate a per-run durability override (Python sets
 		// CONFIG_KEY_DURABILITY for subgraphs, main.py:2862-2864): an
 		// explicitly overridden parent run makes the child (and, transitively,

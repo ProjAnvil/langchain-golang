@@ -472,6 +472,102 @@ func TestCreateAgentProviderStrategyStructuredOutput(t *testing.T) {
 	}
 }
 
+// TestCreateAgentStructuredOutputStaleResponseClearedAcrossTurns is the
+// langchain PR #41023 regression: a structured-output agent with a
+// checkpointer must not let turn 1's structured_response survive into turn 2.
+// Turn 2's first model call is invalid (two structured tool calls at once), so
+// the HandleErrors retry injects error ToolMessages and the routing loops back
+// to the model — which requires the model node to CLEAR the stale
+// structured_response (Python factory.py:271-274) and the post-model routing
+// to treat the cleared nil as absent. Without the clear, the stale turn-1
+// value ends turn 2 right after the retry with the OLD structured response.
+func TestCreateAgentStructuredOutputStaleResponseClearedAcrossTurns(t *testing.T) {
+	strategy := NewToolStrategy(answerSchema())
+	toolName := strategy.SchemaSpecs[0].Name
+
+	model := &sequenceModel{responses: []messages.Message{
+		// Turn 1: a valid structured call commits structured_response.
+		{
+			Role: messages.RoleAI,
+			ToolCalls: []messages.ToolCall{
+				{ID: "call_1", Name: toolName, Args: map[string]any{"text": "first"}},
+			},
+		},
+		// Turn 2, call 1: invalid — two structured calls at once triggers the
+		// MultipleStructuredOutputsError retry path (error ToolMessages are
+		// injected and the loop must return to the model).
+		{
+			Role: messages.RoleAI,
+			ToolCalls: []messages.ToolCall{
+				{ID: "call_2", Name: toolName, Args: map[string]any{"text": "bad-a"}},
+				{ID: "call_3", Name: toolName, Args: map[string]any{"text": "bad-b"}},
+			},
+		},
+		// Turn 2, call 2: valid again.
+		{
+			Role: messages.RoleAI,
+			ToolCalls: []messages.ToolCall{
+				{ID: "call_4", Name: toolName, Args: map[string]any{"text": "second"}},
+			},
+		},
+	}}
+	saver := checkpoint.NewMemorySaver()
+
+	agent, err := CreateAgent(model, nil,
+		WithAgentResponseFormat(strategy),
+		WithAgentCheckpointer(saver),
+	)
+	if err != nil {
+		t.Fatalf("create agent: %v", err)
+	}
+
+	// Turn 1: structured response commits.
+	first, interrupts, err := agent.InvokeWithStateOptions(t.Context(),
+		[]messages.Message{messages.Human("round one")}, graphpkg.Options{ThreadID: "t-stale"})
+	if err != nil {
+		t.Fatalf("turn 1 invoke: %v", err)
+	}
+	if len(interrupts) != 0 {
+		t.Fatalf("turn 1 unexpectedly interrupted: %+v", interrupts)
+	}
+	if got, ok := first["structured_response"].(map[string]any); !ok || got["text"] != "first" {
+		t.Fatalf("turn 1 structured_response = %#v, want text=first", first["structured_response"])
+	}
+
+	// Turn 2, same thread: the invalid call must retry (model call 2), and the
+	// retry's routing must loop back to the model rather than end on the stale
+	// turn-1 value (model call 3).
+	second, interrupts, err := agent.InvokeWithStateOptions(t.Context(),
+		[]messages.Message{messages.Human("round two")}, graphpkg.Options{ThreadID: "t-stale"})
+	if err != nil {
+		t.Fatalf("turn 2 invoke: %v", err)
+	}
+	if len(interrupts) != 0 {
+		t.Fatalf("turn 2 unexpectedly interrupted: %+v", interrupts)
+	}
+	if len(model.invocations) != 3 {
+		t.Fatalf("expected 3 model invocations across the two turns (stale value must not end turn 2 early), got %d", len(model.invocations))
+	}
+	got, ok := second["structured_response"].(map[string]any)
+	if !ok || got["text"] != "second" {
+		t.Fatalf("turn 2 structured_response = %#v, want the fresh text=second (stale text=first must be cleared)", second["structured_response"])
+	}
+	msgs, _ := second["messages"].([]messages.Message)
+	// human, ai(call_1), tool, human, ai(call_2+call_3), 2x error tool, ai(call_4), tool.
+	if len(msgs) != 9 {
+		t.Fatalf("expected 9 messages across both turns, got %d: %#v", len(msgs), msgs)
+	}
+	if msgs[4].Role != messages.RoleAI || len(msgs[4].ToolCalls) != 2 {
+		t.Fatalf("expected the invalid two-call AI message at index 4, got %#v", msgs[4])
+	}
+	if msgs[5].Role != messages.RoleTool || msgs[6].Role != messages.RoleTool {
+		t.Fatalf("expected the retry's two error ToolMessages at indices 5-6, got %#v / %#v", msgs[5], msgs[6])
+	}
+	if msgs[8].Role != messages.RoleTool {
+		t.Fatalf("expected the structured-output ToolMessage at index 8, got %#v", msgs[8])
+	}
+}
+
 func TestCreateAgentRejectsUnsupportedResponseFormat(t *testing.T) {
 	model := &sequenceModel{responses: []messages.Message{messages.AI("hi")}}
 	if _, err := CreateAgent(model, nil, WithAgentResponseFormat("not-a-strategy")); err == nil {

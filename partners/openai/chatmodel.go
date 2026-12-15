@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"net/url"
 	"strings"
 	"time"
 
@@ -46,9 +47,20 @@ type ChatModel struct {
 	// input truncates after the last AI message carrying a resp_ id, and that
 	// id rides as previous_response_id.
 	usePreviousResponseID bool
+	// promptCacheKey mirrors Python's prompt_cache_key field
+	// (base.py:3842-3885): a stable, non-sensitive key OpenAI uses for cache
+	// routing (and the LangSmith Gateway uses to opt Anthropic models in to
+	// automatic caching). It is a top-level request field on both APIs. Set
+	// via WithPromptCacheKey or the modelconfig Extra passthrough
+	// ("prompt_cache_key", the model_kwargs analog); nil = unset.
+	promptCacheKey *string
 	// streamUsage mirrors Python's stream_usage (base.py:936): nil defers to
 	// the default resolution in shouldStreamUsage; WithStreamUsage pins it.
 	streamUsage *bool
+	// requireFinishSignal mirrors Python's require_finish_signal tri-state
+	// (base.py, #42351): nil defers to the own-API default resolved in
+	// RequiresFinishSignal; WithRequireFinishSignal pins it either way.
+	requireFinishSignal *bool
 	// reasoningContentKwargs opts the Chat Completions paths into surfacing
 	// the non-standard reasoning fields (delta/message reasoning_content,
 	// OpenRouter's reasoning spelling as fallback) in
@@ -84,6 +96,12 @@ var _ language.StructuredCaller = ChatModel{}
 // (agents.bindModelTools → BindToolsWithOptions).
 var _ language.ToolBinder = ChatModel{}
 
+// Compile-time guard: ChatModel satisfies the optional
+// language.FinishSignalChecker capability so core's StreamEvents projection
+// consults the same require_finish_signal resolution the adapter applies at
+// its own stream ends (#42351).
+var _ language.FinishSignalChecker = ChatModel{}
+
 // NewChatModel creates an OpenAI chat model adapter.
 func NewChatModel(opts ...modelconfig.Option) ChatModel {
 	cfg := modelconfig.New(opts...)
@@ -112,7 +130,10 @@ func (m ChatModel) Invoke(
 
 	response, err := m.createResponse(ctx, input)
 	if err != nil {
-		_ = emit(ctx, cfg, callbacks.EventChatModelError, nil, nil, err)
+		// chat_model_error carries the model input (#41820, Python
+		// _send_error) and the original error (#42294) so tracers can
+		// classify a cancelled run.
+		_ = emit(ctx, cfg, callbacks.EventChatModelError, input, nil, err)
 		return messages.Message{}, err
 	}
 
@@ -151,7 +172,10 @@ func (m ChatModel) Stream(
 		stream, err = m.createResponseStream(ctx, input, cfg)
 	}
 	if err != nil {
-		_ = emit(ctx, cfg, callbacks.EventChatModelError, nil, nil, err)
+		// chat_model_error carries the model input (#41820, Python
+		// _send_error) and the original error (#42294) so tracers can
+		// classify a cancelled run.
+		_ = emit(ctx, cfg, callbacks.EventChatModelError, input, nil, err)
 		return nil, err
 	}
 	return stream, nil
@@ -404,6 +428,78 @@ func (m ChatModel) WithPreviousResponseID() ChatModel {
 	return next
 }
 
+// WithPromptCacheKey returns a copy of the model that sends prompt_cache_key
+// as a top-level request field on both APIs, mirroring Python
+// ChatOpenAI(prompt_cache_key=...) (base.py:3842-3885). An explicit
+// model-level key takes precedence over the OpenAIPromptCachingMiddleware's
+// injected default (middleware/prompt_caching.py, #42415). The
+// modelconfig WithExtra("prompt_cache_key", ...) passthrough (the
+// model_kwargs analog) is honored as an explicit key too.
+func (m ChatModel) WithPromptCacheKey(key string) ChatModel {
+	next := m
+	next.promptCacheKey = &key
+	return next
+}
+
+// PromptCacheKey reports the model-level explicit prompt_cache_key: the
+// WithPromptCacheKey field, or the modelconfig Extra passthrough
+// ("prompt_cache_key" string — the Go stand-in for Python's model_kwargs /
+// extra_body precedence checks in
+// middleware/prompt_caching.py:_with_cache_key, #42415). ok=false when unset.
+func (m ChatModel) PromptCacheKey() (string, bool) {
+	if m.promptCacheKey != nil {
+		return *m.promptCacheKey, true
+	}
+	if value, ok := m.config.Extra["prompt_cache_key"]; ok {
+		if key, isString := value.(string); isString {
+			return key, true
+		}
+	}
+	return "", false
+}
+
+// promptCacheKeyHosts mirrors Python's _PROMPT_CACHE_HOSTS
+// (middleware/prompt_caching.py, #42415): the only endpoints the
+// OpenAIPromptCachingMiddleware annotates. gateway.smith.langchain.com counts
+// even though the Go port has no full gateway concept — the host allowlist is
+// matched explicitly, exactly like Python's.
+var promptCacheKeyHosts = map[string]bool{
+	"api.openai.com":              true,
+	"gateway.smith.langchain.com": true,
+}
+
+// SupportsPromptCacheKey reports whether the model's resolved endpoint host
+// accepts a prompt_cache_key, mirroring Python's
+// _supports_prompt_cache_key (middleware/prompt_caching.py, #42415), which
+// checks the resolved SDK client base URL against the https host allowlist.
+// Like Python's check this looks at the base URL only — a custom HTTP client
+// does not disqualify (unlike usesOpenAIAPI, which keys the finish-signal
+// default on the absence of one).
+func (m ChatModel) SupportsPromptCacheKey() bool {
+	parsed, err := url.Parse(strings.TrimRight(m.config.BaseURL, "/"))
+	if err != nil || parsed.Scheme != "https" {
+		return false
+	}
+	return promptCacheKeyHosts[parsed.Hostname()]
+}
+
+// BindModelSettings carries per-call bind kwargs onto a copy of the model —
+// the structural equivalent of the agents package's ModelSettingsBinder
+// capability (the model node passes the merged bind kwargs — effective
+// provider kwargs overlaid by middleware model_settings — on every call,
+// streaming included; factory.py:1361). This adapter consumes
+// "prompt_cache_key" (PR #42415: the OpenAIPromptCachingMiddleware supplies
+// it via model_settings); other keys degrade silently, matching the
+// capability's documented degradation for settings without a Go option
+// equivalent.
+func (m ChatModel) BindModelSettings(settings map[string]any) (language.ChatModel, error) {
+	next := m
+	if key, ok := settings["prompt_cache_key"].(string); ok {
+		next.promptCacheKey = &key
+	}
+	return next, nil
+}
+
 // WithVerbosity returns a copy of the model with the verbosity field set,
 // mirroring Python ChatOpenAI(verbosity=...): the value rides on
 // text.verbosity for the Responses API (base.py:4966-4971).
@@ -423,6 +519,18 @@ func (m ChatModel) WithStreamUsage(enabled bool) ChatModel {
 	return next
 }
 
+// WithRequireFinishSignal returns a copy of the model with
+// require_finish_signal pinned, mirroring Python
+// ChatOpenAI(require_finish_signal=...) (#42351): when true a stream that
+// ends without any chunk carrying a finish reason raises
+// lcerrors.IncompleteStreamError; when false it never does. Unset (the
+// default) defers to RequiresFinishSignal's own-API resolution.
+func (m ChatModel) WithRequireFinishSignal(enabled bool) ChatModel {
+	next := m
+	next.requireFinishSignal = &enabled
+	return next
+}
+
 // shouldStreamUsage resolves the stream_usage default for the Chat
 // Completions stream. Python defaults it on only when no custom base URL or
 // client is configured (base.py:1489-1508); an unset value then still opts
@@ -438,6 +546,36 @@ func (m ChatModel) shouldStreamUsage() bool {
 		return true
 	}
 	return m.config.HTTPClient == nil && base == defaultBaseURL
+}
+
+// usesOpenAIAPI reports whether requests go to OpenAI's own API with the
+// default client (Python's _openai_api_default, base.py:1065-1067 computed at
+// base.py:1489-1508): no custom HTTP client is configured and the base URL is
+// unset-or-default. Go cannot distinguish an explicitly-set default URL from
+// an unset one — the same documented divergence as shouldStreamUsage — so a
+// URL equal to the SDK default counts as default-eligible. Python's
+// LangSmith-gateway clause has no Go counterpart (the port has no gateway
+// concept), and Azure endpoints are never own-API here: Python's
+// AzureChatOpenAI always sets openai_api_base, so _openai_api_default is
+// False; the AzureChatModel wrapper overrides the resolution the same way.
+func (m ChatModel) usesOpenAIAPI() bool {
+	base := strings.TrimRight(m.config.BaseURL, "/")
+	return m.config.HTTPClient == nil && base == defaultBaseURL
+}
+
+// RequiresFinishSignal resolves the finish-signal requirement for this model
+// (Python BaseChatOpenAI._requires_finish_signal, base.py:2091-2100, #42351):
+// an explicit require_finish_signal wins; the default is on only for OpenAI's
+// own API, whose streams always end with a finish_reason (Chat Completions)
+// or a response.completed / response.incomplete event (Responses API).
+// OpenAI-compatible servers behind a custom base_url or client may not.
+// Implements language.FinishSignalChecker so core's StreamEvents projection
+// consults the same resolution.
+func (m ChatModel) RequiresFinishSignal() bool {
+	if m.requireFinishSignal != nil {
+		return *m.requireFinishSignal
+	}
+	return m.usesOpenAIAPI()
 }
 
 // WithStructuredOutput returns a copy of the model configured for provider-native
@@ -602,6 +740,9 @@ func (m ChatModel) buildRequest(input []messages.Message) (requestPayload, error
 	}
 	if m.parallelToolCalls != nil {
 		payload.ParallelToolCalls = m.parallelToolCalls
+	}
+	if key, ok := m.PromptCacheKey(); ok {
+		payload.PromptCacheKey = key
 	}
 
 	for _, message := range input {
@@ -828,6 +969,20 @@ func (m ChatModel) buildRequest(input []messages.Message) (requestPayload, error
 			Raw: passthroughExtras(tool),
 		})
 	}
+	// Responses function tools default to strict:false (#42311): OpenAI's
+	// Responses API treats a tool sent without `strict` as strict, and strict
+	// mode makes every parameter required — a model then invents values for
+	// optional parameters instead of leaving them out. An explicitly set
+	// strict (typed or passed through a dict tool's Raw) is preserved
+	// verbatim; built-in tools (web_search, ...) and custom tools are not
+	// function tools and stay untouched. The Chat Completions request
+	// builder is unchanged: that API keeps OpenAI's implicit tool default.
+	// Go's structured output rides Responses text.format.json_schema (not a
+	// function tool), so Python's _leave_strict_unset dance for
+	// with_structured_output(method="function_calling") has no analog here.
+	for i := range payload.Tools {
+		payload.Tools[i] = defaultResponsesStrictOff(payload.Tools[i])
+	}
 	if len(payload.Tools) == 0 {
 		payload.Tools = nil
 	}
@@ -860,6 +1015,11 @@ type requestPayload struct {
 	// (base.py:1632-1643, 2119-2127).
 	Store              *bool  `json:"store,omitempty"`
 	PreviousResponseID string `json:"previous_response_id,omitempty"`
+	// PromptCacheKey is the shared cache-routing key (base.py:3842-3885,
+	// #42415): a top-level field on both APIs, set via WithPromptCacheKey or
+	// injected per-request by the OpenAIPromptCachingMiddleware through
+	// bind model settings.
+	PromptCacheKey string `json:"prompt_cache_key,omitempty"`
 }
 
 // reasoningConfig carries the Responses API reasoning controls. Effort maps
@@ -906,15 +1066,56 @@ func (i inputItem) MarshalJSON() ([]byte, error) {
 	return json.Marshal(base)
 }
 
+// defaultResponsesStrictOff sends a Responses function tool with
+// `strict: false` unless it sets `strict` itself, mirroring Python's
+// _default_strict_off (chat_models/base.py, #42311). The Responses API
+// converts a function tool sent without `strict` to strict mode, which makes
+// every parameter required: the model then fills in optional parameters it
+// would have left out, inventing a value (often "") for one with no default.
+// Both serialized shapes pass through here — the flattened dict shape
+// ({"type":"function","function":{...}}, carried as Type "function" with the
+// flattened fields in Raw) and the Responses-native shape
+// ({"type":"function","name":...}) — and an explicit strict (typed pointer or
+// a non-null "strict" in Raw) is preserved verbatim. A null "strict" counts
+// as unset, matching Python's `tool.get("strict") is not None` check; the
+// null is dropped from Raw (which may be shared with the bound tool spec, so
+// it is replaced, not mutated) so the typed default survives MarshalJSON's
+// Raw fold.
+func defaultResponsesStrictOff(spec toolSpec) toolSpec {
+	if spec.Type != "function" {
+		return spec
+	}
+	if spec.Strict != nil {
+		return spec
+	}
+	if v, ok := spec.Raw["strict"]; ok {
+		if v != nil {
+			return spec
+		}
+		raw := make(map[string]any, len(spec.Raw))
+		for key, value := range spec.Raw {
+			if key != "strict" {
+				raw[key] = value
+			}
+		}
+		spec.Raw = raw
+	}
+	spec.Strict = ptr(false)
+	return spec
+}
+
 type toolSpec struct {
 	Type        string         `json:"type"`
 	Name        string         `json:"name,omitempty"`
 	Description string         `json:"description,omitempty"`
 	Parameters  schema.Schema  `json:"parameters,omitempty"`
 	Format      map[string]any `json:"format,omitempty"`
-	// Strict rides a tool spec when a bound response_format forces it
-	// (base.py:2653-2658: binding response_format on Chat Completions sets
-	// strict=True on every tool).
+	// Strict carries an explicit strict setting. On the Responses path an
+	// unset function tool defaults to strict:false (#42311, see
+	// defaultResponsesStrictOff); on the Chat Completions path it is emitted
+	// only when a bound response_format forces it (base.py:2653-2658:
+	// binding response_format on Chat Completions sets strict=True on every
+	// tool).
 	Strict *bool `json:"strict,omitempty"`
 	// Raw carries a provider-native builtin tool spec (BuiltinTool) or the
 	// passthrough extras filtered from a tool's extras map; MarshalJSON

@@ -88,25 +88,31 @@ func (m ChatModel) createMessageStream(
 		!inputHasDocumentBlocks(input)
 
 	return &messageStream{
-		ctx:            ctx,
-		cancel:         cancel,
-		body:           resp.Body,
-		scanner:        providerutil.NewSSEScanner(resp.Body),
-		cfg:            cfg,
-		streamUsage:    streamUsage,
-		coerceText:     coerceText,
-		textBlocks:     make(map[int]*streamTextBlock),
-		toolBlocks:     make(map[int]*streamToolBlock),
-		thinkingBlocks: make(map[int]*streamThinkingBlock),
+		ctx:                 ctx,
+		cancel:              cancel,
+		body:                resp.Body,
+		scanner:             providerutil.NewSSEScanner(resp.Body),
+		cfg:                 cfg,
+		input:               input,
+		streamUsage:         streamUsage,
+		coerceText:          coerceText,
+		textBlocks:          make(map[int]*streamTextBlock),
+		toolBlocks:          make(map[int]*streamToolBlock),
+		thinkingBlocks:      make(map[int]*streamThinkingBlock),
+		requireFinishSignal: m.RequiresFinishSignal(),
+		className:           "ChatAnthropic",
 	}, nil
 }
 
 type messageStream struct {
-	ctx         context.Context
-	cancel      context.CancelFunc
-	body        io.Closer
-	scanner     *bufio.Scanner
-	cfg         runnables.Config
+	ctx     context.Context
+	cancel  context.CancelFunc
+	body    io.Closer
+	scanner *bufio.Scanner
+	cfg     runnables.Config
+	// input snapshots the model input so chat_model_error carries it
+	// (#41820): Python's _send_error reports data["input"] for failed runs.
+	input       []messages.Message
 	streamUsage bool
 	// coerceText selects Python's coerce_content_to_string chunk shape
 	// (plain strings vs index-carrying text blocks), computed per request.
@@ -120,6 +126,23 @@ type messageStream struct {
 	thinkingBlocks  map[int]*streamThinkingBlock
 	output          messages.Message
 	protocolStarted bool
+	// requireFinishSignal mirrors the resolved Python
+	// _requires_finish_signal (#42365): when true, a stream whose body ends
+	// without any message_delta stop_reason raises IncompleteStreamError
+	// instead of returning the truncated reply as complete.
+	requireFinishSignal bool
+	// className is the Python class name used in the per-model error text
+	// (_incomplete_stream_error).
+	className string
+	// chunksEmitted counts the chunks delivered through Next — Python's
+	// _raise_if_stream_incomplete skips the check when no chunk arrived
+	// (chat_models.py:623-625).
+	chunksEmitted int
+	// finishSignalSeen records whether any delivered chunk carried a finish
+	// signal (finish_reason / normalized_finish_reason / finish_state): the
+	// message_delta stop_reason chunk sets it, so a lost message_stop AFTER
+	// message_delta does not raise.
+	finishSignalSeen bool
 }
 
 type streamTextBlock struct {
@@ -162,6 +185,20 @@ func (s *messageStream) Next(ctx context.Context) (messages.Message, bool, error
 				return messages.Message{}, false, err
 			}
 			s.done = true
+			// The SSE body ended without message_stop: when a finish signal
+			// is required, a truncated stream raises after the delivered
+			// chunks (#42365). The message_delta stop_reason chunk is the
+			// finish signal — a lost message_stop AFTER it loses nothing and
+			// does not raise (Python _raise_if_stream_incomplete merges the
+			// chunks into the error's raw_message, chat_models.py:623-632).
+			// A body with no chunks at all keeps the existing behavior
+			// (Python: `if not chunks` early return).
+			if s.requireFinishSignal && s.chunksEmitted > 0 && !s.finishSignalSeen {
+				partial := s.output
+				err := lcerrors.NewIncompleteStreamError(s.className, &partial)
+				_ = s.emitError(ctx, err)
+				return messages.Message{}, false, err
+			}
 			if err := emit(ctx, s.cfg, callbacks.EventChatModelEnd, nil, s.output, nil); err != nil {
 				return messages.Message{}, false, err
 			}
@@ -172,6 +209,12 @@ func (s *messageStream) Next(ctx context.Context) (messages.Message, bool, error
 		if line == "" {
 			chunk, ok, err := s.consumeEvent(ctx)
 			if err != nil || ok {
+				if err == nil && ok {
+					s.chunksEmitted++
+					if !s.finishSignalSeen && streamevents.HasFinishSignal(chunk.ResponseMetadata) {
+						s.finishSignalSeen = true
+					}
+				}
 				return chunk, ok, err
 			}
 			continue
@@ -856,7 +899,7 @@ func (s *messageStream) upsertThinkingBlock(index int) *streamThinkingBlock {
 }
 
 func (s *messageStream) emitError(ctx context.Context, err error) error {
-	return emit(ctx, s.cfg, callbacks.EventChatModelError, nil, nil, err)
+	return emit(ctx, s.cfg, callbacks.EventChatModelError, s.input, nil, err)
 }
 
 // inputHasDocumentBlocks mirrors Python's _documents_in_params

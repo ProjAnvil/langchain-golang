@@ -80,7 +80,10 @@ func (m ChatModel) Invoke(
 
 	response, err := m.createChat(ctx, input)
 	if err != nil {
-		_ = emit(ctx, cfg, callbacks.EventChatModelError, nil, nil, err)
+		// chat_model_error carries the model input (#41820, Python
+		// _send_error) and the original error (#42294) so tracers can
+		// classify a cancelled run.
+		_ = emit(ctx, cfg, callbacks.EventChatModelError, input, nil, err)
 		return messages.Message{}, err
 	}
 
@@ -115,7 +118,10 @@ func (m ChatModel) Stream(
 	}
 	stream, err := m.createChatStream(ctx, input, cfg)
 	if err != nil {
-		_ = emit(ctx, cfg, callbacks.EventChatModelError, nil, nil, err)
+		// chat_model_error carries the model input (#41820, Python
+		// _send_error) and the original error (#42294) so tracers can
+		// classify a cancelled run.
+		_ = emit(ctx, cfg, callbacks.EventChatModelError, input, nil, err)
 		return nil, err
 	}
 	return stream, nil

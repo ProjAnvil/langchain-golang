@@ -41,25 +41,10 @@ var (
 	wantOpenAIMidConversation = []string{
 		"gpt-4.1",
 		"gpt-4.1-mini",
-		"gpt-4.1-nano",
-		"gpt-5",
-		"gpt-5-chat-latest",
-		"gpt-5-codex",
-		"gpt-5-mini",
-		"gpt-5-nano",
-		"gpt-5-pro",
 		"gpt-5.1",
-		"gpt-5.1-chat-latest",
-		"gpt-5.1-codex",
-		"gpt-5.1-codex-max",
-		"gpt-5.1-codex-mini",
 		"gpt-5.2",
-		"gpt-5.2-chat-latest",
-		"gpt-5.2-codex",
 		"gpt-5.2-pro",
-		"gpt-5.3-chat-latest",
 		"gpt-5.3-codex",
-		"gpt-5.3-codex-spark",
 		"gpt-5.4",
 		"gpt-5.4-mini",
 		"gpt-5.4-nano",
@@ -76,9 +61,6 @@ var (
 		"gpt-6.1-sol",
 		"gpt-6.2-astra",
 		"gpt-6.2-sol",
-		"o3",
-		"o3-mini",
-		"o3-pro",
 	}
 )
 
@@ -130,16 +112,18 @@ func TestLookupAnthropicMidConversationFlags(t *testing.T) {
 }
 
 func TestLookupOpenAIMidConversationFlags(t *testing.T) {
-	profile, ok := Lookup("openai", "gpt-5")
+	// gpt-5 was retired from models.dev (#42467-era refreshes); gpt-6.2-astra
+	// is the current carrier exercising the same flags.
+	profile, ok := Lookup("openai", "gpt-6.2-astra")
 	if !ok {
-		t.Fatal("Lookup(gpt-5) missed, want hit")
+		t.Fatal("Lookup(gpt-6.2-astra) missed, want hit")
 	}
 	if !profile.Supports(FieldMidConversationSystemMessages) {
-		t.Errorf("gpt-5: mid_conversation_system_messages = %v, want true",
+		t.Errorf("gpt-6.2-astra: mid_conversation_system_messages = %v, want true",
 			profile[FieldMidConversationSystemMessages])
 	}
 	if !profile.Supports(FieldMidConversationTools) {
-		t.Errorf("gpt-5: mid_conversation_tools = %v, want true",
+		t.Errorf("gpt-6.2-astra: mid_conversation_tools = %v, want true",
 			profile[FieldMidConversationTools])
 	}
 }
@@ -170,7 +154,7 @@ func TestLookupOlderModelsDoNotCarryMidConversationKeys(t *testing.T) {
 	for _, tc := range []struct{ provider, model string }{
 		{"anthropic", "claude-opus-4-5"},
 		{"anthropic", "claude-opus-4-5"},
-		{"openai", "gpt-3.5-turbo"},
+		{"openai", "gpt-4o"},
 	} {
 		if _, ok := Lookup(tc.provider, tc.model); !ok {
 			t.Errorf("Lookup(%q, %q) missed, want hit", tc.provider, tc.model)
@@ -237,12 +221,15 @@ func TestLookupMiss(t *testing.T) {
 
 // wantAnthropicReasoningEffort is the expected set of anthropic models whose
 // profile declares reasoning-effort keys, mirrored from the upstream partner
-// augmentation data (langchain-anthropic data/_profiles.py, Python #41536-era
-// bundle). Twelve models: everything from Opus 4.5 up plus Sonnet 4.6+.
+// augmentation data (langchain-anthropic data/_profiles.py at Python 1.9.1,
+// #42476-era bundle). Fifteen models: everything from Opus 4.5 up plus Sonnet
+// 4.6+ and Haiku 5.5 (whose levels now come from models.dev without a
+// documented default).
 var wantAnthropicReasoningEffort = []string{
 	"claude-fable-5",
 	"claude-fable-5-1",
 	"claude-fable-5-2",
+	"claude-haiku-5-5",
 	"claude-mythos-5-2",
 	"claude-opus-4-5",
 	"claude-opus-4-5-20251101",
@@ -276,17 +263,24 @@ func TestLookupAnthropicReasoningEffortCoverage(t *testing.T) {
 		t.Errorf("anthropic reasoning_effort_levels carriers = %v, want %v",
 			carriers, wantAnthropicReasoningEffort)
 	}
-	// Every carrier documents a default; Opus 5.5 is the one model whose
-	// documented default is "medium" rather than "high" (Opus 5.5 note in
-	// chat_models.py:1540-1544); the rest default to "high".
-	if len(defaults) != len(wantAnthropicReasoningEffort) {
+	// Every carrier except Haiku 5.5 documents a default; Opus 5.5 is the one
+	// model whose documented default is "medium" rather than "high" (Opus 5.5
+	// note in chat_models.py:1540-1544); the rest default to "high". Haiku 5.5
+	// gained levels from models.dev (#42476) without a documented default.
+	if len(defaults) != len(wantAnthropicReasoningEffort)-1 {
 		t.Errorf("reasoning_effort_default carriers = %d, want %d",
-			len(defaults), len(wantAnthropicReasoningEffort))
+			len(defaults), len(wantAnthropicReasoningEffort)-1)
+	}
+	if _, ok := defaults["claude-haiku-5-5"]; ok {
+		t.Error("claude-haiku-5-5 reasoning_effort_default present, want absent")
 	}
 	if got := defaults["claude-opus-5-5"]; got != "medium" {
 		t.Errorf("claude-opus-5-5 reasoning_effort_default = %q, want \"medium\"", got)
 	}
 	for _, modelID := range wantAnthropicReasoningEffort {
+		if modelID == "claude-haiku-5-5" {
+			continue
+		}
 		if defaults[modelID] != "high" && modelID != "claude-opus-5-5" {
 			t.Errorf("%s reasoning_effort_default = %q, want \"high\"", modelID, defaults[modelID])
 		}
@@ -316,7 +310,9 @@ func TestLookupAnthropicReasoningEffortLevels(t *testing.T) {
 }
 
 func TestLookupOlderModelsDoNotCarryReasoningEffortKeys(t *testing.T) {
-	for _, model := range []string{"claude-haiku-4-5", "claude-haiku-5-5"} {
+	// claude-haiku-5-5 gained levels from models.dev (#42476); the models
+	// without any reasoning-effort surface are Haiku 4.5 and Mythos 5/5.1.
+	for _, model := range []string{"claude-haiku-4-5", "claude-mythos-5", "claude-mythos-5-1"} {
 		profile, ok := Lookup("anthropic", model)
 		if !ok {
 			t.Errorf("Lookup(%q) missed, want hit", model)

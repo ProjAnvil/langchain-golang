@@ -819,13 +819,13 @@ func CreateAgent(model language.ChatModel, toolList []coretools.Tool, opts ...Ag
 	entryNode := ModelNodeName
 	if hasHook[BeforeAgentHook](options.Middleware) {
 		entryNode = BeforeAgentNodeName
-		g.AddNode(BeforeAgentNodeName, buildBeforeAgentNode(options.Middleware, logger, finalNode))
+		g.AddNode(BeforeAgentNodeName, buildBeforeAgentNode(options.Middleware, logger, finalNode, structuredBindings))
 		g.AddEdge(BeforeAgentNodeName, ModelNodeName)
 	}
 	g.AddEdge(types.START, entryNode)
 
 	if hasAfterAgent {
-		g.AddNode(AfterAgentNodeName, buildAfterAgentNode(options.Middleware, logger))
+		g.AddNode(AfterAgentNodeName, buildAfterAgentNode(options.Middleware, logger, structuredBindings))
 		g.AddEdge(AfterAgentNodeName, types.END)
 	}
 
@@ -851,7 +851,7 @@ func CreateAgent(model language.ChatModel, toolList []coretools.Tool, opts ...Ag
 			// ORIGINAL routing, judging the post-decision state: revised calls
 			// continue to tools, fully-answered ones (reject/respond) loop back
 			// to the model.
-			hitlNode, err := buildHITLNode(options.Middleware, logger, finalNode)
+			hitlNode, err := buildHITLNode(options.Middleware, logger, finalNode, structuredBindings)
 			if err != nil {
 				return nil, err
 			}
@@ -1100,7 +1100,9 @@ func (a *Agent) withRunTags(ctx context.Context) context.Context {
 //  2. no last AIMessage (e.g. messages were cleared) -> end
 //  3. the AI message has no tool calls -> end (the classic agent-loop exit)
 //  4. unanswered, non-structured-output tool calls -> tools
-//  5. a structured_response already in state -> end
+//  5. a FRESH structured_response this call (present and non-nil — the model
+//     node clears the key to nil on every call that produced none, langchain
+//     PR #41023) -> end
 //  6. the AI message has tool calls but all are answered by tool messages
 //     (artificially injected ones, e.g. a structured-output retry's error
 //     ToolMessages) -> back to model
@@ -1132,7 +1134,14 @@ func buildRouteAfterModel(structuredBindings map[string]OutputToolBinding, final
 		if pending {
 			return graphpkg.To(ToolsNodeName), nil
 		}
-		if _, ok := state["structured_response"]; ok {
+		// Step 5 (langchain PR #41023): a FRESH structured response ends the
+		// loop. The model node writes an explicit nil under
+		// "structured_response" on every call that produced none (Python's
+		// `state["structured_response"] = None`, factory.py:271-274), so the
+		// key may be present-but-nil: a nil — the cleared marker, i.e. a stale
+		// value already wiped — counts as absent, exactly like Python's
+		// `state.get("structured_response") is not None` (factory.py:2174).
+		if v, ok := state["structured_response"]; ok && v != nil {
 			return graphpkg.To(finalNode), nil
 		}
 		return graphpkg.To(ModelNodeName), nil
@@ -1197,7 +1206,12 @@ func buildRouteAfterTools(toolsByName map[string]coretools.Tool, finalNode strin
 // which bypasses this edge), mirroring Python's retry-until-structured loop.
 func buildRouteStructuredOnly(finalNode string) graphpkg.ConditionalEdge {
 	return func(_ runtime.Runtime, state map[string]any) ([]any, error) {
-		if _, ok := state["structured_response"]; ok {
+		// Nil counts as absent (langchain PR #41023): the model node clears
+		// "structured_response" to nil on every call that produced none, and
+		// Python's `_make_model_to_model_edge` step 2 reads
+		// `state.get("structured_response") is not None` (factory.py:2206) —
+		// the loop must keep retrying while the value is the cleared marker.
+		if v, ok := state["structured_response"]; ok && v != nil {
 			return graphpkg.To(finalNode), nil
 		}
 		return graphpkg.To(ModelNodeName), nil
@@ -1247,6 +1261,87 @@ func resolveJumpTarget(jumpTo string, finalNode string) string {
 	default:
 		return jumpTo
 	}
+}
+
+// hasPendingToolCalls reports whether the last AIMessage in state's messages
+// carries at least one tool call that no ToolMessage after it answers and that
+// is not a structured-output tool call (structured-output calls are
+// intercepted in the model node and never run in the tools node). This is the
+// predicate behind both of Python's routes into the tools node — the default
+// model-to-tools edge and a middleware jump_to="tools" — consolidated in
+// `_pending_tool_call_sends` (factory.py:2028-2060, langchain PR #41023).
+func hasPendingToolCalls(state map[string]any, structuredBindings map[string]OutputToolBinding) bool {
+	msgs, _ := state["messages"].([]messages.Message)
+	lastAI, toolMsgs := fetchLastAIAndToolMessages(msgs)
+	if lastAI == nil {
+		return false
+	}
+	answered := make(map[string]bool, len(toolMsgs))
+	for _, m := range toolMsgs {
+		answered[m.ToolCallID] = true
+	}
+	for _, call := range lastAI.ToolCalls {
+		if answered[call.ID] {
+			continue
+		}
+		if _, structured := structuredBindings[call.Name]; structured {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// resolveJumpStateTarget resolves a middleware jump_to directive the way
+// Python's `_resolve_jump` does at the edge that consumes it (with the hook
+// update committed, factory.py:1967-2002): "end" -> finalNode, "model" -> the
+// model node, and "tools" -> the tools node ONLY when at least one pending
+// tool call would be dispatched there (langchain PR #41023). It returns ""
+// for a no-op jump — a jump to "tools" with nothing pending — signaling the
+// caller to fall through to the default routing its position would otherwise
+// take (the model, the exit node, or the node's own conditional edge), instead
+// of entering the tools node as a pass-through that would then loop back to
+// the model and re-run it.
+//
+// Note on Python's per-pending-call Send tasks: Python dispatches one task per
+// pending tool call so an interrupt() raised inside a tool gets its own
+// interrupt ID; Go has no Send analog here — the tools node executes the
+// unanswered calls (interrupt-per-call is delegated to the HITL machinery) —
+// so only the pending-only filter is ported.
+func resolveJumpStateTarget(jumpTo string, state map[string]any, structuredBindings map[string]OutputToolBinding, finalNode string) string {
+	if jumpTo == "tools" && !hasPendingToolCalls(state, structuredBindings) {
+		return ""
+	}
+	return resolveJumpTarget(jumpTo, finalNode)
+}
+
+// jumpStateView merges an update into a copy of state the way the graph's
+// committed reducers would (Python resolves jump_to at the conditional edge,
+// i.e. AFTER the hook node's update lands, factory.py:2207-2226): "messages"
+// folds through channels.MessagesReducer — the same add_messages reduction the
+// "messages" channel uses on commit, so an update carrying a message whose ID
+// matches an earlier message REPLACES it in place instead of appending a copy
+// (langchain PR #41023) — and every other key is overwritten by the update.
+// Callers use it so a jump_to="tools" consulted alongside the very update that
+// answers a tool call (e.g. a middleware returning both a ToolMessage and the
+// jump) sees the call as answered against the REDUCED list.
+func jumpStateView(state map[string]any, update map[string]any) (map[string]any, error) {
+	view := cloneMapState(state)
+	if extra, ok := update["messages"].([]messages.Message); ok {
+		base, _ := view["messages"].([]messages.Message)
+		merged, err := channels.MessagesReducer(base, extra)
+		if err != nil {
+			return nil, fmt.Errorf("agents: jump view messages reduce: %w", err)
+		}
+		view["messages"] = merged
+	}
+	for k, v := range update {
+		if k == "messages" {
+			continue
+		}
+		view[k] = v
+	}
+	return view, nil
 }
 
 func popJumpTo(update map[string]any) (string, bool) {
@@ -1437,7 +1532,7 @@ func mergeMiddlewareTools(mws []any, userTools []coretools.Tool) []coretools.Too
 // a *types.Command whose Goto bypasses the default before_agent→model edge;
 // the key is consumed (never persisted). logger, when non-nil, emits a debug
 // log at node entry.
-func buildBeforeAgentNode(mws []any, logger *slog.Logger, finalNode string) graphpkg.NodeFunc {
+func buildBeforeAgentNode(mws []any, logger *slog.Logger, finalNode string, structuredBindings map[string]OutputToolBinding) graphpkg.NodeFunc {
 	return func(rt runtime.Runtime, rawState map[string]any) (any, error) {
 		if logger != nil {
 			logger.Info("agents: before_agent node entry")
@@ -1459,7 +1554,17 @@ func buildBeforeAgentNode(mws []any, logger *slog.Logger, finalNode string) grap
 			}
 		}
 		if jumpTo, ok := popJumpTo(update); ok {
-			return &types.Command{Update: update, Goto: graphpkg.To(resolveJumpTarget(jumpTo, finalNode))}, nil
+			// Resolved against the committed view (Python resolves at the edge
+			// after the hook node commits, factory.py:1835-1845/#41023). A
+			// no-op "tools" jump falls through to the node's default
+			// before_agent -> model edge by returning the bare update.
+			view, err := jumpStateView(rawState, update)
+			if err != nil {
+				return nil, err
+			}
+			if dest := resolveJumpStateTarget(jumpTo, view, structuredBindings, finalNode); dest != "" {
+				return &types.Command{Update: update, Goto: graphpkg.To(dest)}, nil
+			}
 		}
 		return update, nil
 	}
@@ -1473,7 +1578,7 @@ func buildBeforeAgentNode(mws []any, logger *slog.Logger, finalNode string) grap
 // model_destination=loop entry), consumed like the model-node jump_to so it
 // never persists. "end" (or no jump) completes the run through the node's
 // END edge. logger, when non-nil, emits a debug log at node entry.
-func buildAfterAgentNode(mws []any, logger *slog.Logger) graphpkg.NodeFunc {
+func buildAfterAgentNode(mws []any, logger *slog.Logger, structuredBindings map[string]OutputToolBinding) graphpkg.NodeFunc {
 	return func(rt runtime.Runtime, rawState map[string]any) (any, error) {
 		if logger != nil {
 			logger.Info("agents: after_agent node entry")
@@ -1506,7 +1611,15 @@ func buildAfterAgentNode(mws []any, logger *slog.Logger) graphpkg.NodeFunc {
 		if jumpTo, ok := popJumpTo(update); ok {
 			// "end" maps to END directly: finalNode here IS the after_agent
 			// node itself, so routing to it would re-enter the node forever.
-			return &types.Command{Update: update, Goto: graphpkg.To(resolveJumpTarget(jumpTo, types.END))}, nil
+			// A no-op "tools" jump (nothing pending, #41023) falls through to
+			// the node's default after_agent -> END edge.
+			view, err := jumpStateView(rawState, update)
+			if err != nil {
+				return nil, err
+			}
+			if dest := resolveJumpStateTarget(jumpTo, view, structuredBindings, types.END); dest != "" {
+				return &types.Command{Update: update, Goto: graphpkg.To(dest)}, nil
+			}
 		}
 		return update, nil
 	}
@@ -1558,11 +1671,13 @@ func validateSingleInterruptHITL(mws []any) error {
 // merge like buildAfterAgentNode's: "messages" concatenates (add_messages
 // semantics — the revised AIMessage replaces the committed one by ID via
 // MessagesReducer), other keys last-write-wins, and update["jump_to"] routes
-// through resolveJumpTarget ("tools"/"end" bypass the node's default routing;
-// note "tools" skips the HITL review by construction, mirroring Python's
-// jump_to which addresses the tools node directly). logger, when non-nil,
+// through resolveJumpStateTarget ("tools"/"end" bypass the node's default
+// routing; note "tools" skips the HITL review by construction, mirroring
+// Python's jump_to which addresses the tools node directly, and with nothing
+// pending it is a no-op that falls through to this node's exit conditional
+// edge — langchain PR #41023). logger, when non-nil,
 // emits a debug log at node entry.
-func buildHITLNode(mws []any, logger *slog.Logger, finalNode string) (graphpkg.NodeFunc, error) {
+func buildHITLNode(mws []any, logger *slog.Logger, finalNode string, structuredBindings map[string]OutputToolBinding) (graphpkg.NodeFunc, error) {
 	if err := validateSingleInterruptHITL(mws); err != nil {
 		return nil, err
 	}
@@ -1611,7 +1726,14 @@ func buildHITLNode(mws []any, logger *slog.Logger, finalNode string) (graphpkg.N
 			return nil, nil
 		}
 		if jumpTo, ok := popJumpTo(update); ok {
-			return &types.Command{Update: update, Goto: graphpkg.To(resolveJumpTarget(jumpTo, finalNode))}, nil
+			// state already carries the hooks' committed messages (merged with
+			// add_messages semantics above), so the pending-call predicate sees
+			// answers the same update carries. A no-op "tools" jump (#41023)
+			// returns the bare update so the node's exit conditional edge — the
+			// regular model-to-tools routing — decides.
+			if dest := resolveJumpStateTarget(jumpTo, state, structuredBindings, finalNode); dest != "" {
+				return &types.Command{Update: update, Goto: graphpkg.To(dest)}, nil
+			}
 		}
 		return update, nil
 	}, nil
@@ -1774,10 +1896,35 @@ func buildModelNode(
 					return nil, err
 				}
 				if cmd != nil {
-					return &types.Command{
-						Update: cmd.Update,
-						Goto:   graphpkg.To(resolveJumpTarget(cmd.Goto, finalNode)),
-					}, nil
+					// A jump_to "tools" with nothing pending is a no-op
+					// (#41023): the command's update applies like a plain
+					// before_model update (non-"messages" keys persist via
+					// baseUpdate, "messages" reshapes the local model-call
+					// view) and the model call runs — Python's before_model
+					// edge default destination.
+					view, err := jumpStateView(state, cmd.Update)
+					if err != nil {
+						return nil, err
+					}
+					if dest := resolveJumpStateTarget(cmd.Goto, view, structuredBindings, finalNode); dest != "" {
+						return &types.Command{
+							Update: cmd.Update,
+							Goto:   graphpkg.To(dest),
+						}, nil
+					}
+					if cmd.Update != nil {
+						if msgs, ok := cmd.Update["messages"].([]messages.Message); ok {
+							localMessages = msgs
+						}
+						for k, v := range cmd.Update {
+							if k == "messages" {
+								continue
+							}
+							state[k] = v
+							baseUpdate[k] = v
+						}
+					}
+					continue
 				}
 				continue
 			}
@@ -1793,7 +1940,17 @@ func buildModelNode(
 				continue
 			}
 			if jumpTo, ok := popJumpTo(update); ok {
-				return &types.Command{Update: update, Goto: graphpkg.To(resolveJumpTarget(jumpTo, finalNode))}, nil
+				// Resolved against the committed view (Python resolves at the
+				// edge after the before_model node commits, factory.py
+				// #41023). A no-op "tools" jump falls through: the hook update
+				// below applies and the model call runs.
+				view, err := jumpStateView(state, update)
+				if err != nil {
+					return nil, err
+				}
+				if dest := resolveJumpStateTarget(jumpTo, view, structuredBindings, finalNode); dest != "" {
+					return &types.Command{Update: update, Goto: graphpkg.To(dest)}, nil
+				}
 			}
 			// See the package doc comment: "messages" updates from
 			// BeforeModel hooks only reshape the local model-call view, they
@@ -2076,6 +2233,24 @@ func buildModelNode(
 
 		update := map[string]any{"messages": newMessages}
 		maps.Copy(update, baseUpdate)
+		// Clear a stale structured_response on every model call that produced
+		// none (langchain PR #41023, Python factory.py:271-274):
+		// `state["structured_response"] = None` "to avoid a stale value from a
+		// previous checkpointed turn". Without the explicit clear, a value
+		// committed by turn N survives into turn N+1's state, and the
+		// model-to-tools routing's structured-response exit (step 5 above)
+		// fires on the stale value — ending the run instead of looping back to
+		// the model after a retry's error ToolMessages. The key is the CONFIGURED
+		// response format (Python's initial_response_format), not the per-call
+		// effective strategy; Go's cleared marker is an explicit nil value (the
+		// routing treats present-but-nil as absent), mirroring Python's None.
+		// Applied before the wrap_model_call middleware commands so a
+		// middleware command carrying the key still wins (Python's middleware
+		// Commands apply after the model state dict), and after the baseUpdate
+		// copy so a BeforeModel hook cannot resuscitate a stale value either.
+		if _, ok := update["structured_response"]; !ok && initialResponseFormat != nil {
+			update["structured_response"] = nil
+		}
 		if err := applyModelNodeCommands(update, mwCommands); err != nil {
 			return nil, err
 		}
@@ -2103,14 +2278,37 @@ func buildModelNode(
 			if hookUpdate == nil {
 				continue
 			}
-			if jumpTo, ok := popJumpTo(hookUpdate); ok {
-				gotoOverride = resolveJumpTarget(jumpTo, finalNode)
-			}
+			// The hook's messages merge into the afterState BEFORE the jump
+			// resolves, mirroring Python where jump_to is consumed at the
+			// conditional edge after the after_model node's update commits — a
+			// hook returning an answered ToolMessage together with
+			// jump_to="tools" must see the call as answered (#41023).
 			if extra, ok := hookUpdate["messages"].([]messages.Message); ok {
 				delete(hookUpdate, "messages")
 				newMessages = append(newMessages, extra...)
 				update["messages"] = newMessages
-				afterState["messages"] = append(afterState["messages"].([]messages.Message), extra...)
+				// The jump resolves against the COMMITTED, REDUCED state: fold
+				// the hook's messages through the same add_messages reducer the
+				// "messages" channel applies on commit, so a hook replacing an
+				// EARLIER message (same ID) lands its replacement IN PLACE —
+				// not appended as a copy the pending-call predicate would read
+				// as the last AI message (langchain PR #41023).
+				merged, err := channels.MessagesReducer(afterState["messages"], extra)
+				if err != nil {
+					return nil, fmt.Errorf("agents: after_model messages reduce: %w", err)
+				}
+				afterState["messages"] = merged.([]messages.Message)
+			}
+			if jumpTo, ok := popJumpTo(hookUpdate); ok {
+				// A no-op "tools" jump (nothing pending, #41023) leaves
+				// gotoOverride empty so the model node's exit edge — the
+				// regular post-after_model routing (end on a final answer,
+				// tools on pending calls, else the model) — decides, instead
+				// of entering the tools node as a pass-through that loops
+				// model<->tools until the recursion limit.
+				if dest := resolveJumpStateTarget(jumpTo, afterState, structuredBindings, finalNode); dest != "" {
+					gotoOverride = dest
+				}
 			}
 			for k, v := range hookUpdate {
 				update[k] = v
@@ -3179,6 +3377,16 @@ func invokeModelStreaming(ctx context.Context, req middleware.ModelRequest, prep
 	}
 
 	projection := streamevents.NewChatModelStream()
+	// A middleware-internal-call marker on ctx (callbacks.WithInternalCall,
+	// set by e.g. PIIMiddleware's apply_to_output WrapModelCall, langchain PR
+	// #41580) hides this call from the run's streaming surfaces: no model_delta
+	// and no model_end event is emitted (Python's nostream tag trade-off —
+	// "the model no longer streams tokens; the reply arrives as one message").
+	// The reply still reaches consumers through the run's terminal state, and
+	// through the messages-mode projection via the model node's committed
+	// (post-middleware) update, where it arrives once, redacted. Tracing-style
+	// surfaces keep observing the raw call, as in Python.
+	streamHidden := callbacks.IsInternalCall(ctx)
 	// Wrapper that both projects (into ChatModelStream) and emits a model_delta
 	// for every v3 event we observe, whether produced natively by the model
 	// (provider protocol events surfaced via callbacks — see
@@ -3216,7 +3424,9 @@ func invokeModelStreaming(ctx context.Context, req middleware.ModelRequest, prep
 				}
 			}
 		}
-		sink.emitModelDelta(ev)
+		if !streamHidden {
+			sink.emitModelDelta(ev)
+		}
 	}
 
 	// Bridge legacy message-chunk streams (e.g. FakeChatModel, or any partner
@@ -3280,7 +3490,9 @@ func invokeModelStreaming(ctx context.Context, req middleware.ModelRequest, prep
 		// model_end and the returned ModelResponse stay consistent.
 		resultMsgs := []messages.Message{out}
 		applyAgentName(resultMsgs, agentName)
-		sink.emitModelEnd(resultMsgs[0])
+		if !streamHidden {
+			sink.emitModelEnd(resultMsgs[0])
+		}
 		return middleware.ModelResponse{Result: resultMsgs}, nil
 	}
 	// Stream ended without an explicit message-finish (provider quirk): fall
@@ -3295,7 +3507,9 @@ func invokeModelStreaming(ctx context.Context, req middleware.ModelRequest, prep
 	result = applyDeltaTransform(result)
 	resultMsgs := []messages.Message{result}
 	applyAgentName(resultMsgs, agentName)
-	sink.emitModelEnd(resultMsgs[0])
+	if !streamHidden {
+		sink.emitModelEnd(resultMsgs[0])
+	}
 	return middleware.ModelResponse{Result: resultMsgs}, nil
 }
 

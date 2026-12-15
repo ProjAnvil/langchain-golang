@@ -96,7 +96,7 @@ agent, _ := agents.CreateAgent(model, tools,
 )
 ```
 
-仓库内置十五个 middleware 模块：
+仓库内置十六个 middleware 模块：
 
 | Middleware | 用途 |
 |------------|---------|
@@ -111,6 +111,7 @@ agent, _ := agents.CreateAgent(model, tools,
 | `NewContextEditingMiddleware` | 改写模型调用的上下文 |
 | `NewFilesystemFileSearchMiddleware` | 基于 ripgrep 的文件搜索工具 |
 | `NewProviderToolSearchMiddleware` | provider 侧工具搜索 |
+| `NewToolSearchMiddleware` | 客户端工具搜索（bind / dispatch / native / search-only 四种模式，#42055-#42248），配 `NewBM25ToolRetriever` / `NewEmbeddingToolRetriever` |
 | `NewShellToolMiddleware` | 持久 shell 会话工具 |
 | `NewTodoListMiddleware` | 任务跟踪工具 |
 | `NewLLMToolEmulator` | 用 LLM 模拟工具调用 |

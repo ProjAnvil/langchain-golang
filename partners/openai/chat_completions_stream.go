@@ -15,8 +15,10 @@ import (
 
 	"github.com/projanvil/langchain-golang/core/callbacks"
 	"github.com/projanvil/langchain-golang/core/httpclient"
+	"github.com/projanvil/langchain-golang/core/lcerrors"
 	"github.com/projanvil/langchain-golang/core/messages"
 	"github.com/projanvil/langchain-golang/core/runnables"
+	"github.com/projanvil/langchain-golang/core/streamevents"
 )
 
 // Chat Completions streaming. The Chat Completions API streams newline-
@@ -76,24 +78,30 @@ func (m ChatModel) createChatCompletionsStream(
 	}
 
 	return &chatCompletionsStream{
-		ctx:          ctx,
-		cancel:       cancel,
-		body:         resp.Body,
-		scanner:      bufio.NewScanner(resp.Body),
-		cfg:          cfg,
-		toolCalls:    make(map[int]*streamToolCall),
-		chunkTimeout: m.streamChunkTimeout,
-		model:        m.config.Model,
-		reasoning:    m.reasoningContentKwargs,
+		ctx:                 ctx,
+		cancel:              cancel,
+		body:                resp.Body,
+		scanner:             bufio.NewScanner(resp.Body),
+		cfg:                 cfg,
+		input:               input,
+		toolCalls:           make(map[int]*streamToolCall),
+		chunkTimeout:        m.streamChunkTimeout,
+		model:               m.config.Model,
+		reasoning:           m.reasoningContentKwargs,
+		requireFinishSignal: m.RequiresFinishSignal(),
+		className:           "ChatOpenAI",
 	}, nil
 }
 
 type chatCompletionsStream struct {
-	ctx            context.Context
-	cancel         context.CancelFunc
-	body           io.Closer
-	scanner        *bufio.Scanner
-	cfg            runnables.Config
+	ctx     context.Context
+	cancel  context.CancelFunc
+	body    io.Closer
+	scanner *bufio.Scanner
+	cfg     runnables.Config
+	// input snapshots the model input so chat_model_error carries it
+	// (#41820): Python's _send_error reports data["input"] for failed runs.
+	input          []messages.Message
 	done           bool
 	toolCalls      map[int]*streamToolCall
 	chunkTimeout   time.Duration
@@ -116,7 +124,20 @@ type chatCompletionsStream struct {
 	aggUsage    messages.UsageMetadata
 	aggMetadata map[string]any
 	aggKwargs   map[string]any
-	guard       chunkTimeoutGuard
+	// requireFinishSignal mirrors the resolved Python
+	// _requires_finish_signal (#42351): when true, a stream that ends without
+	// any chunk carrying a finish field raises IncompleteStreamError instead
+	// of returning the truncated reply as complete.
+	requireFinishSignal bool
+	// className is the Python class name used in the per-model error text
+	// (_incomplete_stream_error): "ChatOpenAI" here, "AzureChatOpenAI" on the
+	// Azure path.
+	className string
+	// finishSignalSeen records whether any delivered chunk carried a finish
+	// signal (finish_reason / normalized_finish_reason / finish_state);
+	// checked at the stream-end raise sites.
+	finishSignalSeen bool
+	guard            chunkTimeoutGuard
 }
 
 // accumulate folds one emitted chunk into the stream-end aggregate
@@ -163,6 +184,9 @@ func (s *chatCompletionsStream) Next(ctx context.Context) (messages.Message, boo
 	chunk, ok, err := s.next(ctx)
 	if err == nil && ok {
 		s.chunksReceived++
+		if !s.finishSignalSeen && streamevents.HasFinishSignal(chunk.ResponseMetadata) {
+			s.finishSignalSeen = true
+		}
 		return chunk, true, nil
 	}
 	if !ok && s.guard.fired.Load() {
@@ -173,12 +197,33 @@ func (s *chatCompletionsStream) Next(ctx context.Context) (messages.Message, boo
 	return chunk, ok, err
 }
 
+// checkFinishSignalAtEnd raises IncompleteStreamError when the stream ended
+// without a finish signal and one was required (#42321): consumers have
+// already seen the content chunks, so the error surfaces after the partial
+// reply (Python _raise_if_stream_incomplete merges the chunks into the
+// error's raw_message, chat_models.py:623-632). A truly empty stream keeps
+// the existing behavior (Python: `if not chunks` early return).
+func (s *chatCompletionsStream) checkFinishSignalAtEnd(ctx context.Context) error {
+	if !s.requireFinishSignal || s.chunksReceived == 0 || s.finishSignalSeen {
+		return nil
+	}
+	aggregate := s.aggregate()
+	err := lcerrors.NewIncompleteStreamError(s.className, &aggregate)
+	s.done = true
+	_ = emit(ctx, s.cfg, callbacks.EventChatModelError, s.input, nil, err)
+	return err
+}
+
 func (s *chatCompletionsStream) next(ctx context.Context) (messages.Message, bool, error) {
 	for {
 		if s.done {
 			return messages.Message{}, false, nil
 		}
 		if err := ctx.Err(); err != nil {
+			// End the run when an outside cancellation cuts the stream
+			// (#42294): the error event carries the cancellation so tracers
+			// classify the run as cancelled instead of leaving it pending.
+			_ = emit(ctx, s.cfg, callbacks.EventChatModelError, s.input, nil, err)
 			return messages.Message{}, false, err
 		}
 		if !s.scanner.Scan() {
@@ -186,6 +231,12 @@ func (s *chatCompletionsStream) next(ctx context.Context) (messages.Message, boo
 				return messages.Message{}, false, err
 			}
 			s.done = true
+			// The body ended before [DONE]: when a finish signal is required,
+			// an unterminated stream raises after the delivered chunks
+			// (#42321).
+			if err := s.checkFinishSignalAtEnd(ctx); err != nil {
+				return messages.Message{}, false, err
+			}
 			_ = emit(ctx, s.cfg, callbacks.EventChatModelEnd, nil, nil, nil)
 			return messages.Message{}, false, nil
 		}
@@ -203,7 +254,11 @@ func (s *chatCompletionsStream) next(ctx context.Context) (messages.Message, boo
 			// Python parity: [DONE] is silent on the chunk stream — finish
 			// fields already rode their arriving chunk, and the aggregated
 			// message goes to the stream-end event (on_llm_end carries the
-			// merged chunk, chat_models.py:921-927).
+			// merged chunk, chat_models.py:921-927). A [DONE] without any
+			// delivered finish field raises when one is required (#42321).
+			if err := s.checkFinishSignalAtEnd(ctx); err != nil {
+				return messages.Message{}, false, err
+			}
 			s.done = true
 			_ = emit(ctx, s.cfg, callbacks.EventChatModelEnd, nil, s.aggregate(), nil)
 			return messages.Message{}, false, nil
@@ -226,7 +281,7 @@ func (s *chatCompletionsStream) next(ctx context.Context) (messages.Message, boo
 			// code/type is retryable.
 			if event.Error != nil {
 				err := chatCompletionsStreamError(*event.Error)
-				_ = emit(ctx, s.cfg, callbacks.EventChatModelError, nil, nil, err)
+				_ = emit(ctx, s.cfg, callbacks.EventChatModelError, s.input, nil, err)
 				return messages.Message{}, false, err
 			}
 			// Python yields an empty chunk for every choices-less chunk,

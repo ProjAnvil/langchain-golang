@@ -28,7 +28,7 @@ func TestDeferredToolWrapper(t *testing.T) {
 	}
 
 	// Extras without defer_loading report false.
-	plain := DeferredTool{Tool: tool, Extras: map[string]any{}}
+	plain := DeferredTool{Tool: tool, ToolExtras: map[string]any{}}
 	if plain.DeferLoading() {
 		t.Fatal("expected DeferLoading false without the extra")
 	}

@@ -1,6 +1,7 @@
 // Package mcp adapts Model Context Protocol servers into core/tools tools,
-// mirroring the langchain 1.4.0 `langchain.mcp` snapshot (API surface locked
-// to that docs snapshot; later upstream drift is not tracked here).
+// mirroring the langchain `langchain.mcp` package (API surface locked to the
+// langchain 1.4.0 docs snapshot; failure handling follows the langchain 1.7.0
+// posture of #42249; later upstream drift is not tracked here).
 //
 // Two connection mechanisms exist, matching the upstream snapshot:
 //
@@ -19,10 +20,23 @@
 // Tool result mapping follows the upstream four quadrants: text becomes the
 // model-visible content, image/audio/file content is preserved as
 // standardized content blocks on the artifact, structured output attaches a
-// *ToolArtifact (never folded into model-visible text), isError=true maps to
-// a *ToolError (so langchain/tools.HandleToolErrors renders the error
-// ToolMessage), and transport/session failures raise (a model cannot act on
-// a dropped connection).
+// *ToolArtifact (never folded into model-visible text), and isError=true
+// maps to a *ToolError preserving the server's own detail (so
+// langchain/tools HandleToolErrors renders the error ToolMessage).
+//
+// Failed calls reach the model (#42249, the langchain 1.7.0 posture): a call
+// that times out against the client's request limit, loses its connection, is
+// refused for bad credentials (HTTP 401/403), or draws a JSON-RPC error
+// response comes back as a *callFailure — an error result whose text is all
+// the model reads, naming only the timeout, the failure's type, the status,
+// or the error code; the raw error text, which can carry URLs or tokens,
+// never reaches the model. A stalled call also cannot hang the run: every
+// client the Adapter builds gives up on each request after 300 seconds
+// (Python's _DEFAULT_TIMEOUT_SECONDS), covering list_tools, and the abandoned
+// call leaves the client usable for the next one. A URL elicitation request
+// (only a human can complete it), a configuration error such as a missing
+// stdio command, and anything unrecognized still raise. A client you build
+// yourself (NewClientGroup) keeps the limits it was built with.
 //
 // Elicitation: modern multi-round-trip input requests (protocol 2026-07-28,
 // the only form upstream supports) are bridged to LangGraph interrupts. The
