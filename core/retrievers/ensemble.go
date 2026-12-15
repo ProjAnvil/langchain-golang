@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"github.com/projanvil/langchain-golang/core/documents"
+	"github.com/projanvil/langchain-golang/core/runnables"
 )
 
 // ensembleRankConstant is the reciprocal-rank-fusion constant, mirroring
@@ -110,7 +111,11 @@ func (r EnsembleRetriever) GetRelevantDocuments(
 	fusedDocs := make([]fused, 0)
 
 	for i, member := range r.retrievers {
-		docs, err := member.GetRelevantDocuments(ctx, query)
+		// Invoke routes each member through the callback boundary with the
+		// per-member tag Python's ensemble.py attaches
+		// (run_manager.get_child(tag=f"retriever_{i + 1}")): under an active
+		// manager every member run is a child of this retriever's own run.
+		docs, err := Invoke(ctx, member, query, runnables.WithTags(fmt.Sprintf("retriever_%d", i+1)))
 		if err != nil {
 			return nil, err
 		}

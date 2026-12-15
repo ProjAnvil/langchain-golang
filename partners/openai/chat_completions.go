@@ -121,6 +121,17 @@ type chatMessage struct {
 	Name       string         `json:"name,omitempty"`
 	ToolCalls  []chatToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string         `json:"tool_call_id,omitempty"`
+	// Reasoning / ReasoningDetails replay the assistant message's reasoning
+	// kwargs onto the wire under the WithReasoningReplay opt-in, mirroring
+	// langchain_openrouter._convert_message_to_dict's assistant branch
+	// (chat_models.py:1320-1329): `reasoning` from
+	// additional_kwargs["reasoning_content"], `reasoning_details` from
+	// additional_kwargs["reasoning_details"] after merge
+	// (_merge_reasoning_details) and ephemeral-id strip
+	// (_strip_ephemeral_reasoning_ids). Always empty without the opt-in — the
+	// generic ChatOpenAI request never sends these fields.
+	Reasoning        string `json:"reasoning,omitempty"`
+	ReasoningDetails []any  `json:"reasoning_details,omitempty"`
 }
 
 type chatToolCall struct {
@@ -322,6 +333,13 @@ type chatCompletionsMessage struct {
 	// the field existing, not its value.
 	ReasoningContent *string `json:"reasoning_content,omitempty"`
 	Reasoning        *string `json:"reasoning,omitempty"`
+	// ReasoningDetails is OpenRouter's structured reasoning metadata array
+	// (reasoning.text / reasoning.signature fragments, thought signatures).
+	// Parsed only under the WithReasoningDetailsKwargs opt-in; the generic
+	// conversion and deepseek's contract drop it
+	// (langchain_openrouter._convert_dict_to_message truthy-gates the field,
+	// chat_models.py:1366-1369).
+	ReasoningDetails []any `json:"reasoning_details,omitempty"`
 }
 
 // reasoningKwargs mirrors langchain_deepseek.ChatDeepSeek's
@@ -329,18 +347,29 @@ type chatCompletionsMessage struct {
 // choices[0].message.reasoning_content wins whenever the key rode the wire
 // (any value); the OpenRouter fallback (model_extra "reasoning") surfaces
 // only when truthy. Both land under the "reasoning_content" key.
-func (r chatCompletionsResponse) reasoningKwargs() map[string]any {
+// includeDetails additionally surfaces the OpenRouter reasoning_details
+// array under "reasoning_details" (truthy-gated — an empty array does not
+// surface, mirroring Python's `if reasoning_details := ...`), the
+// langchain_openrouter._convert_dict_to_message shape (chat_models.py:
+// 1366-1369); deepseek keeps its capture-text-only contract with false.
+func (r chatCompletionsResponse) reasoningKwargs(includeDetails bool) map[string]any {
 	if len(r.Choices) == 0 {
 		return nil
 	}
 	msg := r.Choices[0].Message
+	var kwargs map[string]any
 	if msg.ReasoningContent != nil {
-		return map[string]any{"reasoning_content": *msg.ReasoningContent}
+		kwargs = map[string]any{"reasoning_content": *msg.ReasoningContent}
+	} else if msg.Reasoning != nil && *msg.Reasoning != "" {
+		kwargs = map[string]any{"reasoning_content": *msg.Reasoning}
 	}
-	if msg.Reasoning != nil && *msg.Reasoning != "" {
-		return map[string]any{"reasoning_content": *msg.Reasoning}
+	if includeDetails && len(msg.ReasoningDetails) > 0 {
+		if kwargs == nil {
+			kwargs = map[string]any{}
+		}
+		kwargs["reasoning_details"] = msg.ReasoningDetails
 	}
-	return nil
+	return kwargs
 }
 
 func (m ChatModel) buildChatCompletionsRequest(input []messages.Message) (chatCompletionsRequest, error) {
@@ -456,6 +485,31 @@ func (m ChatModel) buildChatCompletionsRequest(input []messages.Message) (chatCo
 					Function: chatFunction{Name: tc.Name, Arguments: string(argsJSON)},
 				})
 			}
+			// Outbound reasoning replay (WithReasoningReplay), mirroring
+			// langchain_openrouter._convert_message_to_dict's assistant branch
+			// (chat_models.py:1366-1369): additional_kwargs["reasoning_content"]
+			// serializes as the wire `reasoning` field and
+			// additional_kwargs["reasoning_details"] as `reasoning_details`,
+			// the latter merged to undo streaming fragmentation
+			// (_merge_reasoning_details) and stripped of OpenAI Responses
+			// `rs_*` item ids (_strip_ephemeral_reasoning_ids) — unmerged
+			// fragments make the provider reject the next turn with
+			// BadRequestResponseError (`Invalid signature`). Assistant
+			// messages only, like Python; without the opt-in the kwargs stay
+			// message-local and never reach the wire. Python serializes a
+			// present-but-empty details list verbatim; here omitempty drops
+			// it — unreachable in practice because the inbound capture is
+			// truthy-gated.
+			if m.reasoningReplay {
+				if reasoning, ok := message.AdditionalKwargs["reasoning_content"].(string); ok {
+					cm.Reasoning = reasoning
+				}
+				if details, ok := message.AdditionalKwargs["reasoning_details"].([]any); ok {
+					if stripped, ok := stripEphemeralReasoningIDs(mergeReasoningDetails(details)).([]any); ok {
+						cm.ReasoningDetails = stripped
+					}
+				}
+			}
 		case messages.RoleTool:
 			cm.Role = "tool"
 			cm.ToolCallID = message.ToolCallID
@@ -520,8 +574,8 @@ func (m ChatModel) createChatCompletionsResponse(ctx context.Context, input []me
 		return responsePayload{}, err
 	}
 	payload := resp.toResponsesPayload()
-	if m.reasoningContentKwargs {
-		payload.ReasoningKwargs = resp.reasoningKwargs()
+	if m.reasoningContentKwargs || m.reasoningDetailsKwargs {
+		payload.ReasoningKwargs = resp.reasoningKwargs(m.reasoningDetailsKwargs)
 	}
 	return payload, nil
 }

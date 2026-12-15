@@ -4,6 +4,20 @@ All notable changes to this project. Format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [0.17.1] - 2026-12-16
+
+Follow-up completions from the v0.17.0 parity wave's recorded gaps.
+
+### Added
+
+- core/retrievers: retriever lifecycle callbacks — `retrievers.Invoke` is the single emission boundary (one `retriever_start` plus one `retriever_end`/`retriever_error` carrying the query as input and the documents as output, mirroring Python `BaseRetriever.invoke`, retrievers.py:179-300); every composite (compressor, multiquery, ensemble, merger, parentdocument, multivector, rephrase, selfquery) routes member calls through it as tagged child runs, `retrievers.AsRunnable` drives chains and StreamEvents as a root run, and `create_retriever_tool`'s retrieval nests under the tool run (Python tools/retriever.py). The v2 `on_retriever_error` projection now has a producer (#41820's retriever leg).
+- partners/openaicompat: the openrouter provider surfaces the response reasoning fields — `reasoning` and `reasoning_details` land in `additional_kwargs` on the non-stream message and on each stream chunk (details list-concatenate across chunks), and assistant messages replay them onto the wire as `reasoning` / `reasoning_details` with consecutive same-(type, index) fragments merged (text concatenated, other keys last-non-None) and `rs_`-prefixed ephemeral ids stripped recursively — the port of langchain_openrouter's multi-turn reasoning replay (chat_models.py:1190-1290, 1320-1329, 1366-1369, 1453-1456, issue #36400). Opt-ins live on `partners/openai.ChatModel` as `WithReasoningDetailsKwargs` / `WithReasoningReplay`; deepseek's text-only contract is unchanged.
+- partners/openaicompat: the fireworks provider requires a finish signal by default regardless of base URL (#42352) — a truncated stream raises `IncompleteStreamError` with the partial reply preserved; the opt-out is `WithRequireFinishSignal(false)` on the returned model.
+
+### Fixed
+
+- core/streamevents: `on_retriever_error` events no longer lack a producer (see core/retrievers above).
+
 ## [0.17.0] - 2026-12-16
 
 Upstream parity wave: Python langchain 1.5.2→1.7.0 / langchain-core 1.9.1→1.9.5 / langchain-openai 1.8.7→1.8.10 / langchain-anthropic 1.9.0→1.9.1, langgraph 1.2.25→1.3.3, and the models.dev profile refresh.
@@ -481,7 +495,8 @@ Initial public parity line: agents, graphs, checkpoint savers, partners (openai/
 ## [0.5.x] - 2026-08
 Early development line preceding the parity baseline.
 
-[Unreleased]: https://github.com/ProjAnvil/langchain-golang/compare/v0.17.0...HEAD
+[Unreleased]: https://github.com/ProjAnvil/langchain-golang/compare/v0.17.1...HEAD
+[0.17.1]: https://github.com/ProjAnvil/langchain-golang/compare/v0.17.0...v0.17.1
 [0.17.0]: https://github.com/ProjAnvil/langchain-golang/compare/v0.16.2...v0.17.0
 [0.16.2]: https://github.com/ProjAnvil/langchain-golang/compare/v0.16.1...v0.16.2
 [0.16.1]: https://github.com/ProjAnvil/langchain-golang/compare/v0.16.0...v0.16.1

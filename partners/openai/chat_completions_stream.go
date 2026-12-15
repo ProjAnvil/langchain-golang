@@ -88,6 +88,7 @@ func (m ChatModel) createChatCompletionsStream(
 		chunkTimeout:        m.streamChunkTimeout,
 		model:               m.config.Model,
 		reasoning:           m.reasoningContentKwargs,
+		reasoningDetails:    m.reasoningDetailsKwargs,
 		requireFinishSignal: m.RequiresFinishSignal(),
 		className:           "ChatOpenAI",
 	}, nil
@@ -116,6 +117,12 @@ type chatCompletionsStream struct {
 	// (WithReasoningContentKwargs), mirroring langchain_deepseek's
 	// _convert_chunk_to_generation_chunk override (chat_models.py:470-487).
 	reasoning bool
+	// reasoningDetails opts into the OpenRouter reasoning_details surfacing
+	// (WithReasoningDetailsKwargs), mirroring
+	// langchain_openrouter._convert_chunk_to_message_chunk
+	// (chat_models.py:1453-1456); each delta's slice rides its chunk and the
+	// aggregate list-concatenates like Python's chunk __add__.
+	reasoningDetails bool
 	// aggregate state mirrors Python's merge_chat_generation_chunks (the
 	// on_llm_end payload, chat_models.py:921-927): content concatenates,
 	// usage sums, metadata/kwargs merge — tool calls assemble from the
@@ -142,7 +149,11 @@ type chatCompletionsStream struct {
 
 // accumulate folds one emitted chunk into the stream-end aggregate
 // (merge_chat_generation_chunks parity). Tool slices already feed the sticky
-// toolCalls map the aggregate derives calls from.
+// toolCalls map the aggregate derives calls from. reasoning_details
+// list-concatenates ahead of the generic merge (Python merge_dicts routes
+// list values through merge_lists — the AIMessageChunk.__add__ behavior —
+// while core's MergeDicts would replace the slice), without mutating the
+// chunk's kwargs map.
 func (s *chatCompletionsStream) accumulate(chunk messages.Message) {
 	s.aggContent += chunk.Content
 	s.aggUsage = messages.AddUsage(s.aggUsage, chunk.UsageMetadata)
@@ -150,6 +161,18 @@ func (s *chatCompletionsStream) accumulate(chunk messages.Message) {
 		s.aggMetadata = messages.MergeDicts(s.aggMetadata, chunk.ResponseMetadata)
 	}
 	if len(chunk.AdditionalKwargs) > 0 {
+		if details, ok := chunk.AdditionalKwargs["reasoning_details"].([]any); ok {
+			kwargs := make(map[string]any, len(chunk.AdditionalKwargs))
+			maps.Copy(kwargs, chunk.AdditionalKwargs)
+			delete(kwargs, "reasoning_details")
+			s.aggKwargs = messages.MergeDicts(s.aggKwargs, kwargs)
+			existing, _ := s.aggKwargs["reasoning_details"].([]any)
+			merged := make([]any, 0, len(existing)+len(details))
+			merged = append(merged, existing...)
+			merged = append(merged, details...)
+			s.aggKwargs["reasoning_details"] = merged
+			return
+		}
 		s.aggKwargs = messages.MergeDicts(s.aggKwargs, chunk.AdditionalKwargs)
 	}
 }
@@ -364,6 +387,21 @@ func (s *chatCompletionsStream) next(ctx context.Context) (messages.Message, boo
 				chunk.AdditionalKwargs["reasoning_content"] = value
 			}
 		}
+		// OpenRouter reasoning_details opt-in (WithReasoningDetailsKwargs, the
+		// stand-in for langchain_openrouter._convert_chunk_to_message_chunk,
+		// chat_models.py:1453-1456): each delta's details slice rides its own
+		// chunk (truthy-gated, mirroring Python's
+		// `if reasoning_details := ...`) and the stream-end aggregate
+		// list-concatenates them like AIMessageChunk.__add__ (merge_lists —
+		// streaming fragments carry float indexes, which merge_lists never
+		// auto-merges, so accumulation is plain concatenation; the outbound
+		// replay merges them back).
+		if s.reasoningDetails && len(delta.ReasoningDetails) > 0 {
+			if chunk.AdditionalKwargs == nil {
+				chunk.AdditionalKwargs = map[string]any{}
+			}
+			chunk.AdditionalKwargs["reasoning_details"] = delta.ReasoningDetails
+		}
 		// Python stamps the provider on every choice-bearing chunk
 		// (base.py:1742); downstream trim/provider logic keys on it.
 		chunk.ResponseMetadata = map[string]any{"model_provider": providerName}
@@ -443,6 +481,11 @@ type chatCompletionsStreamDelta struct {
 	// existing, not its value.
 	ReasoningContent *string `json:"reasoning_content"`
 	Reasoning        *string `json:"reasoning"`
+	// ReasoningDetails is OpenRouter's structured reasoning metadata array on
+	// the delta; parsed only under the WithReasoningDetailsKwargs opt-in
+	// (langchain_openrouter._convert_chunk_to_message_chunk,
+	// chat_models.py:1453-1456); the generic conversion drops it.
+	ReasoningDetails []any `json:"reasoning_details,omitempty"`
 }
 
 // reasoningDeltaValue extracts the reasoning slice one delta carries, with

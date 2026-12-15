@@ -207,7 +207,10 @@ func (r SelfQueryRetriever) GetRelevantDocuments(
 		searchQuery = query
 	}
 
-	docs, err := r.base.GetRelevantDocuments(ctx, searchQuery)
+	// Invoke routes the base retrieval through the callback boundary: under
+	// an active callback manager the base run is a child of this retriever's
+	// own run.
+	docs, err := Invoke(ctx, r.base, searchQuery)
 	if err != nil {
 		return nil, fmt.Errorf("self-query: base retriever: %w", err)
 	}

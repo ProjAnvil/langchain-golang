@@ -144,7 +144,13 @@ func (r MultiVectorRetriever) GetRelevantDocuments(
 		return nil, err
 	}
 
-	subDocs, err := r.retriever.GetRelevantDocuments(ctx, query)
+	// Invoke routes the child-chunk search through the callback boundary:
+	// under an active callback manager the child retriever run nests inside
+	// this retriever's own run. (Python's multi_vector.py calls the
+	// vectorstore directly and has no nested retriever run; the Go port
+	// models the search as a child VectorStoreRetriever, so it participates
+	// in the run tree.)
+	subDocs, err := Invoke(ctx, r.retriever, query)
 	if err != nil {
 		return nil, err
 	}

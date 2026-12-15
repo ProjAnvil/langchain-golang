@@ -3,9 +3,11 @@ package tools
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/projanvil/langchain-golang/core/callbacks"
 	"github.com/projanvil/langchain-golang/core/documents"
 	"github.com/projanvil/langchain-golang/core/retrievers"
 	"github.com/projanvil/langchain-golang/core/schema"
@@ -408,5 +410,40 @@ func TestFuncInvokeRejectsMalformedCallArgs(t *testing.T) {
 	}
 	if ran {
 		t.Fatal("fn must not run on a rejected call")
+	}
+}
+
+// TestCreateRetrieverToolEmitsRetrieverRun pins the retriever-run nesting:
+// the tool's retrieval routes through retrievers.Invoke, so invoking the tool
+// under a callback manager yields a retriever_start/retriever_end pair — the
+// analog of Python's create_retriever_tool nesting the retriever run under
+// the tool run (tools/retriever.py).
+func TestCreateRetrieverToolEmitsRetrieverRun(t *testing.T) {
+	retriever := retrievers.Static{Documents: []documents.Document{documents.New("alpha", nil)}}
+	tool, err := CreateRetrieverTool(retriever, "lookup", "looks up docs", RetrieverToolOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	recorder := callbacks.NewRecorder()
+	ctx := callbacks.ContextWithManager(context.Background(), callbacks.NewManager(recorder))
+	if _, err := tool.Invoke(ctx, map[string]any{"query": "anything"}); err != nil {
+		t.Fatalf("invoke: %v", err)
+	}
+
+	var kinds []callbacks.EventKind
+	for _, event := range recorder.Events() {
+		kinds = append(kinds, event.Kind)
+	}
+	want := []callbacks.EventKind{callbacks.EventRetrieverStart, callbacks.EventRetrieverEnd}
+	if !slices.Equal(kinds, want) {
+		t.Fatalf("event kinds = %v, want %v", kinds, want)
+	}
+	events := recorder.Events()
+	if events[0].Input != "anything" {
+		t.Errorf("retriever_start input = %v, want the query", events[0].Input)
+	}
+	if events[0].Name == "" {
+		t.Error("retriever_start name empty, want the retriever type name")
 	}
 }

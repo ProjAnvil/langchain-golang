@@ -398,7 +398,12 @@ func CreateRetrieverTool(
 			if !ok || query == "" {
 				return Result{}, fmt.Errorf("query must be a non-empty string")
 			}
-			docs, err := retriever.GetRelevantDocuments(ctx, query)
+			// Route through retrievers.Invoke so the retrieval emits its
+			// retriever_start/end/error run nested under the tool run, the
+			// analog of Python's create_retriever_tool passing the tool
+			// run's child run_manager into _get_relevant_documents
+			// (tools/retriever.py).
+			docs, err := retrievers.Invoke(ctx, retriever, query)
 			if err != nil {
 				return Result{}, err
 			}

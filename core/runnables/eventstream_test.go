@@ -20,8 +20,10 @@ import (
 	"time"
 
 	"github.com/projanvil/langchain-golang/core/callbacks"
+	"github.com/projanvil/langchain-golang/core/documents"
 	"github.com/projanvil/langchain-golang/core/language"
 	"github.com/projanvil/langchain-golang/core/messages"
+	"github.com/projanvil/langchain-golang/core/retrievers"
 	"github.com/projanvil/langchain-golang/core/runnables"
 	"github.com/projanvil/langchain-golang/core/schema"
 	"github.com/projanvil/langchain-golang/core/streamevents"
@@ -289,10 +291,9 @@ func esFailFunc(msg string) runnables.Func[string, string] {
 
 // Python test_run_that_raises_ends_with_error_event (#41820): a run that
 // raises ends with [start, error] — same run id, the exception in data.error,
-// and the step's input in data.input. The Python test's third leg (a failing
-// retriever) is not portable: Go retrievers emit no retriever lifecycle
-// callbacks yet, so on_retriever_error has no producer (documented on
-// callbackEventNames).
+// and the step's input in data.input. All three Python legs are covered:
+// chain, chat model, and retriever (the retriever drives StreamEvents through
+// retrievers.AsRunnable, the BaseRetriever-as-Runnable analog).
 func TestRunThatRaisesEndsWithErrorEvent(t *testing.T) {
 	t.Run("chain", func(t *testing.T) {
 		events := esCollect(t, runnables.StreamEvents(
@@ -334,6 +335,38 @@ func TestRunThatRaisesEndsWithErrorEvent(t *testing.T) {
 			t.Fatalf("error input %#v, want the model input", events[1].Data.Input)
 		}
 	})
+
+	t.Run("retriever", func(t *testing.T) {
+		// Python's third leg: _FailingRetriever raises ValueError("retriever
+		// failed") and the run still closes with on_retriever_error carrying
+		// the query as data.input.
+		events := esCollect(t, runnables.StreamEvents(
+			t.Context(), retrievers.AsRunnable(&esFailingRetriever{err: errors.New("retriever failed")}),
+			"hi", runnables.StreamEventOptions{},
+		), "retriever failed")
+		if len(events) != 2 || events[0].Event != "on_retriever_start" || events[1].Event != "on_retriever_error" {
+			t.Fatalf("events %v, want [on_retriever_start on_retriever_error]", esNames(events))
+		}
+		if events[0].RunID == "" || events[0].RunID != events[1].RunID {
+			t.Fatalf("run ids %q/%q", events[0].RunID, events[1].RunID)
+		}
+		if events[1].Data.Error == nil || !strings.Contains(events[1].Data.Error.Error(), "retriever failed") {
+			t.Fatalf("error payload %#v", events[1].Data.Error)
+		}
+		if events[1].Data.Input != "hi" {
+			t.Fatalf("error input %#v, want %q", events[1].Data.Input, "hi")
+		}
+	})
+}
+
+// esFailingRetriever is Python's _FailingRetriever in
+// test_runnable_events_v2.py: a retriever whose retrieval always fails.
+type esFailingRetriever struct {
+	err error
+}
+
+func (r *esFailingRetriever) GetRelevantDocuments(context.Context, string) ([]documents.Document, error) {
+	return nil, r.err
 }
 
 // Python test_failed_child_of_a_run_that_recovers_still_ends (#41820): a
@@ -1093,4 +1126,98 @@ func TestStreamEventsKeepsInternalModelCalls(t *testing.T) {
 	if !sawModelStream {
 		t.Fatalf("internal chat-model stream event missing from stream_events: %v", esNames(events))
 	}
+}
+
+// Python test_event_stream_with_retriever (test_runnable_events_v2.py): a
+// retriever driving StreamEvents on its own — through retrievers.AsRunnable,
+// the BaseRetriever-as-Runnable analog — yields on_retriever_start with the
+// query in data.input and on_retriever_end with the documents in
+// data.output, one run, no chain events (the retriever IS the root run).
+func TestStreamEventsWithRetriever(t *testing.T) {
+	docs := []documents.Document{
+		documents.New("hello world!", map[string]any{"foo": "bar"}),
+		documents.New("goodbye world!", map[string]any{"food": "spare"}),
+	}
+	retriever := retrievers.AsRunnable(&esStubRetriever{docs: docs})
+	events := esCollect(t, runnables.StreamEvents(
+		t.Context(), retriever, "hello", runnables.StreamEventOptions{},
+	), "")
+	if len(events) != 2 || events[0].Event != "on_retriever_start" || events[1].Event != "on_retriever_end" {
+		t.Fatalf("events %v, want [on_retriever_start on_retriever_end]", esNames(events))
+	}
+	if events[0].Name != "esStubRetriever" || events[1].Name != "esStubRetriever" {
+		t.Fatalf("names %q/%q, want the retriever type name (Python get_name())",
+			events[0].Name, events[1].Name)
+	}
+	if events[0].RunID == "" || events[0].RunID != events[1].RunID {
+		t.Fatalf("run ids %q/%q", events[0].RunID, events[1].RunID)
+	}
+	if events[0].Data.Input != "hello" {
+		t.Fatalf("start input %#v, want the query", events[0].Data.Input)
+	}
+	got, ok := events[1].Data.Output.([]documents.Document)
+	if !ok || !reflect.DeepEqual(got, docs) {
+		t.Fatalf("end output %#v, want the documents", events[1].Data.Output)
+	}
+	if events[0].ParentIDs != nil || events[1].ParentIDs != nil {
+		t.Fatal("root retriever runs must have empty parent_ids")
+	}
+}
+
+// Python test_event_stream_with_retriever_and_formatter: retriever |
+// formatter nests the retriever run under the chain run — on_retriever_start
+// and on_retriever_end carry the chain run in parent_ids.
+func TestStreamEventsWithRetrieverAndFormatter(t *testing.T) {
+	docs := []documents.Document{
+		documents.New("hello world!", nil),
+		documents.New("goodbye world!", nil),
+	}
+	retriever := retrievers.AsRunnable(&esStubRetriever{docs: docs})
+	format := runnables.NewFunc(
+		func(_ context.Context, in []documents.Document, _ ...runnables.Option) (string, error) {
+			parts := make([]string, 0, len(in))
+			for _, doc := range in {
+				parts = append(parts, doc.PageContent)
+			}
+			return strings.Join(parts, ", "), nil
+		},
+		schema.String(""), schema.String(""),
+	)
+	chain := runnables.Pipe[string, []documents.Document, string](retriever, format)
+	events := esCollect(t, runnables.StreamEvents(
+		t.Context(), chain, "hello", runnables.StreamEventOptions{},
+	), "")
+	// Go pipeline convention (SeqN): each step's config name labels the child
+	// run ("seq:step:N") where Python's sequence attaches a seq:step tag and
+	// keeps the leaf's own get_name().
+	esAssertNames(t, events,
+		"on_chain_start:sequence",
+		"on_retriever_start:seq:step:1", "on_retriever_end:seq:step:1",
+		"on_chain_start:seq:step:2", "on_chain_end:seq:step:2",
+		"on_chain_stream:sequence",
+		"on_chain_end:sequence",
+	)
+	chainRunID := events[0].RunID
+	for _, event := range events[1:3] {
+		if event.Event != "on_retriever_start" && event.Event != "on_retriever_end" {
+			continue
+		}
+		if event.RunID == chainRunID || len(event.ParentIDs) != 1 || event.ParentIDs[0] != chainRunID {
+			t.Fatalf("event %s run %q parent_ids %v, want a child of the chain run %q",
+				event.Event, event.RunID, event.ParentIDs, chainRunID)
+		}
+		if event.Data.Input != "hello" && event.Data.Input != nil {
+			t.Fatalf("retriever event data.input %#v, want the query", event.Data.Input)
+		}
+	}
+}
+
+// esStubRetriever is the local HardCodedRetriever analog for the projection
+// tests.
+type esStubRetriever struct {
+	docs []documents.Document
+}
+
+func (r *esStubRetriever) GetRelevantDocuments(context.Context, string) ([]documents.Document, error) {
+	return append([]documents.Document(nil), r.docs...), nil
 }
