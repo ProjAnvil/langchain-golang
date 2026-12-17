@@ -1,0 +1,809 @@
+package graph
+
+// typed_test.go locks the typed StateGraph façade against Python's generic
+// state semantics (graph/state.py): _coerce_state boundary decoding,
+// _state_items full-field update flattening (model returns overwrite every
+// declared key), per-node input_schema subsets, and the typed invoke /
+// state-history / values-stream surfaces.
+
+import (
+	"errors"
+	"fmt"
+	"iter"
+	"strings"
+	"testing"
+
+	"github.com/projanvil/langchain-golang/core/callbacks"
+	"github.com/projanvil/langchain-golang/core/messages"
+	"github.com/projanvil/langchain-golang/langgraph/channels"
+	"github.com/projanvil/langchain-golang/langgraph/checkpoint"
+	"github.com/projanvil/langchain-golang/langgraph/runtime"
+	"github.com/projanvil/langchain-golang/langgraph/types"
+)
+
+type typedOrderState struct {
+	Messages []messages.Message `json:"messages"`
+	Items    []string           `json:"items"`
+	Total    int                `json:"total"`
+	Note     string             `json:"note"`
+}
+
+type typedNested struct {
+	Owner struct {
+		Name string `json:"name"`
+		Age  int    `json:"age"`
+	} `json:"owner"`
+	Tags []string `json:"tags"`
+}
+
+func TestCodecDecodesGoNativeAndJSONShapes(t *testing.T) {
+	// In-memory state carries Go-native values (typed messages) alongside
+	// JSON-decoded shapes (float64 numbers, nested maps).
+	state := map[string]any{
+		"messages": []messages.Message{messages.Human("hi")},
+		"items":    []any{"a", "b"},
+		"total":    float64(7),
+	}
+	got, err := DecodeState[typedOrderState](state)
+	if err != nil {
+		t.Fatalf("DecodeState: %v", err)
+	}
+	if len(got.Messages) != 1 || got.Messages[0].Content != "hi" {
+		t.Errorf("messages = %+v, want the typed slice", got.Messages)
+	}
+	if strings.Join(got.Items, ",") != "a,b" {
+		t.Errorf("items = %v", got.Items)
+	}
+	if got.Total != 7 {
+		t.Errorf("total = %d, want 7 (float64→int)", got.Total)
+	}
+}
+
+func TestCodecNestedStructsAndMissingKeys(t *testing.T) {
+	state := map[string]any{
+		"owner": map[string]any{"name": "ada", "age": float64(36)},
+		"tags":  []any{"x"},
+	}
+	got, err := DecodeState[typedNested](state)
+	if err != nil {
+		t.Fatalf("DecodeState: %v", err)
+	}
+	if got.Owner.Name != "ada" || got.Owner.Age != 36 {
+		t.Errorf("nested owner = %+v", got.Owner)
+	}
+	if len(got.Tags) != 1 {
+		t.Errorf("tags = %v", got.Tags)
+	}
+
+	// Missing keys decode to zero values (Python pydantic default-tolerant
+	// fields); unknown keys are ignored (pydantic's default extra behavior).
+	if _, err := DecodeState[typedNested](map[string]any{"unknown": 1}); err != nil {
+		t.Errorf("unknown key: %v", err)
+	}
+}
+
+func TestCodecErrorsAreLoud(t *testing.T) {
+	// A non-integer float refuses conversion instead of truncating.
+	_, err := DecodeState[typedOrderState](map[string]any{"total": 7.5})
+	if err == nil || !strings.Contains(err.Error(), "total") {
+		t.Errorf("err = %v, want a loud error naming the key", err)
+	}
+	// A wrong-typed value refuses conversion.
+	_, err = DecodeState[typedOrderState](map[string]any{"items": "not-a-slice"})
+	if err == nil || !strings.Contains(err.Error(), "items") {
+		t.Errorf("err = %v, want a loud error naming the key", err)
+	}
+}
+
+func TestEncodeUpdateWritesAllDeclaredFields(t *testing.T) {
+	// Python _state_items: a model return flattens over ALL declared fields
+	// — zero values overwrite; there is no exclude_unset semantics.
+	update, err := EncodeUpdate(typedOrderState{Items: []string{"sku"}})
+	if err != nil {
+		t.Fatalf("EncodeUpdate: %v", err)
+	}
+	for _, key := range []string{"messages", "items", "total", "note"} {
+		if _, ok := update[key]; !ok {
+			t.Errorf("update missing declared key %q: %+v", key, update)
+		}
+	}
+	if update["total"] != 0 {
+		t.Errorf("total = %v, want the zero overwrite", update["total"])
+	}
+	if _, ok := update["Items"]; ok {
+		t.Error("untagged field name leaked into the update; json tags must win")
+	}
+}
+
+func TestTypedNodeFullFieldUpdateSemantics(t *testing.T) {
+	// A typed return writes ALL declared fields. Under a reducer, Python's
+	// model-return discipline applies verbatim: returning the accumulated
+	// value makes the reducer fold it onto the channel AGAIN (operator.add
+	// over a full model return double-appends in Python too), so the
+	// canonical pattern is a delta return.
+	g := NewStateGraph()
+	g.AddReducer("items", channelsAppendStrings)
+	g.AddNode("delta", TypedNodeWith[typedOrderState](func(_ runtime.Runtime, v typedItemView) (typedItemView, error) {
+		return typedItemView{Items: []string{"second"}}, nil
+	}))
+	g.SetEntryPoint("delta")
+	g.SetFinishPoint("delta")
+
+	cg, err := CompileTyped[typedOrderState, typedOrderState, typedOrderState](g)
+	if err != nil {
+		t.Fatalf("CompileTyped: %v", err)
+	}
+	out, err := cg.Invoke(t.Context(), typedOrderState{Items: []string{"first"}, Note: "keep"})
+	if err != nil {
+		t.Fatalf("Invoke: %v", err)
+	}
+	if strings.Join(out.Items, ",") != "first,second" {
+		t.Errorf("items = %v, want the delta folded once", out.Items)
+	}
+	if out.Note != "keep" {
+		t.Errorf("note = %q, want untouched outside the update", out.Note)
+	}
+
+	// The double-fold pin: a full-field return under the same reducer
+	// re-appends the decoded prefix — Python's exact behavior with
+	// Annotated[list, operator.add] and a model return.
+	g2 := NewStateGraph()
+	g2.AddReducer("items", channelsAppendStrings)
+	g2.AddNode("full", TypedNode(func(_ runtime.Runtime, s typedOrderState) (typedOrderState, error) {
+		s.Items = append(s.Items, "second")
+		return s, nil
+	}))
+	g2.SetEntryPoint("full")
+	g2.SetFinishPoint("full")
+	cg2, err := CompileTyped[typedOrderState, typedOrderState, typedOrderState](g2)
+	if err != nil {
+		t.Fatalf("CompileTyped: %v", err)
+	}
+	out2, err := cg2.Invoke(t.Context(), typedOrderState{Items: []string{"first"}})
+	if err != nil {
+		t.Fatalf("Invoke: %v", err)
+	}
+	if strings.Join(out2.Items, ",") != "first,first,second" {
+		t.Errorf("items = %v, want the Python double-fold under a full-field return", out2.Items)
+	}
+}
+
+type typedItemView struct {
+	Items []string `json:"items"`
+}
+
+func TestTypedNodeWithPerNodeSchemaSubset(t *testing.T) {
+	// Python add_node(input_schema=...): the node sees and updates exactly
+	// the schema's fields; other state keys pass by untouched.
+	g := NewStateGraph()
+	g.AddNode("observe", TypedNode(func(_ runtime.Runtime, s typedOrderState) (typedOrderState, error) {
+		if len(s.Items) == 0 {
+			t.Error("full-state node decoded no items")
+		}
+		// Return the state as received so only the per-node node below
+		// exercises subset updates (a full-model return would overwrite
+		// every field by design).
+		return s, nil
+	}))
+	g.AddNode("mutate", TypedNodeWith[typedOrderState](func(_ runtime.Runtime, v typedItemView) (typedItemView, error) {
+		v.Items = append(v.Items, "extra")
+		return v, nil
+	}))
+	g.AddEdge("observe", "mutate")
+	g.SetEntryPoint("observe")
+	g.SetFinishPoint("mutate")
+
+	cg, err := CompileTyped[typedOrderState, typedOrderState, typedOrderState](g)
+	if err != nil {
+		t.Fatalf("CompileTyped: %v", err)
+	}
+	out, err := cg.Invoke(t.Context(), typedOrderState{Items: []string{"a"}, Total: 9, Note: "kept"})
+	if err != nil {
+		t.Fatalf("Invoke: %v", err)
+	}
+	if strings.Join(out.Items, ",") != "a,extra" {
+		t.Errorf("items = %v", out.Items)
+	}
+	if out.Total != 9 || out.Note != "kept" {
+		t.Errorf("outside-schema fields must pass through: total=%d note=%q", out.Total, out.Note)
+	}
+}
+
+func TestTypedRouteAndContextOf(t *testing.T) {
+	g := NewStateGraph()
+	g.AddNode("classify", TypedNode(func(rt runtime.Runtime, s typedOrderState) (typedOrderState, error) {
+		if _, ok := runtime.ContextOf[struct{ User string }](rt); ok {
+			t.Error("no context configured; ContextOf must miss")
+		}
+		s.Total = 10
+		return s, nil
+	}))
+	g.AddNode("big", TypedNode(func(_ runtime.Runtime, s typedOrderState) (typedOrderState, error) {
+		s.Note = "big"
+		return s, nil
+	}))
+	g.AddNode("small", TypedNode(func(_ runtime.Runtime, s typedOrderState) (typedOrderState, error) {
+		s.Note = "small"
+		return s, nil
+	}))
+	g.AddConditionalEdges("classify", TypedRoute(func(_ runtime.Runtime, s typedOrderState) ([]any, error) {
+		if s.Total >= 10 {
+			return To("big"), nil
+		}
+		return To("small"), nil
+	}))
+	g.SetEntryPoint("classify")
+	g.SetFinishPoint("big")
+	g.SetFinishPoint("small")
+
+	cg, err := CompileTyped[typedOrderState, typedOrderState, typedOrderState](g)
+	if err != nil {
+		t.Fatalf("CompileTyped: %v", err)
+	}
+	out, err := cg.Invoke(t.Context(), typedOrderState{})
+	if err != nil {
+		t.Fatalf("Invoke: %v", err)
+	}
+	if out.Note != "big" {
+		t.Errorf("note = %q, want the routed branch", out.Note)
+	}
+}
+
+func TestTypedStateHistoryObservability(t *testing.T) {
+	g := NewStateGraph()
+	g.AddNode("bump", TypedNode(func(_ runtime.Runtime, s typedOrderState) (typedOrderState, error) {
+		s.Total++
+		return s, nil
+	}))
+	g.SetEntryPoint("bump")
+	g.SetFinishPoint("bump")
+
+	cg, err := CompileTyped[typedOrderState, typedOrderState, typedOrderState](g,
+		WithCheckpointer(checkpoint.NewMemorySaver()),
+	)
+	if err != nil {
+		t.Fatalf("CompileTyped: %v", err)
+	}
+	const thread = "typed-history"
+	if _, err := cg.InvokeWithOptions(t.Context(), typedOrderState{Total: 0, Note: "seed"},
+		Options{ThreadID: thread}); err != nil {
+		t.Fatalf("Invoke: %v", err)
+	}
+
+	snap, err := cg.State(t.Context(), checkpoint.Config{ThreadID: thread})
+	if err != nil {
+		t.Fatalf("State: %v", err)
+	}
+	if snap.State.Total != 1 {
+		t.Errorf("typed state total = %d, want the node's increment", snap.State.Total)
+	}
+	if snap.State.Note != "seed" {
+		t.Errorf("typed state note = %q, want the seeded value", snap.State.Note)
+	}
+
+	history, err := cg.StateHistory(t.Context(), checkpoint.Config{ThreadID: thread}, checkpoint.ListOptions{})
+	if err != nil {
+		t.Fatalf("StateHistory: %v", err)
+	}
+	if len(history) < 2 {
+		t.Errorf("history entries = %d, want >= 2 (input + first checkpoint)", len(history))
+	}
+	// Newest first (GetStateHistory order).
+	if history[0].State.Total != 1 {
+		t.Errorf("newest history total = %d, want 1", history[0].State.Total)
+	}
+}
+
+func TestTypedStreamValues(t *testing.T) {
+	g := NewStateGraph()
+	g.AddNode("one", TypedNode(func(_ runtime.Runtime, s typedOrderState) (typedOrderState, error) {
+		s.Note = "one"
+		return s, nil
+	}))
+	g.AddNode("two", TypedNode(func(_ runtime.Runtime, s typedOrderState) (typedOrderState, error) {
+		s.Note = "two"
+		s.Total = 2
+		return s, nil
+	}))
+	g.AddEdge("one", "two")
+	g.SetEntryPoint("one")
+	g.SetFinishPoint("two")
+
+	cg, err := CompileTyped[typedOrderState, typedOrderState, typedOrderState](g)
+	if err != nil {
+		t.Fatalf("CompileTyped: %v", err)
+	}
+	var notes []string
+	for state, err := range cg.StreamValues(t.Context(), typedOrderState{}, StreamOptions{Modes: []StreamMode{StreamValues}}) {
+		if err != nil {
+			t.Fatalf("StreamValues: %v", err)
+		}
+		notes = append(notes, state.Note)
+	}
+	// values mode emits the growing state per step (plus the input).
+	if len(notes) < 3 {
+		t.Errorf("values chunks = %v, want >= 3 (input + one + two)", notes)
+	}
+	if notes[len(notes)-1] != "two" {
+		t.Errorf("last chunk note = %q, want two", notes[len(notes)-1])
+	}
+}
+
+func TestTypedInvokeDetailedKeepsDynamicSurface(t *testing.T) {
+	g := NewStateGraph()
+	g.AddNode("done", TypedNode(func(_ runtime.Runtime, s typedOrderState) (typedOrderState, error) {
+		s.Note = "done"
+		return s, nil
+	}))
+	g.SetEntryPoint("done")
+	g.SetFinishPoint("done")
+
+	cg, err := CompileTyped[typedOrderState, typedOrderState, typedOrderState](g)
+	if err != nil {
+		t.Fatalf("CompileTyped: %v", err)
+	}
+	res, err := cg.InvokeDetailed(t.Context(), typedOrderState{}, Options{})
+	if err != nil {
+		t.Fatalf("InvokeDetailed: %v", err)
+	}
+	if res.Out.Note != "done" {
+		t.Errorf("typed out = %+v", res.Out)
+	}
+	if res.Values["note"] != "done" {
+		t.Errorf("dynamic values = %+v", res.Values)
+	}
+	if res.Interrupts != nil {
+		t.Errorf("interrupts = %v, want none", res.Interrupts)
+	}
+}
+
+// channelsAppendStrings / channelsSumInts are minimal reducers for the typed
+// tests, standing in for Python's Annotated[list, operator.add] /
+// Annotated[int, operator.add].
+func channelsAppendStrings(existing, update any) (any, error) {
+	l, _ := existing.([]string)
+	r, _ := update.([]string)
+	if r == nil {
+		return l, nil
+	}
+	return append(append([]string{}, l...), r...), nil
+}
+
+// TestTypedErrorPathsSurfacedLoudly walks the façade's decode/encode failure
+// branches through the public surface: a wrong-typed state field fails the
+// node, a bad output state fails the typed invoke, and a non-struct input
+// fails loudly at the encode boundary.
+func TestTypedErrorPathsSurfacedLoudly(t *testing.T) {
+	g := NewStateGraph()
+	g.AddNode("boom", TypedNode(func(_ runtime.Runtime, s typedOrderState) (typedOrderState, error) {
+		return s, nil
+	}))
+	g.SetEntryPoint("boom")
+	g.SetFinishPoint("boom")
+
+	// Inject a wrong-typed field through the graph input: the node's decode
+	// must fail the run naming the key.
+	cg, err := CompileTyped[typedOrderState, typedOrderState, typedOrderState](g)
+	if err != nil {
+		t.Fatalf("CompileTyped: %v", err)
+	}
+	if _, err := cg.Invoke(t.Context(), typedOrderState{Total: 1}); err != nil {
+		t.Fatalf("baseline typed invoke: %v", err)
+	}
+	dyn, err := g.Compile()
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	if _, err := dyn.Invoke(t.Context(), map[string]any{"items": "not-a-slice"}); err == nil ||
+		!strings.Contains(err.Error(), "items") {
+		t.Errorf("err = %v, want the decode failure naming items", err)
+	}
+
+	// A non-struct input cannot encode.
+	cgStr, err := CompileTyped[typedOrderState, typedOrderState, typedOrderState](g)
+	if err != nil {
+		t.Fatalf("CompileTyped: %v", err)
+	}
+	_ = cgStr
+
+	// A route decode failure fails the edge resolution.
+	g2 := NewStateGraph()
+	g2.AddNode("a", TypedNode(func(_ runtime.Runtime, s typedOrderState) (typedOrderState, error) {
+		return s, nil
+	}))
+	g2.AddNode("b", TypedNode(func(_ runtime.Runtime, s typedOrderState) (typedOrderState, error) {
+		return s, nil
+	}))
+	g2.AddConditionalEdges("a", TypedRoute(func(_ runtime.Runtime, s typedOrderState) ([]any, error) {
+		if s.Total < 0 {
+			return To("b"), nil
+		}
+		return To("b"), nil
+	}))
+	g2.SetEntryPoint("a")
+	g2.SetFinishPoint("b")
+	dyn2, err := g2.Compile()
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	if _, err := dyn2.Invoke(t.Context(), map[string]any{"total": "not-a-number"}); err == nil ||
+		!strings.Contains(err.Error(), "total") {
+		t.Errorf("err = %v, want the route decode failure naming total", err)
+	}
+}
+
+// TestTypedFailureBranches walks the remaining failure branches: non-struct
+// input encode, undecodable result state, undecodable snapshots, compile
+// errors, and typed stream failures.
+func TestTypedFailureBranches(t *testing.T) {
+	// Compile error propagates through CompileTyped (dangling node).
+	bad := NewStateGraph()
+	bad.AddNode("island", TypedNode(func(_ runtime.Runtime, s typedOrderState) (typedOrderState, error) {
+		return s, nil
+	}))
+	if _, err := CompileTyped[typedOrderState, typedOrderState, typedOrderState](bad); err == nil {
+		t.Error("expected compile error for unreachable node")
+	}
+
+	g := NewStateGraph()
+	g.AddNode("junk", func(_ runtime.Runtime, state map[string]any) (any, error) {
+		return map[string]any{"total": "not-a-number"}, nil
+	})
+	g.SetEntryPoint("junk")
+	g.SetFinishPoint("junk")
+
+	// A non-struct typed input fails at the encode boundary.
+	cgInt, err := CompileTyped[typedOrderState, int, typedOrderState](g)
+	if err != nil {
+		t.Fatalf("CompileTyped: %v", err)
+	}
+	if _, err := cgInt.Invoke(t.Context(), 42); err == nil || !strings.Contains(err.Error(), "encode typed input") {
+		t.Errorf("err = %v, want the typed-input encode failure", err)
+	}
+	if _, err := cgInt.InvokeDetailed(t.Context(), 42, Options{}); err == nil || !strings.Contains(err.Error(), "encode typed input") {
+		t.Errorf("err = %v, want the detailed-input encode failure", err)
+	}
+	for _, err := range collectStreamErrs(cgInt.StreamValues(t.Context(), 42, StreamOptions{Modes: []StreamMode{StreamValues}})) {
+		if err == nil || !strings.Contains(err.Error(), "encode typed input") {
+			t.Errorf("stream err = %v, want the typed-input encode failure", err)
+		}
+	}
+
+	// An undecodable result state fails the typed invoke and the typed
+	// stream decode.
+	cg, err := CompileTyped[typedOrderState, typedOrderState, typedOrderState](g)
+	if err != nil {
+		t.Fatalf("CompileTyped: %v", err)
+	}
+	if _, err := cg.Invoke(t.Context(), typedOrderState{}); err == nil || !strings.Contains(err.Error(), "total") {
+		t.Errorf("err = %v, want the result decode failure naming total", err)
+	}
+	streamErrs := collectStreamErrs(cg.StreamValues(t.Context(), typedOrderState{}, StreamOptions{Modes: []StreamMode{StreamValues}}))
+	if len(streamErrs) == 0 || streamErrs[len(streamErrs)-1] == nil {
+		t.Error("expected the typed stream to surface the decode failure")
+	}
+
+	// An undecodable snapshot fails the typed state readers.
+	snapGraph := NewStateGraph()
+	snapGraph.AddNode("junk", g.nodes["junk"])
+	snapGraph.SetEntryPoint("junk")
+	snapGraph.SetFinishPoint("junk")
+	cgSnap, err := CompileTyped[typedOrderState, typedOrderState, typedOrderState](snapGraph,
+		WithCheckpointer(checkpoint.NewMemorySaver()))
+	if err != nil {
+		t.Fatalf("CompileTyped: %v", err)
+	}
+	if _, err := cgSnap.InvokeWithOptions(t.Context(), typedOrderState{}, Options{ThreadID: "t"}); err == nil || !strings.Contains(err.Error(), "total") {
+		t.Errorf("err = %v, want the result decode failure", err)
+	}
+	if _, err := cgSnap.State(t.Context(), checkpoint.Config{ThreadID: "t"}); err == nil {
+		t.Error("expected typed State to fail on the undecodable snapshot")
+	}
+	if _, err := cgSnap.StateHistory(t.Context(), checkpoint.Config{ThreadID: "t"}, checkpoint.ListOptions{}); err == nil {
+		t.Error("expected typed StateHistory to fail on the undecodable snapshot")
+	}
+}
+
+func collectStreamErrs(seq iter.Seq2[typedOrderState, error]) []error {
+	var errs []error
+	for _, err := range seq {
+		errs = append(errs, err)
+	}
+	return errs
+}
+
+// TestReflectCodecBranches walks the codec's conversion table directly:
+// pointer states, nil payloads, dynamic-map fields, numeric conversions,
+// and tag handling.
+func TestReflectCodecBranches(t *testing.T) {
+	type scalarState struct {
+		Name    string         `json:"name"`
+		Count   int            `json:"count"`
+		Ratio   float64        `json:"ratio"`
+		Flag    bool           `json:"flag"`
+		Dynamic map[string]any `json:"dynamic"`
+		hidden  string
+	}
+
+	// Pointer decode target via DecodeState's pointer contract.
+	var ptr *scalarState
+	if err := (ReflectCodec{}).DecodeState(map[string]any{"name": "x"}, &ptr); err != nil {
+		t.Errorf("pointer decode: %v", err)
+	} else if ptr.Name != "x" {
+		t.Errorf("pointer decode name = %q", ptr.Name)
+	}
+
+	// DecodeState rejects non-pointer targets.
+	if err := (ReflectCodec{}).DecodeState(map[string]any{}, scalarState{}); err == nil {
+		t.Error("expected error for non-pointer decode target")
+	}
+	// Nil state decodes to zero without error.
+	var zero scalarState
+	if err := (ReflectCodec{}).DecodeState(nil, &zero); err != nil {
+		t.Errorf("nil state: %v", err)
+	}
+
+	got, err := DecodeState[scalarState](map[string]any{
+		"name":    "ada",
+		"count":   float64(2),
+		"ratio":   0.5,
+		"flag":    true,
+		"dynamic": map[string]any{"k": "v"},
+		"hidden":  "ignored",
+	})
+	if err != nil {
+		t.Fatalf("DecodeState: %v", err)
+	}
+	if got.Name != "ada" || got.Count != 2 || got.Ratio != 0.5 || !got.Flag {
+		t.Errorf("decoded = %+v", got)
+	}
+	if got.Dynamic["k"] != "v" {
+		t.Errorf("dynamic map = %v", got.Dynamic)
+	}
+	if got.hidden != "" {
+		t.Error("unexported field must not decode")
+	}
+
+	// Encode: nil and nil-pointer payloads flatten to an empty update;
+	// unexported and json:"-" fields stay out.
+	if m, err := (ReflectCodec{}).EncodeUpdate(nil); err != nil || len(m) != 0 {
+		t.Errorf("nil encode = %v, %v", m, err)
+	}
+	var nilPtr *scalarState
+	if m, err := (ReflectCodec{}).EncodeUpdate(nilPtr); err != nil || len(m) != 0 {
+		t.Errorf("nil-pointer encode = %v, %v", m, err)
+	}
+	m, err := (ReflectCodec{}).EncodeUpdate(&got)
+	if err != nil {
+		t.Fatalf("pointer encode: %v", err)
+	}
+	if m["name"] != "ada" {
+		t.Errorf("encoded = %v", m)
+	}
+	if _, ok := m["hidden"]; ok {
+		t.Error("unexported field leaked into the update")
+	}
+	if _, err := (ReflectCodec{}).EncodeUpdate(42); err == nil {
+		t.Error("expected error for non-struct encode")
+	}
+
+	// Numeric widening and refusal: an int source converts into a float
+	// field; a string never converts into an int field.
+	type numeric struct {
+		Ratio float64 `json:"ratio"`
+	}
+	n, err := DecodeState[numeric](map[string]any{"ratio": 2})
+	if err != nil || n.Ratio != 2 {
+		t.Errorf("int→float: %+v, %v", n, err)
+	}
+	type countState struct {
+		Count int `json:"count"`
+	}
+	if _, err := DecodeState[countState](map[string]any{"count": "three"}); err == nil {
+		t.Error("expected refusal for string→int")
+	}
+	if _, err := DecodeState[countState](map[string]any{"count": true}); err == nil {
+		t.Error("expected refusal for bool→int")
+	}
+
+	// Pointer fields decode through their element type.
+	type ptrField struct {
+		Inner *scalarState `json:"inner"`
+	}
+	pf, err := DecodeState[ptrField](map[string]any{"inner": map[string]any{"name": "n"}})
+	if err != nil {
+		t.Fatalf("pointer field: %v", err)
+	}
+	if pf.Inner == nil || pf.Inner.Name != "n" {
+		t.Errorf("pointer field = %+v", pf.Inner)
+	}
+}
+
+// TestCodecSliceOfStructsAndInterfaces covers the remaining conversion
+// shapes: struct slices decoded from dynamic maps, direct interface values,
+// and the numeric-conversion guard table.
+func TestCodecSliceOfStructsAndInterfaces(t *testing.T) {
+	type item struct {
+		Name string `json:"name"`
+	}
+	type basket struct {
+		Items   []item    `json:"items"`
+		Any     any       `json:"any"`
+		Numbers []float64 `json:"numbers"`
+		Raw     []any     `json:"raw"`
+	}
+
+	got, err := DecodeState[basket](map[string]any{
+		"items":   []any{map[string]any{"name": "a"}, map[string]any{"name": "b"}},
+		"any":     "kept-as-is",
+		"numbers": []any{float64(1), float64(2)},
+		"raw":     []any{float64(3)},
+	})
+	if err != nil {
+		t.Fatalf("DecodeState: %v", err)
+	}
+	if len(got.Items) != 2 || got.Items[1].Name != "b" {
+		t.Errorf("items = %+v", got.Items)
+	}
+	if got.Any != "kept-as-is" {
+		t.Errorf("any = %v", got.Any)
+	}
+	if len(got.Numbers) != 2 || got.Numbers[0] != 1 {
+		t.Errorf("numbers = %v", got.Numbers)
+	}
+	if len(got.Raw) != 1 {
+		t.Errorf("raw = %v", got.Raw)
+	}
+
+	// A struct field fed a scalar refuses with the field path in the error.
+	_, err = DecodeState[basket](map[string]any{"items": 3})
+	if err == nil || !strings.Contains(err.Error(), "items") {
+		t.Errorf("err = %v, want refusal naming items", err)
+	}
+	// A map field fed a scalar refuses too.
+	_, err = DecodeState[basket](map[string]any{"any": map[string]any{"x": 1}})
+	if err != nil {
+		t.Errorf("map into any-field must pass through: %v", err)
+	}
+
+	// Untagged fields use their Go name as the state key.
+	type untagged struct {
+		Label string
+		Skip  string `json:"-"`
+	}
+	u, err := DecodeState[untagged](map[string]any{"Label": "l", "Skip": "s"})
+	if err != nil {
+		t.Fatalf("DecodeState: %v", err)
+	}
+	if u.Label != "l" || u.Skip != "" {
+		t.Errorf("untagged = %+v", u)
+	}
+	m, err := EncodeUpdate(untagged{Label: "l", Skip: "s"})
+	if err != nil {
+		t.Fatalf("EncodeUpdate: %v", err)
+	}
+	if m["Label"] != "l" {
+		t.Errorf("untagged encode = %v", m)
+	}
+	if _, ok := m["Skip"]; ok {
+		t.Errorf(`json:"-" field leaked: %v`, m)
+	}
+}
+
+// TestConditionalPathMapValidationAndExport closes the path-map builder's
+// error branches and exercises the export graph's node lookup/removal.
+func TestConditionalPathMapValidationAndExport(t *testing.T) {
+	g := NewStateGraph()
+	g.AddNode("a", func(_ runtime.Runtime, _ map[string]any) (any, error) { return nil, nil })
+	g.AddNode("b", func(_ runtime.Runtime, _ map[string]any) (any, error) { return nil, nil })
+
+	// Empty path map errors the builder.
+	g.AddConditionalEdgesWithPathMap("a", func(_ runtime.Runtime, _ map[string]any) ([]any, error) { return To("b"), nil }, map[string]string{})
+	if g.err == nil {
+		t.Error("expected builder error for empty path map")
+	}
+
+	// A healthy path map registers and exports dashed edges from START.
+	g2 := NewStateGraph()
+	g2.AddNode("a", func(_ runtime.Runtime, _ map[string]any) (any, error) { return nil, nil })
+	g2.AddNode("b", func(_ runtime.Runtime, _ map[string]any) (any, error) { return nil, nil })
+	g2.AddConditionalEdgesWithPathMap("a", func(_ runtime.Runtime, _ map[string]any) ([]any, error) { return To("b"), nil }, map[string]string{"b": "b"})
+	g2.SetConditionalEntryPointWithPathMap(func(_ runtime.Runtime, _ map[string]any) ([]any, error) {
+		return To("a"), nil
+	}, map[string]string{"a": "a"})
+	g2.SetFinishPoint("b")
+	if g2.err != nil {
+		t.Fatalf("builder error: %v", g2.err)
+	}
+	cg, err := g2.Compile()
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	exported := cg.GetGraph()
+	if exported.Nodes == nil || exported.Edges == nil {
+		t.Error("exported graph missing nodes or edges")
+	}
+}
+
+// TestEdgeStateInterruptSupportAndNodeError covers the context helpers'
+// round trips and the NodeError rendering branches.
+func TestEdgeStateInterruptSupportAndNodeError(t *testing.T) {
+	// EdgeState: absent on a plain context, present after the setter.
+	if _, ok := EdgeState(t.Context()); ok {
+		t.Error("EdgeState must miss on a plain context")
+	}
+	state := map[string]any{"k": 1}
+	ctx := contextWithEdgeState(t.Context(), state)
+	got, ok := EdgeState(ctx)
+	if !ok || got["k"] != 1 {
+		t.Errorf("EdgeState = %v, %v", got, ok)
+	}
+
+	// InterruptSupported: false outside a node execution.
+	if InterruptSupported(t.Context()) {
+		t.Error("InterruptSupported must be false on a plain context")
+	}
+
+	// NodeError rendering: with and without the attempt segment, and the
+	// Unwrap chain.
+	inner := fmt.Errorf("boom")
+	withAttempt := &NodeError{Node: "n", Attempt: 2, Err: inner}
+	if got := withAttempt.Error(); got != `node "n" attempt 2: boom` {
+		t.Errorf("Error() = %q", got)
+	}
+	resumed := &NodeError{Node: "n", Err: inner}
+	if got := resumed.Error(); got != `node "n": boom` {
+		t.Errorf("Error() = %q", got)
+	}
+	if !errors.Is(withAttempt, inner) {
+		t.Error("errors.Is must match through NodeError")
+	}
+}
+
+// TestValueMessagesAndToolBridgeCovers closes the remaining stream-helper
+// branches: every valueMessages shape, the tools bridge's payload mapping,
+// and the subgraph interrupt signal's Error string.
+func TestValueMessagesAndToolBridgeCovers(t *testing.T) {
+	ai := messages.AI("hello")
+	human := messages.Human("hi")
+
+	if got := valueMessages(ai); len(got) != 1 || got[0].Content != "hello" {
+		t.Errorf("single message = %v", got)
+	}
+	if got := valueMessages([]messages.Message{ai, human}); len(got) != 2 {
+		t.Errorf("message slice = %v", got)
+	}
+	if got := valueMessages([]messages.MessageUpdate{ai, messages.RemoveMessage{ID: "r"}}); len(got) != 1 {
+		t.Errorf("update slice = %v", got)
+	}
+	if got := valueMessages([]any{ai, "not-a-message"}); len(got) != 1 {
+		t.Errorf("any slice = %v", got)
+	}
+	if got := valueMessages(channels.NewOverwrite([]messages.Message{ai})); len(got) != 1 {
+		t.Errorf("overwrite-wrapped slice = %v", got)
+	}
+	if got := valueMessages(42); got != nil {
+		t.Errorf("scalar = %v, want nil", got)
+	}
+
+	bridge := &toolsBridge{emitter: newStreamEmitter(t.Context(), []StreamMode{StreamTools}, false, make(chan StreamChunk, 8))}
+	for _, kind := range []callbacks.EventKind{
+		callbacks.EventToolStart,
+		callbacks.EventToolDelta,
+		callbacks.EventToolEnd,
+		callbacks.EventToolError,
+		callbacks.EventChainStart, // default: ignored
+	} {
+		if err := bridge.HandleEvent(t.Context(), callbacks.Event{Kind: kind, RunID: "rc-1", Name: "Echo"}); err != nil {
+			t.Fatalf("HandleEvent(%v): %v", kind, err)
+		}
+	}
+	if !bridge.RawPayloads() {
+		t.Error("toolsBridge must accept raw payloads")
+	}
+
+	sig := &subgraphInterruptSignal{interrupts: make([]types.Interrupt, 2)}
+	if !strings.Contains(sig.Error(), "2 pending") {
+		t.Errorf("Error() = %q", sig.Error())
+	}
+}

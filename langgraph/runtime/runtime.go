@@ -520,3 +520,12 @@ func ValueFromRuntime(rt Runtime, key string) (any, bool) {
 	v, ok := m[key]
 	return v, ok
 }
+
+// ContextOf returns the run-scoped context asserted to T — the Go analog of
+// Python's Runtime[ContextT] type parameter (runtime.py:125). ok is false
+// when no context is configured or it is not a T; nodes that need it should
+// fail loudly on the miss.
+func ContextOf[T any](rt Runtime) (T, bool) {
+	value, ok := rt.Context.(T)
+	return value, ok
+}

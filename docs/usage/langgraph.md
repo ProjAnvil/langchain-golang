@@ -784,3 +784,59 @@ an `agents.AgentOption` applied verbatim, and it returns the same
 [`agents.CreateAgent`](agents.md) directly; build the loop by hand with
 `prebuilt.ToolNode` only when you need graph-level control `CreateAgent`
 does not expose.
+
+## Typed state graphs (`graph.TypedNode` / `graph.CompileTyped`)
+
+Python's `StateGraph` is generic — `Generic[StateT, ContextT, InputT,
+OutputT]` (graph/state.py) — with the type parameters as a static layer over
+the dynamic dict/channel runtime, plus pydantic's optional `_coerce_state`
+conversion at node boundaries. The Go port is the same design in Go terms: a
+generics façade over the identical dynamic core.
+
+Nodes adapt through package-level generic functions (Go methods cannot
+introduce type parameters):
+
+```go
+type OrderState struct {
+    Items []string           `json:"items"`
+    Total int                `json:"total"`
+    Notes []messages.Message `json:"notes"`
+}
+
+g := graph.NewStateGraph()
+g.AddReducer("items", channels.MessagesReducer) // or any channels.Reducer
+g.AddNode("pack", graph.TypedNode(func(rt runtime.Runtime, s OrderState) (OrderState, error) {
+    s.Total++
+    return s, nil
+}))
+
+cg, err := graph.CompileTyped[OrderState, OrderState, OrderState](g)
+out, err := cg.Invoke(ctx, OrderState{Items: []string{"sku-1"}})
+```
+
+Semantics locked to Python:
+
+- A typed node return writes **all** declared fields (Python's
+  `_state_items` model-return semantics — zero values overwrite). Under a
+  reducer, return the delta: `Annotated[list, operator.add]` over a full
+  model return double-appends in Python too, and the Go façade reproduces
+  exactly that.
+- `graph.TypedNodeWith[S, U]` is Python's per-node `input_schema=...`: the
+  node sees (and updates) only U's fields.
+- `graph.TypedRoute[S]` types conditional edges; `runtime.ContextOf[T]` is
+  the `Runtime[ContextT]` analog.
+- `CompileTyped[S, In, Out]` types the invoke boundary; `InvokeDetailed`
+  returns the typed decode alongside the dynamic `Result` (interrupt list
+  included — interrupt payloads, `Command` updates, and checkpoint values
+  stay dynamic, as in Python).
+- Observability: `cg.State` / `cg.StateHistory` decode snapshots into S
+  (newest first); `cg.StreamValues` yields the decoded state per values-mode
+  chunk.
+- The codec is reflection-based (json tags key the channels; unknown keys
+  are ignored, missing keys decode to zero values — pydantic's
+  default-tolerant posture). Conversion failures are loud and name the state
+  key. A custom `graph.Codec` can enforce stricter validation.
+
+Testability: typed nodes are plain functions over structs — unit-test them
+without touching the graph, and decode any dynamic snapshot in tests via
+`graph.DecodeState[S]`.
