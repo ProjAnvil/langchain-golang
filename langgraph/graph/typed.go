@@ -15,7 +15,8 @@ package graph
 // values are untyped in Python too and are NOT covered by this layer.
 //
 // Go methods cannot introduce type parameters, so the generic constructors
-// are package-level functions:
+// are package-level functions; the ContextT parameter's carrier is
+// graph.TypedContext (runtime.ContextOf asserts exact-typed bags only):
 //
 //	g := graph.NewStateGraph()
 //	g.AddNode("step", graph.Node(func(rt runtime.Runtime, s MyState) (MyState, error) { ... }))
@@ -147,6 +148,51 @@ func (t *TypedCompiledGraph[S, In, Out]) InvokeWithOptions(ctx context.Context, 
 		return out, err
 	}
 	return out, nil
+}
+
+// Resume continues an interrupted run without sending a new input — the
+// typed spelling of Python's invoke(None, config): the thread's
+// checkpointed state passes through untouched (a zero In encoded by Invoke
+// would overwrite every declared key with zeros instead, which is the
+// full-field input contract, not a resume).
+func (t *TypedCompiledGraph[S, In, Out]) Resume(ctx context.Context, opts Options) (Out, error) {
+	res, err := t.ResumeDetailed(ctx, opts)
+	return res.Out, err
+}
+
+// ResumeDetailed is Resume returning the typed decode alongside the raw
+// Result (interrupt list and pause-time values).
+func (t *TypedCompiledGraph[S, In, Out]) ResumeDetailed(ctx context.Context, opts Options) (TypedResult[Out], error) {
+	res, err := t.CompiledGraph.InvokeWithOptions(ctx, map[string]any{}, opts)
+	if err != nil {
+		return TypedResult[Out]{}, err
+	}
+	var out Out
+	if err := t.Codec.DecodeState(res.Values, &out); err != nil {
+		return TypedResult[Out]{}, err
+	}
+	return TypedResult[Out]{Out: out, Values: res.Values, Interrupts: res.Interrupts}, nil
+}
+
+// TypedContext decodes the run-scoped context bag into T — the Go analog of
+// Python's Runtime[ContextT] with _coerce_context (main.py:4562 coerces the
+// dict to the context_schema model). ok is false when no context is
+// configured; a configured context that fails to decode errors loudly.
+func TypedContext[T any](rt runtime.Runtime) (T, bool, error) {
+	bag, ok := rt.Context.(map[string]any)
+	if !ok {
+		var zero T
+		if rt.Context == nil {
+			return zero, false, nil
+		}
+		return zero, false, fmt.Errorf("graph: runtime context is %T, want a map bag", rt.Context)
+	}
+	var out T
+	if err := (ReflectCodec{}).DecodeState(bag, &out); err != nil {
+		var zero T
+		return zero, true, err
+	}
+	return out, true, nil
 }
 
 // TypedResult pairs the decoded Out with the run's dynamic Result (interrupt

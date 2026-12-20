@@ -12,6 +12,7 @@ import (
 	"iter"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/projanvil/langchain-golang/core/callbacks"
 	"github.com/projanvil/langchain-golang/core/messages"
@@ -660,7 +661,7 @@ func TestCodecSliceOfStructsAndInterfaces(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "items") {
 		t.Errorf("err = %v, want refusal naming items", err)
 	}
-	// A map field fed a scalar refuses too.
+	// A dynamic map into an empty-interface field passes through as-is.
 	_, err = DecodeState[basket](map[string]any{"any": map[string]any{"x": 1}})
 	if err != nil {
 		t.Errorf("map into any-field must pass through: %v", err)
@@ -805,5 +806,260 @@ func TestValueMessagesAndToolBridgeCovers(t *testing.T) {
 	sig := &subgraphInterruptSignal{interrupts: make([]types.Interrupt, 2)}
 	if !strings.Contains(sig.Error(), "2 pending") {
 		t.Errorf("Error() = %q", sig.Error())
+	}
+}
+
+// TestCodecEmbeddedStructFlattening locks the review fix: an untagged
+// embedded struct's fields flatten into the state plan (Python class
+// inheritance / encoding/json semantics), shallower keys win on conflict,
+// and a tagged embedding stays a named field.
+func TestCodecEmbeddedStructFlattening(t *testing.T) {
+	type EmbBase struct {
+		Messages []string `json:"messages"`
+		Shared   string   `json:"shared"`
+	}
+	type EmbState struct {
+		EmbBase
+		Total  int    `json:"total"`
+		Shared string `json:"shared"` // shadows the embedded one
+		Tagged struct {
+			Inner int `json:"inner"`
+		} `json:"tagged"`
+	}
+
+	got, err := DecodeState[EmbState](map[string]any{
+		"messages": []any{"hi"},
+		"total":    float64(3),
+		"shared":   "outer",
+		"tagged":   map[string]any{"inner": float64(9)},
+	})
+	if err != nil {
+		t.Fatalf("DecodeState: %v", err)
+	}
+	if strings.Join(got.Messages, ",") != "hi" {
+		t.Errorf("embedded messages = %v, want flattened decode", got.Messages)
+	}
+	if got.Total != 3 {
+		t.Errorf("total = %d", got.Total)
+	}
+	if got.Shared != "outer" {
+		t.Errorf("shared = %q, want the shallower field to win", got.Shared)
+	}
+	if got.Tagged.Inner != 9 {
+		t.Errorf("tagged embedding = %+v, want a named field", got.Tagged)
+	}
+
+	m, err := EncodeUpdate(got)
+	if err != nil {
+		t.Fatalf("EncodeUpdate: %v", err)
+	}
+	if strings.Join(m["messages"].([]string), ",") != "hi" {
+		t.Errorf("encoded messages = %v, want flattened encode", m["messages"])
+	}
+	if _, isStruct := m["EmbBase"]; isStruct {
+		t.Error("embedded struct leaked as a raw struct value under its type name")
+	}
+	if m["shared"] != "outer" {
+		t.Errorf("encoded shared = %v", m["shared"])
+	}
+}
+
+// TestCodecNumericConversionsAreRangeChecked locks the review fix: fraction
+// and overflow conversions refuse for EVERY integer width, signed or
+// unsigned — no silent truncation or wraparound.
+func TestCodecNumericConversionsAreRangeChecked(t *testing.T) {
+	type numericState struct {
+		Count  uint   `json:"count"`
+		Small  uint8  `json:"small"`
+		Signed int8   `json:"signed"`
+		Big    uint64 `json:"big"`
+	}
+	if _, err := DecodeState[numericState](map[string]any{"count": 7.5}); err == nil {
+		t.Error("fractional float into uint must refuse")
+	}
+	if _, err := DecodeState[numericState](map[string]any{"small": 300}); err == nil {
+		t.Error("300 into uint8 must refuse (would wrap to 44)")
+	}
+	if _, err := DecodeState[numericState](map[string]any{"signed": 200}); err == nil {
+		t.Error("200 into int8 must refuse (would wrap to -56)")
+	}
+	if _, err := DecodeState[numericState](map[string]any{"count": -1}); err == nil {
+		t.Error("-1 into uint must refuse")
+	}
+	ok, err := DecodeState[numericState](map[string]any{"small": float64(255), "big": float64(1 << 40)})
+	if err != nil {
+		t.Fatalf("in-range decode: %v", err)
+	}
+	if ok.Small != 255 || ok.Big != 1<<40 {
+		t.Errorf("in-range = %+v", ok)
+	}
+}
+
+// TestCodecNilOnlyIntoNilable locks the review fix: a nil state value decodes
+// into nilable targets and refuses scalar targets loudly (pydantic rejects
+// None on scalar fields).
+func TestCodecNilOnlyIntoNilable(t *testing.T) {
+	type nilState struct {
+		Note  string   `json:"note"`
+		Items []string `json:"items"`
+	}
+	if _, err := DecodeState[nilState](map[string]any{"note": nil}); err == nil ||
+		!strings.Contains(err.Error(), "note") {
+		t.Errorf("err = %v, want nil into string to refuse", err)
+	}
+	got, err := DecodeState[nilState](map[string]any{"items": nil})
+	if err != nil {
+		t.Fatalf("nil into slice: %v", err)
+	}
+	if got.Items != nil {
+		t.Errorf("items = %v, want nil", got.Items)
+	}
+}
+
+// TestCodecTypedMapsAndTime covers typed map fields (JSON-rehydrated
+// shapes) and RFC3339 time.Time decoding.
+func TestCodecTypedMapsAndTime(t *testing.T) {
+	type shaped struct {
+		Scores map[string]int `json:"scores"`
+		At     time.Time      `json:"at"`
+	}
+	got, err := DecodeState[shaped](map[string]any{
+		"scores": map[string]any{"a": float64(3), "b": float64(4)},
+		"at":     "2026-01-02T03:04:05Z",
+	})
+	if err != nil {
+		t.Fatalf("DecodeState: %v", err)
+	}
+	if got.Scores["a"] != 3 || got.Scores["b"] != 4 {
+		t.Errorf("scores = %v", got.Scores)
+	}
+	if got.At.Year() != 2026 || got.At.Month() != time.January {
+		t.Errorf("at = %v", got.At)
+	}
+	if _, err := DecodeState[shaped](map[string]any{"at": "not-a-time"}); err == nil {
+		t.Error("invalid RFC3339 must refuse")
+	}
+}
+
+// TestCodecDetachCopiesBoundaryValues locks the review fix: decoded slices
+// and maps are detached from the channel-owned values, so in-place mutation
+// in a node cannot corrupt the state other consumers see.
+func TestCodecDetachCopiesBoundaryValues(t *testing.T) {
+	shared := []string{"a"}
+	got, err := DecodeState[typedOrderState](map[string]any{"items": shared})
+	if err != nil {
+		t.Fatalf("DecodeState: %v", err)
+	}
+	got.Items[0] = "mutated"
+	if shared[0] != "a" {
+		t.Error("decoded slice aliases the channel-owned value")
+	}
+
+	sharedMap := map[string]any{"k": "v"}
+	type mapState struct {
+		Dynamic map[string]any `json:"dynamic"`
+	}
+	gm, err := DecodeState[mapState](map[string]any{"dynamic": sharedMap})
+	if err != nil {
+		t.Fatalf("DecodeState: %v", err)
+	}
+	gm.Dynamic["k"] = "mutated"
+	if sharedMap["k"] != "v" {
+		t.Error("decoded map aliases the channel-owned value")
+	}
+}
+
+// TestTypedResumeDoesNotOverwriteThreadState locks the review fix: Resume
+// continues an interrupted thread without a new input (Python's
+// invoke(None)); a zero In through Invoke is a full-field write, not a
+// resume.
+func TestTypedResumeDoesNotOverwriteThreadState(t *testing.T) {
+	g := NewStateGraph()
+	g.AddNode("ask", TypedNode(func(rt runtime.Runtime, s typedOrderState) (typedOrderState, error) {
+		if Interrupt(rt, map[string]any{"q": "continue?"}) == nil {
+			// First pass: the interrupt pauses the run (the panic unwinds
+			// through here via the runtime). On resume the call above
+			// returns the queued answer and execution falls through.
+			return s, nil
+		}
+		s.Note = "resumed"
+		return s, nil
+	}))
+	g.SetEntryPoint("ask")
+	g.SetFinishPoint("ask")
+
+	cg, err := CompileTyped[typedOrderState, typedOrderState, typedOrderState](g,
+		WithCheckpointer(checkpoint.NewMemorySaver()))
+	if err != nil {
+		t.Fatalf("CompileTyped: %v", err)
+	}
+	const thread = "typed-resume"
+	in := typedOrderState{Note: "first", Total: 41}
+	paused, err := cg.InvokeDetailed(t.Context(), in, Options{ThreadID: thread})
+	if err != nil {
+		t.Fatalf("first invoke: %v", err)
+	}
+	if len(paused.Interrupts) == 0 {
+		t.Fatal("expected the run to pause at the interrupt")
+	}
+
+	// Resume: no new input; the thread's unwritten keys (Query is never
+	// written) survive untouched.
+	out, err := cg.Resume(t.Context(), Options{ThreadID: thread, Resume: []any{"yes"}})
+	if err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if out.Note != "resumed" {
+		t.Errorf("note = %q, want the resumed write", out.Note)
+	}
+	if out.Total != 41 {
+		t.Errorf("total = %d, want the thread value preserved by Resume", out.Total)
+	}
+}
+
+// TestTypedContextDecodesBag locks the review fix: TypedContext decodes the
+// run-scoped map bag into the ContextT struct (Python's _coerce_context),
+// while runtime.ContextOf keeps exact-typed assertion semantics.
+func TestTypedContextDecodesBag(t *testing.T) {
+	type userCtx struct {
+		UserID string `json:"user_id"`
+		Tier   int    `json:"tier"`
+	}
+	var seen userCtx
+	g := NewStateGraph()
+	g.AddNode("ctx", TypedNode(func(rt runtime.Runtime, s typedOrderState) (typedOrderState, error) {
+		ctx, ok, err := TypedContext[userCtx](rt)
+		if err != nil {
+			return s, err
+		}
+		if !ok {
+			t.Error("context bag configured; TypedContext must hit")
+			return s, nil
+		}
+		seen = ctx
+		return s, nil
+	}))
+	g.SetEntryPoint("ctx")
+	g.SetFinishPoint("ctx")
+
+	cg, err := CompileTyped[typedOrderState, typedOrderState, typedOrderState](g)
+	if err != nil {
+		t.Fatalf("CompileTyped: %v", err)
+	}
+	ctx := runtime.ContextWithValues(t.Context(), map[string]any{"user_id": "u-1", "tier": float64(2)})
+	if _, err := cg.CompiledGraph.Invoke(ctx, map[string]any{}); err != nil {
+		t.Fatalf("Invoke: %v", err)
+	}
+	if seen.UserID != "u-1" || seen.Tier != 2 {
+		t.Errorf("decoded context = %+v, want the bag coerced to the struct", seen)
+	}
+
+	// runtime.ContextOf keeps exact-typed assertion semantics for bags the
+	// caller installed themselves.
+	if _, ok := runtime.ContextOf[map[string]any](runtime.Runtime{Context: map[string]any{}}); !ok {
+		t.Error("ContextOf[map[string]any] must assert a configured bag")
+	}
+	if _, ok := runtime.ContextOf[userCtx](runtime.Runtime{}); ok {
+		t.Error("ContextOf must miss without a configured context")
 	}
 }

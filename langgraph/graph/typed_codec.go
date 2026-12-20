@@ -20,9 +20,11 @@ package graph
 
 import (
 	"fmt"
+	"math"
 	"reflect"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Codec converts between a typed state object and the dynamic channel map at
@@ -92,6 +94,7 @@ type layoutField struct {
 	index int          // struct field index
 	key   string       // state key
 	typ   reflect.Type // field type
+	embed []int        // field path for promoted (embedded) fields; empty otherwise
 }
 
 // structLayout is a struct type's field plan, computed once and cached per
@@ -112,18 +115,80 @@ func layoutOf(t reflect.Type) *structLayout {
 	if cached, ok := layoutCache.Load(t); ok {
 		return cached.(*structLayout)
 	}
+	// Pass 1: the type's own fields. Pass 2: an untagged embedded struct
+	// (or *struct) flattens its promoted fields into the plan — the
+	// encoding/json and Python class-inheritance behavior — so inherited
+	// state keys keep their channel names. On a key conflict the shallower
+	// declaration wins (encoding/json's rule).
 	fields := make([]layoutField, 0, t.NumField())
+	ownKeys := map[string]bool{}
 	for i := range t.NumField() {
 		f := t.Field(i)
+		// An untagged embedded struct is not a field of its own; its inner
+		// fields join the plan in pass 2 (embedded non-structs stay named
+		// fields, matching encoding/json).
+		embedded := f.Type
+		if embedded.Kind() == reflect.Pointer {
+			embedded = embedded.Elem()
+		}
+		if f.Anonymous && embedded.Kind() == reflect.Struct && !hasJSONTag(f) {
+			continue
+		}
 		key, ok := fieldKey(f)
 		if !ok {
 			continue
 		}
+		ownKeys[key] = true
 		fields = append(fields, layoutField{index: i, key: key, typ: f.Type})
+	}
+	for i := range t.NumField() {
+		f := t.Field(i)
+		embedded := f.Type
+		if embedded.Kind() == reflect.Pointer {
+			embedded = embedded.Elem()
+		}
+		if !f.Anonymous || embedded.Kind() != reflect.Struct || hasJSONTag(f) {
+			continue
+		}
+		for _, inner := range layoutOf(embedded).fields {
+			if ownKeys[inner.key] {
+				continue
+			}
+			ownKeys[inner.key] = true
+			// Chain the promoted field's path behind the embedding index.
+			fields = append(fields, layoutField{
+				index: i,
+				key:   inner.key,
+				typ:   inner.typ,
+				embed: append([]int{i}, inner.embed...),
+			})
+		}
 	}
 	layout := &structLayout{fields: fields}
 	actual, _ := layoutCache.LoadOrStore(t, layout)
 	return actual.(*structLayout)
+}
+
+// hasJSONTag reports whether the field carries any json tag (a tagged
+// embedded struct stays a regular named field, as in encoding/json).
+func hasJSONTag(f reflect.StructField) bool {
+	_, ok := f.Tag.Lookup("json")
+	return ok
+}
+
+// fieldByIndexChain resolves a (possibly embedded) field path. Nil pointers
+// inside an embedded chain yield an invalid Value (encode skips them).
+func fieldByIndexChain(v reflect.Value, chain []int) reflect.Value {
+	for _, i := range chain {
+		for v.Kind() == reflect.Pointer {
+			if v.IsNil() {
+				return reflect.Value{}
+			}
+			v = v.Elem()
+		}
+		v = v.Field(i)
+	}
+	return v
 }
 
 // fieldKey resolves a struct field's state key: the json tag name when
@@ -157,7 +222,7 @@ func decodeStruct(dst reflect.Value, src map[string]any, path string) error {
 		if err != nil {
 			return err
 		}
-		dst.Field(f.index).Set(converted)
+		fieldByIndexChain(dst, append([]int{f.index}, f.embed...)).Set(converted)
 	}
 	return nil
 }
@@ -168,19 +233,23 @@ func decodeStruct(dst reflect.Value, src map[string]any, path string) error {
 // (nested map[string]any, []any, float64 numbers), and nil into nilable
 // targets.
 func convertValue(src reflect.Value, target reflect.Type, path string) (reflect.Value, error) {
-	if !src.IsValid() {
-		return reflect.Zero(target), nil
-	}
-	// A nil source only converts into nilable kinds.
-	if src.IsZero() && src.Kind() == reflect.Interface && src.IsNil() {
-		return reflect.Zero(target), nil
+	if !src.IsValid() || (src.Kind() == reflect.Interface && src.IsNil()) {
+		// nil only converts into nilable targets (pydantic rejects None on
+		// scalar fields); anything else fails loudly.
+		if nilable(target) {
+			return reflect.Zero(target), nil
+		}
+		return reflect.Value{}, fmt.Errorf("graph: state key %s: cannot convert nil into %s", path, target)
 	}
 
 	switch {
 	case src.Type() == target:
-		return src, nil
+		return detach(src), nil
 	case target.Kind() == reflect.Interface && target.NumMethod() == 0:
 		// An empty-interface field keeps whatever the state carries.
+		return src, nil
+	case target.Kind() == reflect.Interface && src.Type().Implements(target):
+		// A concrete value satisfying a non-empty interface field.
 		return src, nil
 	case target.Kind() == reflect.Pointer:
 		elem, err := convertValue(src, target.Elem(), path)
@@ -192,23 +261,40 @@ func convertValue(src reflect.Value, target reflect.Type, path string) (reflect.
 		return out, nil
 	case src.Kind() == reflect.Interface:
 		return convertValue(src.Elem(), target, path)
-	case src.Kind() == reflect.Map && src.Type().AssignableTo(mapStringAnyType):
-		if target.Kind() != reflect.Struct {
-			// A dynamic map keeps map[string]any when the field says so.
-			if target == mapStringAnyType {
-				return src, nil
+	case src.Kind() == reflect.Map:
+		switch {
+		case target.Kind() == reflect.Struct:
+			if !src.Type().AssignableTo(mapStringAnyType) {
+				return reflect.Value{}, fmt.Errorf("graph: state key %s: cannot convert %s to %s", path, src.Type(), target)
 			}
-			return reflect.Value{}, fmt.Errorf("graph: state key %s: cannot convert map to %s", path, target)
+			out := reflect.New(target).Elem()
+			dynamic := make(map[string]any, src.Len())
+			for _, k := range src.MapKeys() {
+				dynamic[k.String()] = src.MapIndex(k).Interface()
+			}
+			if err := decodeStruct(out, dynamic, path); err != nil {
+				return reflect.Value{}, err
+			}
+			return out, nil
+		case target.Kind() == reflect.Map && target.Key().Kind() == reflect.String:
+			// Typed map fields decode element-wise (a JSON-rehydrated
+			// {"scores": {"a": 3}} lands in map[string]int).
+			if src.Type().Key().Kind() != reflect.String {
+				return reflect.Value{}, fmt.Errorf("graph: state key %s: cannot convert %s to %s", path, src.Type(), target)
+			}
+			out := reflect.MakeMapWithSize(target, src.Len())
+			for _, k := range src.MapKeys() {
+				elem, err := convertValue(src.MapIndex(k), target.Elem(), fmt.Sprintf("%s[%s]", path, k))
+				if err != nil {
+					return reflect.Value{}, err
+				}
+				out.SetMapIndex(reflect.ValueOf(k.String()).Convert(target.Key()), elem)
+			}
+			return out, nil
+		case target == mapStringAnyType:
+			return detach(src), nil
 		}
-		out := reflect.New(target).Elem()
-		dynamic := make(map[string]any, src.Len())
-		for _, k := range src.MapKeys() {
-			dynamic[k.String()] = src.MapIndex(k).Interface()
-		}
-		if err := decodeStruct(out, dynamic, path); err != nil {
-			return reflect.Value{}, err
-		}
-		return out, nil
+		return reflect.Value{}, fmt.Errorf("graph: state key %s: cannot convert map to %s", path, target)
 	case src.Kind() == reflect.Slice:
 		if target.Kind() != reflect.Slice {
 			return reflect.Value{}, fmt.Errorf("graph: state key %s: cannot convert slice to %s", path, target)
@@ -226,23 +312,129 @@ func convertValue(src reflect.Value, target reflect.Type, path string) (reflect.
 		switch target.Kind() {
 		case reflect.Float64, reflect.Float32:
 			return src.Convert(target), nil
-		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
 			iv := int64(src.Float())
 			if float64(iv) != src.Float() {
 				return reflect.Value{}, fmt.Errorf("graph: state key %s: %v is not an integer", path, src.Float())
 			}
-			return reflect.ValueOf(iv).Convert(target), nil
+			return convertInteger(reflect.ValueOf(iv), target, path)
 		}
 	case src.Kind() == reflect.String && target.Kind() == reflect.String:
 		return src.Convert(target), nil
+	case src.Kind() == reflect.String && target == timeType:
+		// A JSON-rehydrated RFC3339 timestamp (encoding/json parses these
+		// for time.Time fields).
+		parsed, err := time.Parse(time.RFC3339, src.String())
+		if err != nil {
+			return reflect.Value{}, fmt.Errorf("graph: state key %s: %q is not an RFC3339 time", path, src.String())
+		}
+		return reflect.ValueOf(parsed), nil
 	case src.Kind() == reflect.Bool && target.Kind() == reflect.Bool:
 		return src.Convert(target), nil
 	}
 	if src.Type().ConvertibleTo(target) && srcCanConvert(src, target) {
+		if isIntegerKind(src.Kind()) && isIntegerKind(target.Kind()) {
+			// Range-checked integer widening/narrowing: pydantic rejects
+			// out-of-range targets instead of wrapping.
+			return convertInteger(src, target, path)
+		}
 		return src.Convert(target), nil
 	}
 	return reflect.Value{}, fmt.Errorf("graph: state key %s: cannot convert %s to %s", path, src.Type(), target)
 }
+
+// convertInteger converts the integer src into the integer target with an
+// overflow check (both signed→unsigned and range narrowing).
+func convertInteger(src reflect.Value, target reflect.Type, path string) (reflect.Value, error) {
+	if src.Type() == target {
+		return src, nil
+	}
+	var asInt int64
+	if src.Type().Bits() == 64 && isUnsignedKind(src.Kind()) {
+		u := src.Uint()
+		if u > math.MaxInt64 {
+			return reflect.Value{}, fmt.Errorf("graph: state key %s: %d overflows %s", path, u, target)
+		}
+		asInt = int64(u)
+	} else if isUnsignedKind(src.Kind()) {
+		asInt = int64(src.Uint())
+	} else {
+		asInt = src.Int()
+	}
+	// reflect's OverflowInt/OverflowUint check against the target bounds.
+	probe := reflect.New(target).Elem()
+	if isUnsignedKind(target.Kind()) {
+		if asInt < 0 {
+			return reflect.Value{}, fmt.Errorf("graph: state key %s: %d overflows %s", path, asInt, target)
+		}
+		if probe.OverflowUint(uint64(asInt)) {
+			return reflect.Value{}, fmt.Errorf("graph: state key %s: %d overflows %s", path, asInt, target)
+		}
+		return reflect.ValueOf(uint64(asInt)).Convert(target), nil
+	}
+	if probe.OverflowInt(asInt) {
+		return reflect.Value{}, fmt.Errorf("graph: state key %s: %d overflows %s", path, asInt, target)
+	}
+	return reflect.ValueOf(asInt).Convert(target), nil
+}
+
+// isIntegerKind reports whether k is one of Go's integer kinds.
+func isIntegerKind(k reflect.Kind) bool {
+	switch k {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return true
+	}
+	return false
+}
+
+// isUnsignedKind reports whether k is one of Go's unsigned integer kinds.
+func isUnsignedKind(k reflect.Kind) bool {
+	switch k {
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return true
+	}
+	return false
+}
+
+// nilable reports whether a nil state value can decode into the target
+// (pointers, interfaces, maps, slices, chans, funcs).
+func nilable(target reflect.Type) bool {
+	switch target.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Map, reflect.Slice, reflect.Chan, reflect.Func, reflect.UnsafePointer:
+		return true
+	}
+	return false
+}
+
+// detach shallow-copies slices and maps crossing the boundary so a typed
+// node mutating its decoded state cannot alias channel-owned values (the
+// pydantic model-construction copy, one level deep; nested containers still
+// alias — documented in DIVERGENCES).
+func detach(src reflect.Value) reflect.Value {
+	switch src.Kind() {
+	case reflect.Slice:
+		if src.IsNil() {
+			return src
+		}
+		out := reflect.MakeSlice(src.Type(), src.Len(), src.Len())
+		reflect.Copy(out, src)
+		return out
+	case reflect.Map:
+		if src.IsNil() {
+			return src
+		}
+		out := reflect.MakeMapWithSize(src.Type(), src.Len())
+		for _, k := range src.MapKeys() {
+			out.SetMapIndex(k, src.MapIndex(k))
+		}
+		return out
+	}
+	return src
+}
+
+var timeType = reflect.TypeOf(time.Time{})
 
 // srcCanConvert guards the ConvertibleTo fallback against the lossy
 // string↔number conversions reflect allows.
@@ -269,7 +461,11 @@ func encodeStruct(src reflect.Value) (map[string]any, error) {
 	layout := layoutOf(src.Type())
 	out := make(map[string]any, len(layout.fields))
 	for _, f := range layout.fields {
-		out[f.key] = src.Field(f.index).Interface()
+		field := fieldByIndexChain(src, append([]int{f.index}, f.embed...))
+		if !field.IsValid() {
+			continue // nil pointer inside an embedded chain
+		}
+		out[f.key] = field.Interface()
 	}
 	return out, nil
 }
