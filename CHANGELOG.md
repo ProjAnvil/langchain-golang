@@ -4,6 +4,10 @@ All notable changes to this project. Format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-21
+
+Typed StateGraph façade plus the upstream rider wave (langchain 1.7.0→master, openai 1.8.11, langgraph 1.3.4-1.3.5).
+
 ### Added
 
 - langgraph/graph: the typed StateGraph façade — the Go port of Python's generic graph surface (`StateGraph(Generic[StateT, ContextT, InputT, OutputT])`, graph/state.py). `TypedNode[S]` / `TypedNodeWith[S, U]` (per-node input_schema) / `TypedRoute[S]` adapt typed functions onto the unchanged dynamic core; `CompileTyped[S, In, Out]` types the invoke boundary (`InvokeDetailed` keeps the dynamic Result alongside the decode); `State` / `StateHistory` / `StreamValues` decode snapshots and values chunks for observability; `runtime.ContextOf[T]` is the `Runtime[ContextT]` analog. The reflection codec (json-tagged struct ↔ channel map) mirrors pydantic's boundary semantics — `_coerce_state` decoding and `_state_items` full-field model returns (zero values overwrite; under a reducer, return the delta exactly as Python's `operator.add` discipline) — with loud, key-naming conversion errors and a pluggable `Codec` for stricter validation. Interrupt payloads, `Command` updates, and checkpoint values stay dynamic, as in Python. Struct layouts are derived once per type and cached (the stdlib `encoding/json` amortization): the measured boundary cost is ~615ns per node for a five-field state; benchmarks ship in `typed_bench_test.go`.
@@ -507,7 +511,8 @@ Initial public parity line: agents, graphs, checkpoint savers, partners (openai/
 ## [0.5.x] - 2026-08
 Early development line preceding the parity baseline.
 
-[Unreleased]: https://github.com/ProjAnvil/langchain-golang/compare/v0.17.1...HEAD
+[Unreleased]: https://github.com/ProjAnvil/langchain-golang/compare/v0.18.0...HEAD
+[0.18.0]: https://github.com/ProjAnvil/langchain-golang/compare/v0.17.1...v0.18.0
 [0.17.1]: https://github.com/ProjAnvil/langchain-golang/compare/v0.17.0...v0.17.1
 [0.17.0]: https://github.com/ProjAnvil/langchain-golang/compare/v0.16.2...v0.17.0
 [0.16.2]: https://github.com/ProjAnvil/langchain-golang/compare/v0.16.1...v0.16.2
