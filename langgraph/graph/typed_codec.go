@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"sync"
 )
 
 // Codec converts between a typed state object and the dynamic channel map at
@@ -86,6 +87,45 @@ func (ReflectCodec) EncodeUpdate(v any) (map[string]any, error) {
 	return encodeStruct(rv)
 }
 
+// layoutField is one participating field of a cached struct layout.
+type layoutField struct {
+	index int          // struct field index
+	key   string       // state key
+	typ   reflect.Type // field type
+}
+
+// structLayout is a struct type's field plan, computed once and cached per
+// reflect.Type (the amortization stdlib encoding/json applies internally):
+// decode and encode walk this plan instead of re-deriving field keys from
+// struct tags on every call. Field order follows declaration order, so
+// encode emits the same key set as before.
+type structLayout struct {
+	fields []layoutField
+}
+
+var layoutCache sync.Map // reflect.Type -> *structLayout
+
+// layoutOf returns the cached layout for a struct type, deriving it on first
+// use. Nested structs encountered during conversion go through the same
+// cache, so a deep state pays derivation once per distinct type.
+func layoutOf(t reflect.Type) *structLayout {
+	if cached, ok := layoutCache.Load(t); ok {
+		return cached.(*structLayout)
+	}
+	fields := make([]layoutField, 0, t.NumField())
+	for i := range t.NumField() {
+		f := t.Field(i)
+		key, ok := fieldKey(f)
+		if !ok {
+			continue
+		}
+		fields = append(fields, layoutField{index: i, key: key, typ: f.Type})
+	}
+	layout := &structLayout{fields: fields}
+	actual, _ := layoutCache.LoadOrStore(t, layout)
+	return actual.(*structLayout)
+}
+
 // fieldKey resolves a struct field's state key: the json tag name when
 // tagged (","-options stripped), else the Go field name. Unexported and
 // json:"-" fields never participate.
@@ -104,25 +144,20 @@ func fieldKey(f reflect.StructField) (string, bool) {
 }
 
 func decodeStruct(dst reflect.Value, src map[string]any, path string) error {
-	t := dst.Type()
-	for i := range t.NumField() {
-		key, ok := fieldKey(t.Field(i))
-		if !ok {
-			continue
-		}
-		value, present := src[key]
+	for _, f := range layoutOf(dst.Type()).fields {
+		value, present := src[f.key]
 		if !present {
 			continue
 		}
-		fieldPath := key
+		fieldPath := f.key
 		if path != "" {
-			fieldPath = path + "." + key
+			fieldPath = path + "." + f.key
 		}
-		converted, err := convertValue(reflect.ValueOf(value), t.Field(i).Type, fieldPath)
+		converted, err := convertValue(reflect.ValueOf(value), f.typ, fieldPath)
 		if err != nil {
 			return err
 		}
-		dst.Field(i).Set(converted)
+		dst.Field(f.index).Set(converted)
 	}
 	return nil
 }
@@ -231,14 +266,10 @@ func srcCanConvert(src reflect.Value, target reflect.Type) bool {
 }
 
 func encodeStruct(src reflect.Value) (map[string]any, error) {
-	t := src.Type()
-	out := make(map[string]any, t.NumField())
-	for i := range t.NumField() {
-		key, ok := fieldKey(t.Field(i))
-		if !ok {
-			continue
-		}
-		out[key] = src.Field(i).Interface()
+	layout := layoutOf(src.Type())
+	out := make(map[string]any, len(layout.fields))
+	for _, f := range layout.fields {
+		out[f.key] = src.Field(f.index).Interface()
 	}
 	return out, nil
 }
