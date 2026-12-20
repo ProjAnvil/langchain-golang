@@ -329,7 +329,7 @@ func (n *ToolNode) InvokeToolCallsFull(ctx context.Context, calls []messages.Too
 	// message are provider calls too, so they get the same default
 	// concurrency ceiling as model batches (runnables.ParallelMap).
 	outcomes, err := runnables.ParallelMap(ctx, runnables.Config{}, calls, func(ctx context.Context, call messages.ToolCall) (ToolCallOutcome, error) {
-		return n.runOne(ctx, call, state)
+		return n.runOne(withToolCallIDTags(ctx, call.ID), call, state)
 	})
 	if err != nil {
 		// A graph interrupt raised inside a worker goroutine (a
@@ -357,6 +357,38 @@ type interruptEscape struct {
 
 func (e *interruptEscape) Error() string {
 	return "graph interrupt escaped a tool-call goroutine"
+}
+
+// lcToolCallIDMetadataKey names the tool call in the metadata of every run
+// the call traces (langchain PR #10192, Python's `_configs_for_tool_calls`
+// config metadata): the runs a tool traces show which call produced them, and
+// a graph the tool runs inherits the metadata. A call without an ID carries
+// the empty-string value (Python's None), which metadata readers treat as
+// absent.
+const lcToolCallIDMetadataKey = "lc_tool_call_id"
+
+// withToolCallIDTags stamps the call's id into the context's callbacks
+// manager metadata, so the tool's own lifecycle events and every run it
+// invokes carry `lc_tool_call_id` (langchain PR #10192: ToolNode names the
+// tool call in the config it runs each tool with — each call gets its own
+// config whose metadata names it).
+//
+// The Go port rides the context-bound manager rather than a per-call
+// RunnableConfig because langchain/tools fans the calls out through
+// runnables.ParallelMap, which gives workers no per-item config; the manager
+// is the context carrier every traced surface already reads (the tool events
+// below, and a graph the tool invokes inherits the manager through the node
+// task context). A context without a live manager is returned unchanged —
+// there is no surface to name the call on. Divergence: Python's checkpointers
+// copy config metadata into each checkpoint, so a subgraph's checkpoints name
+// the call too; Go's checkpoint.Metadata has no run-metadata field
+// (checkpoint.go:67-88), so only the tracing surface carries the key here.
+func withToolCallIDTags(ctx context.Context, callID string) context.Context {
+	manager, ok := callbacks.ManagerFromContext(ctx)
+	if !ok || manager.Empty() {
+		return ctx
+	}
+	return callbacks.ContextWithManager(ctx, manager.WithMetadata(map[string]any{lcToolCallIDMetadataKey: callID}))
 }
 
 func (n *ToolNode) runOne(ctx context.Context, call messages.ToolCall, state map[string]any) (ToolCallOutcome, error) {

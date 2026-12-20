@@ -1424,3 +1424,335 @@ func TestResponseStreamCompletedSkipsUnknownFunctionCallItems(t *testing.T) {
 		}
 	}
 }
+
+// customToolStream builds the SSE body of a custom_tool_call stream the way
+// Python's _custom_tool_stream does (langchain PR #42388): response.created,
+// optionally output_item.added (input ""), the input deltas, optionally
+// custom_tool_call_input.done, optionally output_item.done (optionally marked
+// incomplete), then the terminal completed/incomplete event.
+func customToolStream(deltas []string, fullInput string, includeAdded, includeInputDone, includeItemDone, incomplete bool) string {
+	itemID, callID := "ctc_123", "call_ctc_123"
+	var events []string
+	events = append(events, `data: {"type":"response.created","response":{"id":"resp_1","model":"gpt-test","output":[],"usage":{}}}`)
+	if includeAdded {
+		events = append(events, fmt.Sprintf(`data: {"type":"response.output_item.added","output_index":0,"item":{"id":%q,"type":"custom_tool_call","call_id":%q,"name":"eval","input":""}}`, itemID, callID))
+	}
+	for _, delta := range deltas {
+		events = append(events, fmt.Sprintf(`data: {"type":"response.custom_tool_call_input.delta","item_id":%q,"output_index":0,"delta":%s}`, itemID, mustJSONString(delta)))
+	}
+	finalItem := fmt.Sprintf(`{"id":%q,"type":"custom_tool_call","call_id":%q,"name":"eval","input":%s}`, itemID, callID, mustJSONString(fullInput))
+	if incomplete {
+		finalItem = fmt.Sprintf(`{"id":%q,"type":"custom_tool_call","call_id":%q,"name":"eval","input":%s,"status":"incomplete"}`, itemID, callID, mustJSONString(fullInput))
+	}
+	if includeInputDone {
+		events = append(events, fmt.Sprintf(`data: {"type":"response.custom_tool_call_input.done","item_id":%q,"output_index":0,"input":%s}`, itemID, mustJSONString(fullInput)))
+	}
+	if includeItemDone {
+		events = append(events, fmt.Sprintf(`data: {"type":"response.output_item.done","output_index":0,"item":%s}`, finalItem))
+	}
+	if incomplete {
+		events = append(events, fmt.Sprintf(`data: {"type":"response.incomplete","response":{"id":"resp_1","model":"gpt-test","status":"incomplete","output":[%s],"usage":{}}}`, finalItem))
+	} else {
+		events = append(events, fmt.Sprintf(`data: {"type":"response.completed","response":{"id":"resp_1","model":"gpt-test","output":[%s],"usage":{}}}`, finalItem))
+	}
+	return strings.Join(events, "\n\n") + "\n\n"
+}
+
+// mustJSONString renders s as a JSON string literal for SSE payloads.
+func mustJSONString(s string) string {
+	encoded, err := json.Marshal(s)
+	if err != nil {
+		panic(err)
+	}
+	return string(encoded)
+}
+
+// assembleCustomToolCall folds a stream's chunks the way Python's test merges
+// AIMessageChunks: tool_call_chunk args concatenate per index (the
+// {"__arg1": ...} wrapper opens on added, grows on deltas, closes on done),
+// custom_tool_call block inputs concatenate, and the other block keys merge
+// (later keys win, first-wins for non-input fields).
+func assembleCustomToolCall(chunks []messages.Message) (args string, block map[string]any) {
+	for _, chunk := range chunks {
+		for _, blockAny := range chunk.ContentBlocks {
+			m := messages.BlockToMap(blockAny)
+			switch m["type"] {
+			case "tool_call_chunk":
+				if index, _ := m["index"].(int); index == 0 || m["index"] == 0 {
+					args += fmt.Sprint(m["args"])
+				}
+			case "custom_tool_call":
+				if block == nil {
+					block = map[string]any{}
+				}
+				if text, ok := m["input"].(string); ok {
+					prev, _ := block["input"].(string)
+					block["input"] = prev + text
+				}
+				for k, v := range m {
+					if k == "type" || k == "input" {
+						continue
+					}
+					if _, exists := block[k]; !exists {
+						block[k] = v
+					}
+				}
+			}
+		}
+	}
+	if block != nil {
+		block["type"] = "custom_tool_call"
+	}
+	return args, block
+}
+
+// TestResponseStreamCustomToolCallInputDeltas ports
+// test_responses_stream_custom_tool_call_deltas (langchain PR #42388):
+// custom tool call input streams incrementally — the added event opens the
+// {"__arg1": ...} wrapper, each input delta appends to it, and the done
+// events add any input not streamed yet and close it — so the assembled call
+// equals a whole-dump one, whatever subset of the added/done events the API
+// sent.
+func TestResponseStreamCustomToolCallInputDeltas(t *testing.T) {
+	deltas := []string{"console.log(\"hi\\n", "there\");\n", "const x = `a\"b`;"}
+	fullInput := strings.Join(deltas, "")
+	for _, tc := range []struct {
+		includeAdded, includeInputDone, includeItemDone bool
+	}{
+		{true, true, true},
+		{true, false, true},
+		{true, false, false},
+		{false, false, true},
+	} {
+		// Python's _custom_tool_stream sends the deltas only when the added
+		// event is present: without it the whole call is rebuilt from
+		// output_item.done (the pre-#42388 path).
+		streamDeltas := deltas
+		if !tc.includeAdded {
+			streamDeltas = nil
+		}
+		body := customToolStream(streamDeltas, fullInput, tc.includeAdded, tc.includeInputDone, tc.includeItemDone, false)
+		server := sseServer(t, body)
+		model := NewChatModel(modelconfig.WithBaseURL(server.URL), modelconfig.WithModel("gpt-test"))
+		stream, err := model.Stream(t.Context(), []messages.Message{messages.Human("hi")})
+		if err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		var chunks []messages.Message
+		for {
+			chunk, ok, err := stream.Next(t.Context())
+			if err != nil {
+				t.Fatalf("Next: %v", err)
+			}
+			if !ok {
+				break
+			}
+			chunks = append(chunks, chunk)
+		}
+		stream.Close()
+		if tc.includeAdded {
+			// At least the opener plus one slice per delta.
+			slices := 0
+			for _, chunk := range chunks {
+				for _, blockAny := range chunk.ContentBlocks {
+					if messages.BlockToMap(blockAny)["type"] == "tool_call_chunk" {
+						slices++
+					}
+				}
+			}
+			if slices < len(deltas)+1 {
+				t.Fatalf("case %+v: expected >= %d tool_call_chunk slices, got %d", tc, len(deltas)+1, slices)
+			}
+		}
+		args, block := assembleCustomToolCall(chunks)
+		var parsed map[string]any
+		if err := json.Unmarshal([]byte(args), &parsed); err != nil {
+			t.Fatalf("case %+v: assembled args %q do not parse: %v", tc, args, err)
+		}
+		if parsed["__arg1"] != fullInput {
+			t.Fatalf("case %+v: assembled __arg1 = %q, want %q", tc, parsed["__arg1"], fullInput)
+		}
+		if block == nil {
+			t.Fatalf("case %+v: no assembled custom_tool_call block", tc)
+		}
+		if block["input"] != fullInput {
+			t.Fatalf("case %+v: assembled block input = %q, want %q", tc, block["input"], fullInput)
+		}
+		if block["call_id"] != "call_ctc_123" || block["name"] != "eval" {
+			t.Fatalf("case %+v: assembled block identity = %#v", tc, block)
+		}
+	}
+}
+
+// TestResponseStreamIncompleteCustomToolCall ports
+// test_responses_stream_incomplete_custom_tool_call (langchain PR #42388): a
+// call cut off by the output limit still receives input.done and
+// output_item.done with the item marked incomplete — the wrapper closes and
+// the block carries that status — while a stream that ends before those
+// events leaves the wrapper unclosed (the assembled args do not parse).
+func TestResponseStreamIncompleteCustomToolCall(t *testing.T) {
+	for _, includeDoneEvents := range []bool{true, false} {
+		body := customToolStream([]string{"console.log(\"cut"}, "console.log(\"cut", true, includeDoneEvents, includeDoneEvents, true)
+		server := sseServer(t, body)
+		model := NewChatModel(modelconfig.WithBaseURL(server.URL), modelconfig.WithModel("gpt-test"))
+		stream, err := model.Stream(t.Context(), []messages.Message{messages.Human("hi")})
+		if err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		var chunks []messages.Message
+		var finalMetadata map[string]any
+		for {
+			chunk, ok, err := stream.Next(t.Context())
+			if err != nil {
+				t.Fatalf("Next: %v", err)
+			}
+			if !ok {
+				break
+			}
+			chunks = append(chunks, chunk)
+			if chunk.ResponseMetadata != nil {
+				finalMetadata = chunk.ResponseMetadata
+			}
+		}
+		stream.Close()
+		if finalMetadata["status"] != "incomplete" {
+			t.Fatalf("includeDoneEvents=%v: response metadata status = %v, want incomplete", includeDoneEvents, finalMetadata["status"])
+		}
+		args, block := assembleCustomToolCall(chunks)
+		if block == nil || block["input"] != "console.log(\"cut" {
+			t.Fatalf("includeDoneEvents=%v: assembled block input = %#v", includeDoneEvents, block)
+		}
+		if includeDoneEvents {
+			var parsed map[string]any
+			if err := json.Unmarshal([]byte(args), &parsed); err != nil {
+				t.Fatalf("includeDoneEvents=%v: args %q must parse: %v", includeDoneEvents, args, err)
+			}
+			if parsed["__arg1"] != "console.log(\"cut" {
+				t.Fatalf("includeDoneEvents=%v: __arg1 = %v", includeDoneEvents, parsed["__arg1"])
+			}
+			if block["status"] != "incomplete" {
+				t.Fatalf("includeDoneEvents=%v: block status = %v, want incomplete", includeDoneEvents, block["status"])
+			}
+		} else if json.Valid([]byte(args)) && strings.HasPrefix(args, "{") {
+			// The wrapper stayed open (no closing quote), so the assembled
+			// args must not parse as JSON (Python asserts json.JSONDecodeError).
+			var parsed map[string]any
+			if err := json.Unmarshal([]byte(args), &parsed); err == nil {
+				t.Fatalf("includeDoneEvents=%v: open wrapper args %q must not parse", includeDoneEvents, args)
+			}
+		}
+	}
+}
+
+// TestResponseStreamCustomToolCallPreservesMetadataAndStatus ports
+// test_responses_stream_custom_tool_call_preserves_metadata_and_status
+// (langchain PR #42388): the streamed block is built from the full item dump,
+// so metadata fields (namespace, async, caller) survive and the final status
+// reconciles without repeating fields already sent.
+func TestResponseStreamCustomToolCallPreservesMetadataAndStatus(t *testing.T) {
+	body := strings.Join([]string{
+		`data: {"type":"response.created","response":{"id":"resp_1","model":"gpt-test","output":[],"usage":{}}}`,
+		`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"ctc_meta_1","type":"custom_tool_call","call_id":"call_meta_1","name":"execute_code","input":"","namespace":"sandbox","async":true,"status":"in_progress"}}`,
+		`data: {"type":"response.custom_tool_call_input.delta","item_id":"ctc_meta_1","output_index":0,"delta":"print(1)"}`,
+		`data: {"type":"response.custom_tool_call_input.done","item_id":"ctc_meta_1","output_index":0,"input":"print(1)"}`,
+		`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"ctc_meta_1","type":"custom_tool_call","call_id":"call_meta_1","name":"execute_code","input":"print(1)","namespace":"sandbox","async":true,"caller":{"type":"program","caller_id":"prog_1"},"status":"completed"}}`,
+		`data: {"type":"response.completed","response":{"id":"resp_1","model":"gpt-test","output":[{"id":"ctc_meta_1","type":"custom_tool_call","call_id":"call_meta_1","name":"execute_code","input":"print(1)","namespace":"sandbox","async":true,"caller":{"type":"program","caller_id":"prog_1"},"status":"completed"}],"usage":{}}}`,
+		"",
+	}, "\n\n")
+	server := sseServer(t, body)
+	model := NewChatModel(modelconfig.WithBaseURL(server.URL), modelconfig.WithModel("gpt-test"))
+	stream, err := model.Stream(t.Context(), []messages.Message{messages.Human("hi")})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var chunks []messages.Message
+	for {
+		chunk, ok, err := stream.Next(t.Context())
+		if err != nil {
+			t.Fatalf("Next: %v", err)
+		}
+		if !ok {
+			break
+		}
+		chunks = append(chunks, chunk)
+	}
+	stream.Close()
+	_, block := assembleCustomToolCall(chunks)
+	want := map[string]any{
+		"type":      "custom_tool_call",
+		"id":        "ctc_meta_1",
+		"call_id":   "call_meta_1",
+		"name":      "execute_code",
+		"input":     "print(1)",
+		"namespace": "sandbox",
+		"async":     true,
+		"caller":    map[string]any{"type": "program", "caller_id": "prog_1"},
+		"status":    "completed",
+		"index":     0,
+	}
+	if !reflect.DeepEqual(block, want) {
+		t.Fatalf("assembled block = %#v, want %#v", block, want)
+	}
+}
+
+// TestResponseStreamCustomToolCallDeltasWithoutAdded builds the call purely
+// from input deltas — no output_item.added — exercising the unknown-item
+// state allocation (customToolCallStateFor's advance branch) and the
+// done-event recovery of first-known fields. Also covers jsonQuoteValue's
+// marshal-error guard being unreachable for valid UTF-8 (empty string).
+func TestResponseStreamCustomToolCallDeltasWithoutAdded(t *testing.T) {
+	server := sseServer(t,
+		`data: {"type":"response.custom_tool_call_input.delta","output_index":0,"item_id":"ct_x","delta":"partial "}`+"\n\n"+
+			`data: {"type":"response.custom_tool_call_input.delta","output_index":0,"item_id":"ct_x","delta":"code()"}`+"\n\n"+
+			`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"ct_x","type":"custom_tool_call","call_id":"call_ct","name":"run","input":"partial code()","status":"completed"}}`+"\n\n"+
+			`data: {"type":"response.completed","response":{"id":"resp_1","model":"gpt-test","usage":{}}}`+"\n\n",
+	)
+	model := NewChatModel(modelconfig.WithBaseURL(server.URL), modelconfig.WithModel("gpt-test"))
+	stream, err := model.Stream(t.Context(), []messages.Message{messages.Human("hi")})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	defer stream.Close()
+
+	var chunks []messages.Message
+	for {
+		chunk, ok, err := stream.Next(t.Context())
+		if err != nil {
+			t.Fatalf("next: %v", err)
+		}
+		if !ok {
+			break
+		}
+		chunks = append(chunks, chunk)
+	}
+	stream.Close()
+	// Python's no-added shape (test_responses_stream.py: include_added=False)
+	// never opens the {"__arg1": ...} wrapper — only the added event does —
+	// so the assembled args are the raw deltas plus the finisher's closing
+	// brace and do NOT parse as JSON. The assertions mirror Python's:
+	// slice count and content, not wrapper parseability.
+	slices := 0
+	for _, chunk := range chunks {
+		for _, blockAny := range chunk.ContentBlocks {
+			if messages.BlockToMap(blockAny)["type"] == "tool_call_chunk" {
+				slices++
+			}
+		}
+	}
+	if slices < 2 {
+		t.Fatalf("expected >= 2 tool_call_chunk slices (deltas), got %d", slices)
+	}
+	args, block := assembleCustomToolCall(chunks)
+	if !strings.Contains(args, "partial ") || !strings.Contains(args, "code()") {
+		t.Fatalf("assembled args %q must carry both deltas", args)
+	}
+	if block == nil {
+		t.Fatal("no assembled custom_tool_call block")
+	}
+	if block["input"] != "partial code()" {
+		t.Fatalf("assembled block input = %q, want the full input from the done event", block["input"])
+	}
+	if got := jsonQuoteValue(""); got != "" {
+		t.Errorf("jsonQuoteValue(empty) = %q, want empty", got)
+	}
+}

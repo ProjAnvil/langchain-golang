@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/projanvil/langchain-golang/core/language"
 	"github.com/projanvil/langchain-golang/core/messages"
+	"github.com/projanvil/langchain-golang/core/runnables"
 	"github.com/projanvil/langchain-golang/core/schema"
 	coretools "github.com/projanvil/langchain-golang/core/tools"
 	"github.com/projanvil/langchain-golang/langchain/agents/middleware"
@@ -522,5 +525,263 @@ func TestToolRetryDoesNotRetryPIIBlock(t *testing.T) {
 	}
 	if len(ran) != 1 {
 		t.Fatalf("tool must run exactly once (no retry), ran=%v", ran)
+	}
+}
+
+// piiConcatModel is the FakeToolCallingModel analog for the input-scan tests
+// (langchain PR #42519): it replies with the "-"-joined content of every
+// message it was sent, so the redacted model-call VIEW the middleware builds
+// is observable in the reply, and it records how many times it was invoked
+// (Python's model.index). Like sequenceModel, BindTools returns the same
+// instance.
+type piiConcatModel struct {
+	mu      sync.Mutex
+	invokes int
+}
+
+func (m *piiConcatModel) Invoke(_ context.Context, input []messages.Message, _ ...runnables.Option) (messages.Message, error) {
+	m.mu.Lock()
+	m.invokes++
+	m.mu.Unlock()
+	parts := make([]string, 0, len(input))
+	for _, msg := range input {
+		parts = append(parts, msg.Content)
+	}
+	return messages.AI(strings.Join(parts, "-")), nil
+}
+
+func (m *piiConcatModel) Batch(ctx context.Context, inputs [][]messages.Message, opts ...runnables.Option) ([]messages.Message, error) {
+	out := make([]messages.Message, len(inputs))
+	for i, in := range inputs {
+		var err error
+		out[i], err = m.Invoke(ctx, in, opts...)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func (m *piiConcatModel) Stream(_ context.Context, _ []messages.Message, _ ...runnables.Option) (runnables.Stream[messages.Message], error) {
+	return nil, fmt.Errorf("piiConcatModel: streaming not supported")
+}
+
+func (m *piiConcatModel) InputSchema() schema.Schema {
+	return schema.Object(map[string]schema.Schema{})
+}
+func (m *piiConcatModel) OutputSchema() schema.Schema {
+	return schema.Object(map[string]schema.Schema{})
+}
+
+func (m *piiConcatModel) BindTools([]coretools.Tool) (language.ChatModel, error) { return m, nil }
+
+func (m *piiConcatModel) Capabilities() language.ChatModelCapabilities {
+	return language.ChatModelCapabilities{ToolCalling: true}
+}
+
+// TestPIIRedactInputHistory ports test_redact_input_history (langchain PR
+// #42519): with apply_to_input EVERY user message in state is checked before
+// the model call — not just the newest — so a raw email sitting in the input
+// history is redacted in the view the model sees, and the reply reflects the
+// redacted text.
+func TestPIIRedactInputHistory(t *testing.T) {
+	model := &piiConcatModel{}
+	pii, err := middleware.NewPIIMiddleware("email")
+	if err != nil {
+		t.Fatalf("pii middleware: %v", err)
+	}
+	agent, err := CreateAgent(model, nil, WithAgentMiddleware(pii))
+	if err != nil {
+		t.Fatalf("create agent: %v", err)
+	}
+	raw := messages.Human(piiRawEmail)
+	state, err := agent.InvokeWithState(t.Context(), []messages.Message{
+		raw,
+		messages.AI("ok"),
+		messages.Human("continue"),
+	})
+	if err != nil {
+		t.Fatalf("invoke: %v", err)
+	}
+	msgs, _ := state["messages"].([]messages.Message)
+	if len(msgs) == 0 || msgs[len(msgs)-1].Content != "[REDACTED_EMAIL]-ok-continue" {
+		t.Fatalf("reply must reflect the redacted input history, got %#v", msgs)
+	}
+}
+
+// TestPIIBlockInputHistory ports test_block_input_history (langchain PR
+// #42519): with strategy block, PII anywhere in the input history raises
+// PIIDetectionError before the model runs.
+func TestPIIBlockInputHistory(t *testing.T) {
+	model := &piiConcatModel{}
+	pii, err := middleware.NewPIIMiddleware("email", middleware.WithPIIStrategy(middleware.RedactionBlock))
+	if err != nil {
+		t.Fatalf("pii middleware: %v", err)
+	}
+	agent, err := CreateAgent(model, nil, WithAgentMiddleware(pii))
+	if err != nil {
+		t.Fatalf("create agent: %v", err)
+	}
+	_, err = agent.InvokeWithState(t.Context(), []messages.Message{
+		messages.Human("email me at " + piiRawEmail),
+		messages.Human("continue"),
+	})
+	var piiErr middleware.PIIDetectionError
+	if !errors.As(err, &piiErr) {
+		t.Fatalf("expected PIIDetectionError, got %v", err)
+	}
+	if model.invokes != 0 {
+		t.Fatalf("model must not run on a blocked input history, ran %d times", model.invokes)
+	}
+}
+
+// TestPIIBlockCheckpointedInputUntilCorrected ports
+// test_block_checkpointed_input_until_corrected (langchain PR #42519): a
+// blocked input STAYS in checkpointed state — a clean follow-up on the same
+// thread still fails — until update_state replaces the blocked message with a
+// corrected HumanMessage carrying the same ID, or removes it.
+func TestPIIBlockCheckpointedInputUntilCorrected(t *testing.T) {
+	corrected := messages.Human("corrected")
+	corrected.ID = "blocked"
+	cases := []struct {
+		name          string
+		correction    any
+		wantLastReply string
+	}{
+		// Python's RemoveMessage(id="blocked") / HumanMessage("corrected",
+		// id="blocked") parametrization: replace the blocked message or
+		// remove it. The reply joins the post-correction thread contents
+		// ("continue" / "corrected-continue").
+		{"remove", []messages.RemoveMessage{{ID: "blocked"}}, "continue"},
+		{"corrected", []messages.Message{corrected}, "corrected-continue"},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			model := &piiConcatModel{}
+			saver := checkpoint.NewMemorySaver()
+			pii, err := middleware.NewPIIMiddleware("email", middleware.WithPIIStrategy(middleware.RedactionBlock))
+			if err != nil {
+				t.Fatalf("pii middleware: %v", err)
+			}
+			agent, err := CreateAgent(model, nil, WithAgentMiddleware(pii), WithAgentCheckpointer(saver))
+			if err != nil {
+				t.Fatalf("create agent: %v", err)
+			}
+			blocked := messages.Human("email me at " + piiRawEmail)
+			blocked.ID = "blocked"
+			opts := graphpkg.Options{ThreadID: "pii-block-" + tt.name}
+			if _, _, err := agent.InvokeWithStateOptions(t.Context(), []messages.Message{blocked}, opts); err == nil {
+				t.Fatal("first invoke must fail with the blocked input")
+			} else {
+				var piiErr middleware.PIIDetectionError
+				if !errors.As(err, &piiErr) {
+					t.Fatalf("expected PIIDetectionError, got %v", err)
+				}
+			}
+			// A clean follow-up still fails while the blocked message remains
+			// in the thread (Python: model.index stays 0 across both raises).
+			if _, _, err := agent.InvokeWithStateOptions(t.Context(), []messages.Message{messages.Human("continue")}, opts); err == nil {
+				t.Fatal("clean follow-up must still fail while the blocked message persists")
+			}
+			if model.invokes != 0 {
+				t.Fatalf("model must never run while blocked, ran %d times", model.invokes)
+			}
+
+			if _, err := agent.Graph.UpdateState(t.Context(), checkpoint.Config{ThreadID: opts.ThreadID},
+				map[string]any{"messages": tt.correction}, ""); err != nil {
+				t.Fatalf("update state: %v", err)
+			}
+			// Python continues with agent.invoke(None, _THREAD), which
+			// replans the entry point when no tasks are pending. Go's
+			// nil-input-over-checkpoint only replays pending tasks and the
+			// update checkpoint plans none, so the same re-entry is driven
+			// with an empty-input new turn (restore the thread state, no new
+			// messages, run from the entry point).
+			state, _, err := agent.InvokeWithStateOptions(t.Context(), []messages.Message{}, opts)
+			if err != nil {
+				t.Fatalf("invoke after correction: %v", err)
+			}
+			msgs, _ := state["messages"].([]messages.Message)
+			if len(msgs) == 0 || msgs[len(msgs)-1].Content != tt.wantLastReply {
+				t.Fatalf("post-correction reply mismatch: got %#v, want last content %q", msgs, tt.wantLastReply)
+			}
+		})
+	}
+}
+
+// TestPIIOnlyScanNewOrEditedInputs ports test_only_scan_new_or_edited_inputs
+// (langchain PR #42519): the detector runs once per NEW user message and per
+// EDITED one; unchanged inputs already fingerprinted are skipped.
+//
+// Divergences from Python, both rooted in create_agent's BeforeModel
+// "messages" scope (see create_agent.go's package comment):
+//   - Python commits before_model's redacted messages, so a redacted input
+//     matches its stored (redacted-text) digest next turn and is never
+//     rescanned. Go keeps the raw text in committed state, so the raw email
+//     IS rescanned every turn — the test asserts that directly.
+//   - Python's output schema filters the private fingerprints key out of the
+//     result; Go has no field-visibility metadata, so the key is present.
+func TestPIIOnlyScanNewOrEditedInputs(t *testing.T) {
+	var mu sync.Mutex
+	var scanned []string
+	detector := func(text string) []middleware.PIIMatch {
+		mu.Lock()
+		scanned = append(scanned, text)
+		mu.Unlock()
+		return middleware.DetectEmail(text)
+	}
+	email, err := middleware.NewPIIMiddleware("email", middleware.WithPIIDetector(detector))
+	if err != nil {
+		t.Fatalf("pii middleware: %v", err)
+	}
+	ip, err := middleware.NewPIIMiddleware("ip")
+	if err != nil {
+		t.Fatalf("ip middleware: %v", err)
+	}
+	saver := checkpoint.NewMemorySaver()
+	agent, err := CreateAgent(&piiConcatModel{}, nil, WithAgentMiddleware(email, ip), WithAgentCheckpointer(saver))
+	if err != nil {
+		t.Fatalf("create agent: %v", err)
+	}
+	raw := messages.Human(piiRawEmail)
+	hello := messages.Human("hello")
+	hello.ID = "edit"
+	opts := graphpkg.Options{ThreadID: "pii-scan"}
+	if _, _, err := agent.InvokeWithStateOptions(t.Context(), []messages.Message{raw, hello}, opts); err != nil {
+		t.Fatalf("invoke 1: %v", err)
+	}
+	if _, _, err := agent.InvokeWithStateOptions(t.Context(), []messages.Message{messages.Human("continue")}, opts); err != nil {
+		t.Fatalf("invoke 2: %v", err)
+	}
+	// Both new messages scanned once on turn 1; turn 2 scans only the new
+	// "continue" — plus the raw email, which Go re-scans because the
+	// committed state keeps its raw text (see divergence note). "hello" is
+	// fingerprinted and NOT rescanned.
+	want := []string{piiRawEmail, "hello", piiRawEmail, "continue"}
+	if !reflect.DeepEqual(scanned, want) {
+		t.Fatalf("scanned = %#v, want %#v", scanned, want)
+	}
+
+	edited := messages.Human("")
+	edited.ID = "edit"
+	edited.ContentBlocks = []messages.ContentBlock{messages.TextBlock{Text: piiRawEmail}}
+	state, _, err := agent.InvokeWithStateOptions(t.Context(), []messages.Message{edited}, opts)
+	if err != nil {
+		t.Fatalf("invoke 3: %v", err)
+	}
+	// The edited message's new text is scanned; the unchanged "continue" is
+	// not.
+	want = append(want, piiRawEmail, piiRawEmail)
+	if !reflect.DeepEqual(scanned, want) {
+		t.Fatalf("scanned after edit = %#v, want %#v", scanned, want)
+	}
+	// The reply reflects the model-call view, in which the edited message's
+	// raw email was redacted before the call.
+	msgs, _ := state["messages"].([]messages.Message)
+	if len(msgs) == 0 || !strings.Contains(msgs[len(msgs)-1].Content, "[REDACTED_EMAIL]") {
+		t.Fatalf("reply must reflect the redacted edit, got %#v", msgs)
+	}
+	if _, ok := state[middleware.PIIInputFingerprintsStateKey]; !ok {
+		t.Fatalf("fingerprints key missing from state (Go keeps it visible; Python filters it from the output schema)")
 	}
 }

@@ -68,12 +68,29 @@ func TestPIIMiddlewareBeforeModelNoopPaths(t *testing.T) {
 		t.Fatalf("expected nil update for wrong message type: %#v %v", update, err)
 	}
 
-	// Human message without PII: unmodified.
-	update, err = middleware.BeforeModel(t.Context(), map[string]any{"messages": []messages.Message{
-		messages.Human("nothing sensitive"),
-	}})
+	// Human message without PII: unmodified. Since #42519 the first scan
+	// still records input fingerprints (Python's
+	// test_clean_input_only_updates_fingerprints_once: result is not None and
+	// its keys are exactly {"pii_input_fingerprints"}), and feeding them back
+	// for the SAME message makes the second scan a no-op.
+	clean := messages.Human("nothing sensitive")
+	update, err = middleware.BeforeModel(t.Context(), map[string]any{"messages": []messages.Message{clean}})
+	if err != nil || update == nil {
+		t.Fatalf("expected a fingerprints update on the first clean scan: %#v %v", update, err)
+	}
+	if len(update) != 1 {
+		t.Fatalf("expected only the fingerprints key, got %#v", update)
+	}
+	fingerprints, ok := update[PIIInputFingerprintsStateKey].(map[string]map[string]string)
+	if !ok {
+		t.Fatalf("fingerprints update has the wrong shape: %#v", update[PIIInputFingerprintsStateKey])
+	}
+	update, err = middleware.BeforeModel(t.Context(), map[string]any{
+		"messages":                   []messages.Message{clean},
+		PIIInputFingerprintsStateKey: fingerprints,
+	})
 	if err != nil || update != nil {
-		t.Fatalf("expected nil update when nothing matched: %#v %v", update, err)
+		t.Fatalf("expected nil update when the unchanged input is fingerprinted: %#v %v", update, err)
 	}
 }
 
@@ -257,5 +274,49 @@ func TestPIIStreamTransformerPatternsReturnsCopy(t *testing.T) {
 	patterns[0] = nil
 	if xform.Patterns()[0] == nil {
 		t.Fatal("Patterns must return a copy")
+	}
+}
+
+// TestPIIChangedDetectorRechecksInputs ports test_changed_detector_rechecks_inputs
+// (langchain PR #42519): fingerprints are scoped to the detector, so a second
+// middleware instance with a different detector never trusts the first one's
+// digests and re-scans — raising under the block strategy. Python uses two
+// string (regex) detectors; the Go port's detector option is always a func,
+// whose constructor key is a fresh UUID (the None key is reserved for the
+// built-ins), so the two instances disagree the same way.
+func TestPIIChangedDetectorRechecksInputs(t *testing.T) {
+	literalDetector := func(word string) Detector {
+		return func(content string) []PIIMatch {
+			if idx := strings.Index(content, word); idx >= 0 {
+				return []PIIMatch{{Type: "custom", Value: word, Start: idx, End: idx + len(word)}}
+			}
+			return nil
+		}
+	}
+	first, err := NewPIIMiddleware("custom", WithPIIDetector(literalDetector("first")), WithPIIStrategy(RedactionBlock))
+	if err != nil {
+		t.Fatalf("first middleware: %v", err)
+	}
+	second, err := NewPIIMiddleware("custom", WithPIIDetector(literalDetector("second")), WithPIIStrategy(RedactionBlock))
+	if err != nil {
+		t.Fatalf("second middleware: %v", err)
+	}
+	update, err := first.BeforeModel(t.Context(), map[string]any{"messages": []messages.Message{messages.Human("second")}})
+	if err != nil {
+		t.Fatalf("first scan: %v", err)
+	}
+	if update == nil {
+		t.Fatal("first scan must record fingerprints")
+	}
+	fingerprints, ok := update[PIIInputFingerprintsStateKey].(map[string]map[string]string)
+	if !ok {
+		t.Fatalf("fingerprints update has the wrong shape: %#v", update[PIIInputFingerprintsStateKey])
+	}
+	_, err = second.BeforeModel(t.Context(), map[string]any{
+		"messages":                   []messages.Message{messages.Human("second")},
+		PIIInputFingerprintsStateKey: fingerprints,
+	})
+	if _, ok := errors.AsType[PIIDetectionError](err); !ok {
+		t.Fatalf("expected PIIDetectionError from the changed detector, got %v", err)
 	}
 }

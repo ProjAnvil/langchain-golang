@@ -2,17 +2,53 @@ package middleware
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"fmt"
+	"maps"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
+	"github.com/google/uuid"
 	"github.com/projanvil/langchain-golang/core/callbacks"
 	"github.com/projanvil/langchain-golang/core/messages"
 	agenttools "github.com/projanvil/langchain-golang/langchain/tools"
 )
 
+// PIIInputFingerprintsStateKey is the agent-state key holding the post-scan
+// input fingerprints (Python's _PIIState.pii_input_fingerprints,
+// pii.py:561-565: a NotRequired Annotated dict[middleware name,
+// dict[message id, digest]] PrivateStateAttr). It records, per middleware
+// name, the digest of every HumanMessage the input scan has already seen, so
+// unchanged inputs are skipped on subsequent calls in the same thread
+// (langchain PR #42519).
+const PIIInputFingerprintsStateKey = "pii_input_fingerprints"
+
+// PIIMiddleware detects and handles Personally Identifiable Information (PII)
+// in conversations, applying a configurable strategy (block/redact/mask/hash)
+// to detected matches (Python's PIIMiddleware, pii.py).
+//
+// With ApplyToInput, the middleware checks the text of ALL user messages in
+// state before each model call — not just the newest one (langchain PR
+// #42519). For messages with multiple content blocks, it checks each block's
+// text independently; it does not extract text from PDFs, images, or other
+// binary attachments. Unchanged inputs are skipped on subsequent calls in the
+// same thread: every scanned message's digest is recorded under
+// PIIInputFingerprintsStateKey (keyed by middleware name and message ID) and
+// a message is only re-processed when it is new or its text changed.
+//
+// With the block strategy, a raised PIIDetectionError does not remove the
+// input from checkpointed state: a clean follow-up still fails while the
+// blocked message remains in the thread. Continue by replacing it with a
+// corrected HumanMessage carrying the SAME ID or removing it.
+//
+// Built-in detectors look for common formats and can miss sensitive values or
+// match unrelated text; do not rely on them as the sole safeguard against
+// disclosure (langchain PR #42521).
 type PIIMiddleware struct {
 	PIIType            string
 	Strategy           RedactionStrategy
@@ -21,6 +57,16 @@ type PIIMiddleware struct {
 	ApplyToOutput      bool
 	ApplyToToolResults bool
 	rule               ResolvedRedactionRule
+	// inputRule is salted into every input fingerprint (Python's
+	// self._input_rule, pii.py:729-730): repr((strategy, detector_key))
+	// encoded, where detector_key is a fresh UUID for a custom callable
+	// detector and the detector value itself otherwise (None for the
+	// built-ins). Go's Detector option is always a func or nil (there is no
+	// string-pattern constructor arg), so the key is a fresh UUID whenever
+	// Detector != nil and empty otherwise; a custom-detector instance
+	// therefore never trusts another instance's fingerprints, while built-in
+	// instances of the same type+strategy share them.
+	inputRule []byte
 }
 
 type PIIOption func(*PIIMiddleware)
@@ -47,6 +93,18 @@ func NewPIIMiddleware(piiType string, opts ...PIIOption) (*PIIMiddleware, error)
 	m.PIIType = rule.PIIType
 	m.Strategy = rule.Strategy
 	m.Detector = rule.Detector
+	// Python: detector_key = uuid4() if callable(detector) else detector;
+	// self._input_rule = repr((strategy, detector_key)).encode()
+	// (pii.py:729-730). The raw constructor-arg detector (Python callable /
+	// str / None; Go Detector func / nil) decides the key, so the encoding
+	// below need not match Python's repr byte-for-byte — fingerprints are
+	// internal-only and only ever compared against fingerprints produced by
+	// this same encoding (a divergence note in DIVERGENCES.md covers it).
+	detectorKey := ""
+	if m.Detector != nil {
+		detectorKey = uuid.New().String()
+	}
+	m.inputRule = []byte(fmt.Sprintf("(%q, %s)", rule.Strategy, detectorKey))
 	return m, nil
 }
 
@@ -64,6 +122,9 @@ func WithPIIDetector(detector Detector) PIIOption {
 
 func WithPIIApplyToInput(apply bool) PIIOption {
 	return func(m *PIIMiddleware) {
+		// Python's apply_to_input docstring (pii.py:685-686): "Check all user
+		// messages in state before each model call. Unchanged inputs are
+		// skipped on subsequent calls in the same thread."
 		m.ApplyToInput = apply
 	}
 }
@@ -84,6 +145,123 @@ func (m *PIIMiddleware) Name() string {
 	return "PIIMiddleware[" + m.PIIType + "]"
 }
 
+// StateSchema implements StateSchemaContributor: the input fingerprints key
+// (Python's _PIIState.pii_input_fingerprints, pii.py:561-565, a PrivateStateAttr
+// with default LastValue semantics) so CreateAgent registers it as a state
+// field alongside the caller's state_schema (factory.py:1150-1156). Go has no
+// field-visibility metadata (state_schema.go's documented non-goals), so — a
+// divergence from Python — the key is visible to every node and appears in the
+// agent's returned state instead of being filtered out of the output schema.
+func (m *PIIMiddleware) StateSchema() []StateField {
+	return []StateField{{Name: PIIInputFingerprintsStateKey}}
+}
+
+// inputFingerprint fingerprints the text seen by the detector, preserving
+// block boundaries (Python's _input_fingerprint, pii.py:757-763): sha256 over
+// the middleware's inputRule and the message text — for plain-string content
+// the text itself, for block-list content the per-block texts (string blocks
+// as-is, dict blocks via their "text" entry, absent → nil) in a repr-like
+// rendering. The exact rendering need not match Python's repr byte-for-byte;
+// fingerprints are internal-only and compared only against digests produced by
+// this same encoding (see inputRule).
+func (m *PIIMiddleware) inputFingerprint(msg messages.Message) string {
+	h := sha256.New()
+	h.Write(m.inputRule)
+	if len(msg.ContentBlocks) == 0 {
+		h.Write([]byte("text:"))
+		h.Write([]byte(msg.Content))
+	} else {
+		texts := make([]string, len(msg.ContentBlocks))
+		for i, block := range msg.ContentBlocks {
+			switch b := block.(type) {
+			case messages.TextBlock:
+				texts[i] = strconv.Quote(b.Text)
+			case messages.PlainTextBlock:
+				texts[i] = strconv.Quote(b.Text)
+			case messages.NonStandardContentBlock:
+				if text, ok := b.Value["text"].(string); ok {
+					texts[i] = strconv.Quote(text)
+				} else {
+					texts[i] = "None"
+				}
+			default:
+				texts[i] = "None"
+			}
+		}
+		// Python: sha256(input_rule + repr(texts)) — a rendering of the
+		// per-block text list, e.g. "['a', None, 'b']".
+		h.Write([]byte("[" + strings.Join(texts, ", ") + "]"))
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// piiFingerprintsFromState reads the fingerprint record from state, coercing
+// the shapes a checkpoint serde round-trip can produce (fresh writes carry
+// map[string]map[string]string; a JSON checkpoint restores
+// map[string]any/map[string]any).
+func piiFingerprintsFromState(state map[string]any) map[string]map[string]string {
+	out := map[string]map[string]string{}
+	if state == nil {
+		return out
+	}
+	raw, ok := state[PIIInputFingerprintsStateKey]
+	if !ok {
+		return out
+	}
+	switch typed := raw.(type) {
+	case map[string]map[string]string:
+		return typed
+	case map[string]any:
+		for name, perName := range typed {
+			digests := map[string]string{}
+			switch records := perName.(type) {
+			case map[string]string:
+				digests = records
+			case map[string]any:
+				for id, digest := range records {
+					if s, ok := digest.(string); ok {
+						digests[id] = s
+					}
+				}
+			}
+			out[name] = digests
+		}
+	}
+	return out
+}
+
+// redactHumanMessage redacts one HumanMessage's content surfaces — the plain
+// Content string and each text-bearing block of ContentBlocks — mirroring
+// Python's _redact_message → _process_content (pii.py:799-806, 767-797). It
+// returns the message unchanged (changed=false) when nothing matched; under
+// the block strategy a detection raises PIIDetectionError before anything is
+// written.
+func (m *PIIMiddleware) redactHumanMessage(msg messages.Message) (messages.Message, bool, error) {
+	if msg.Content == "" && len(msg.ContentBlocks) == 0 {
+		return msg, false, nil
+	}
+	changed := false
+	if msg.Content != "" {
+		updated, matches, err := m.rule.Apply(msg.Content)
+		if err != nil {
+			return messages.Message{}, false, err
+		}
+		if len(matches) > 0 {
+			msg.Content = updated
+			changed = true
+		}
+	}
+	blocks, blocksChanged, err := m.redactContentBlocks(msg.ContentBlocks)
+	if err != nil {
+		return messages.Message{}, false, err
+	}
+	if blocksChanged {
+		msg.ContentBlocks = blocks
+		changed = true
+	}
+	return msg, changed, nil
+}
+
 func (m *PIIMiddleware) BeforeModel(ctx context.Context, state map[string]any) (map[string]any, error) {
 	if !m.ApplyToInput && !m.ApplyToToolResults {
 		return nil, nil
@@ -95,34 +273,57 @@ func (m *PIIMiddleware) BeforeModel(ctx context.Context, state map[string]any) (
 
 	next := cloneMessages(msgs)
 	modified := false
+	// updates collects every state write this scan produces: redacted
+	// messages AND the fingerprints record, which persists even when no
+	// message text changed (Python's `updates` dict, pii.py:856-880). Note
+	// create_agent keeps a BeforeModelHook's "messages" update local to the
+	// model call (see create_agent.go's scope note): the fingerprints key IS
+	// persisted, so unchanged clean inputs skip re-scanning, while a message
+	// redacted here is re-scanned on later turns because the committed state
+	// keeps its raw text and no longer matches the stored (redacted-text)
+	// digest.
+	updates := map[string]any{}
 	if m.ApplyToInput {
-		for i := len(next) - 1; i >= 0; i-- {
-			if next[i].Role != messages.RoleHuman {
+		fingerprints := piiFingerprintsFromState(state)
+		previous := fingerprints[m.Name()]
+		current := map[string]string{}
+		for i := range msgs {
+			msg := msgs[i]
+			if msg.Role != messages.RoleHuman {
 				continue
 			}
-			if next[i].Content == "" && len(next[i].ContentBlocks) == 0 {
+			if msg.Content == "" && len(msg.ContentBlocks) == 0 {
 				continue
 			}
-			updated, matches, err := m.rule.Apply(next[i].Content)
-			if err != nil {
-				return nil, err
+			digest := m.inputFingerprint(msg)
+			if msg.ID == "" || previous[msg.ID] != digest {
+				redacted, changed, err := m.redactHumanMessage(msg)
+				if err != nil {
+					return nil, err
+				}
+				if changed {
+					next[i] = redacted
+					modified = true
+					// Store the REDACTED text's digest (Python
+					// pii.py:870-874): next turn the committed text either
+					// matches it (Python, which commits the redaction) and
+					// the scan skips, or it does not (Go's local-only
+					// redaction keeps the raw text) and the message is
+					// re-scanned — either way the detector never runs on an
+					// unchanged surface it already cleared.
+					digest = m.inputFingerprint(redacted)
+				}
 			}
-			if len(matches) > 0 {
-				next[i].Content = updated
-				modified = true
+			if msg.ID != "" {
+				current[msg.ID] = digest
 			}
-			// Block-list content (Python passes the whole content — string or
-			// block list — through _process_content, pii.py:730): redact the
-			// text of each block in place, preserving the block shapes.
-			blocks, blocksChanged, berr := m.redactContentBlocks(next[i].ContentBlocks)
-			if berr != nil {
-				return nil, berr
-			}
-			if blocksChanged {
-				next[i].ContentBlocks = blocks
-				modified = true
-			}
-			break
+		}
+		if !maps.Equal(current, previous) {
+			// Copy-on-write: keep every other middleware's fingerprint record
+			// (Python's {**fingerprints, self.name: current}).
+			merged := maps.Clone(fingerprints)
+			merged[m.Name()] = current
+			updates[PIIInputFingerprintsStateKey] = merged
 		}
 	}
 	if m.ApplyToToolResults {
@@ -160,10 +361,16 @@ func (m *PIIMiddleware) BeforeModel(ctx context.Context, state map[string]any) (
 			}
 		}
 	}
-	if !modified {
+	if modified {
+		updates["messages"] = next
+	}
+	// Python: `return updates or None` (pii.py:883) — a scan that only
+	// recorded fingerprints (no message text changed) still returns the
+	// fingerprints write so it persists.
+	if len(updates) == 0 {
 		return nil, nil
 	}
-	return map[string]any{"messages": next}, nil
+	return updates, nil
 }
 
 func (m *PIIMiddleware) AfterModel(ctx context.Context, state map[string]any) (map[string]any, error) {

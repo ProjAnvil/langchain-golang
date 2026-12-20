@@ -1471,3 +1471,174 @@ func TestStatelessReplayKeepsEncryptedReasoningOnly(t *testing.T) {
 		t.Fatalf("store=false must not forward assistant item ids")
 	}
 }
+
+// persistentReasoningItems is the item set from langchain PR #42490's tests:
+// the four timing output items the persistent-reasoning beta emits before the
+// assistant message.
+var persistentReasoningItems = []map[string]any{
+	{"type": "reasoning_deadline", "id": "rd_1", "deadline": "2026-12-08T14:00:00Z", "reason": "activated"},
+	{"type": "current_time_reminder", "id": "ctr_1", "current_time": "2026-12-07T14:00:00Z"},
+	{"type": "clock_call", "id": "cc_1", "call_id": "call_1"},
+	{"type": "clock_call_output", "id": "cco_1", "call_id": "call_1", "output": "2026-12-07T14:20:00Z"},
+}
+
+func persistentReasoningResponseJSON() string {
+	items := make([]string, 0, len(persistentReasoningItems)+1)
+	for _, item := range persistentReasoningItems {
+		encoded, err := json.Marshal(item)
+		if err != nil {
+			panic(err)
+		}
+		items = append(items, string(encoded))
+	}
+	items = append(items, `{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Done.","annotations":[]}]}`)
+	return `{"id":"resp_123","model":"gpt-6.3-astra","status":"completed","output":[` +
+		strings.Join(items, ",") + `],"usage":{}}`
+}
+
+// TestPersistentReasoningItemsReplayedWithStoreFalse ports
+// test_persistent_reasoning_items_replayed_with_store_false (langchain PR
+// #42490): the timing items are KEPT as content blocks ahead of the assistant
+// message and are sent back IN ORDER on the next request even with store=false
+// — stateless continuation re-sends them so the API can keep timing the task
+// without server state. (Go's block dump carries the running content index the
+// same way the streaming path does; Python's non-stream dump omits it.)
+func TestPersistentReasoningItemsReplayedWithStoreFalse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(persistentReasoningResponseJSON()))
+	}))
+	defer server.Close()
+
+	model := NewChatModel(modelconfig.WithBaseURL(server.URL), modelconfig.WithModel("gpt-6.3-astra")).WithStore(false)
+	ai, err := model.Invoke(t.Context(), []messages.Message{messages.Human("Plan the season.")})
+	if err != nil {
+		t.Fatalf("invoke: %v", err)
+	}
+	if len(ai.ToolCalls) != 0 {
+		t.Fatalf("tool calls = %#v, want none", ai.ToolCalls)
+	}
+	// Go keeps the timing items as content blocks; the assistant text lands on
+	// Content rather than a separate block.
+	blocks := ai.ContentBlocks
+	if len(blocks) != len(persistentReasoningItems) {
+		t.Fatalf("content blocks = %d, want %d (timing items)", len(blocks), len(persistentReasoningItems))
+	}
+	if ai.Content != "Done." {
+		t.Fatalf("content = %q, want %q", ai.Content, "Done.")
+	}
+	for i, want := range persistentReasoningItems {
+		got := messages.BlockToMap(blocks[i])
+		for k, v := range want {
+			if got[k] != v {
+				t.Fatalf("item %d field %q = %#v, want %#v (block %#v)", i, k, got[k], v, got)
+			}
+		}
+	}
+
+	// The follow-up request replays the items whole, in order, index-stripped,
+	// ahead of the assistant message.
+	replay := NewChatModel(modelconfig.WithModel("gpt-6.3-astra")).WithStore(false)
+	payload, err := replay.buildRequest([]messages.Message{
+		messages.Human("Plan the season."),
+		ai,
+		messages.Human("Add a bye week."),
+	})
+	if err != nil {
+		t.Fatalf("buildRequest: %v", err)
+	}
+	// The four timing items must appear consecutively, in order, with their
+	// payloads whole. (Positional note: Python's replay emits the items where
+	// they sat in content — before the assistant text item, whose block the
+	// loop reaches last; Go's assistant arm appends its text item first, an
+	// existing shape this port pins elsewhere, so the items sit one slot
+	// later.)
+	firstItem := -1
+	for i, item := range payload.Input {
+		if item.Type == persistentReasoningItems[0]["type"] {
+			firstItem = i
+			break
+		}
+	}
+	if firstItem < 0 {
+		t.Fatalf("no reasoning_deadline item in input: %+v", payload.Input)
+	}
+	for i, want := range persistentReasoningItems {
+		item := payload.Input[firstItem+i]
+		if item.Type != want["type"] {
+			t.Fatalf("input[%d] type = %q, want %q", firstItem+i, item.Type, want["type"])
+		}
+		if item.ID != want["id"] {
+			t.Fatalf("input[%d] id = %q, want %q", firstItem+i, item.ID, want["id"])
+		}
+		for k, v := range want {
+			if item.Raw[k] != v {
+				t.Fatalf("input[%d] field %q = %#v, want %#v", firstItem+i, k, item.Raw[k], v)
+			}
+		}
+		if _, hasIndex := item.Raw["index"]; hasIndex {
+			t.Fatalf("input[%d] must drop the aggregation index: %#v", firstItem+i, item.Raw)
+		}
+	}
+	var sawAssistant bool
+	for _, item := range payload.Input {
+		if item.Role == "assistant" {
+			sawAssistant = true
+		}
+	}
+	if !sawAssistant {
+		t.Fatal("assistant message missing from the replayed input")
+	}
+}
+
+// TestPersistentReasoningItemStreamed ports
+// test_persistent_reasoning_item_streamed (langchain PR #42490): a streamed
+// timing item is emitted as a content block rather than dropped, carrying the
+// running content index.
+func TestPersistentReasoningItemStreamed(t *testing.T) {
+	for _, item := range persistentReasoningItems {
+		encoded, err := json.Marshal(item)
+		if err != nil {
+			t.Fatalf("marshal item: %v", err)
+		}
+		body := strings.Join([]string{
+			`data: {"type":"response.created","response":{"id":"resp_1","model":"gpt-test","output":[],"usage":{}}}`,
+			fmt.Sprintf(`data: {"type":"response.output_item.done","output_index":0,"item":%s}`, encoded),
+			`data: {"type":"response.completed","response":{"id":"resp_1","model":"gpt-test","output":[],"usage":{}}}`,
+			"",
+		}, "\n\n")
+		server := sseServer(t, body)
+		model := NewChatModel(modelconfig.WithBaseURL(server.URL), modelconfig.WithModel("gpt-test"))
+		stream, serr := model.Stream(t.Context(), []messages.Message{messages.Human("hi")})
+		if serr != nil {
+			t.Fatalf("Stream: %v", serr)
+		}
+		var found map[string]any
+		for {
+			chunk, ok, nerr := stream.Next(t.Context())
+			if nerr != nil {
+				t.Fatalf("Next: %v", nerr)
+			}
+			if !ok {
+				break
+			}
+			for _, block := range chunk.ContentBlocks {
+				m := messages.BlockToMap(block)
+				if m["type"] == item["type"] {
+					found = m
+				}
+			}
+		}
+		stream.Close()
+		if found == nil {
+			t.Fatalf("item %v streamed as nothing", item)
+		}
+		for k, v := range item {
+			if found[k] != v {
+				t.Fatalf("item %v: field %q = %#v, want %#v", item, k, found[k], v)
+			}
+		}
+		if found["index"] != 0 {
+			t.Fatalf("item %v: index = %#v, want 0", item, found["index"])
+		}
+	}
+}

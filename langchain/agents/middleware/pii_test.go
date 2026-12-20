@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -174,6 +175,86 @@ func TestPIIMiddlewareUnknownTypeRequiresDetector(t *testing.T) {
 	_, err := NewPIIMiddleware("api_key")
 	if err == nil {
 		t.Fatal("expected unknown type error")
+	}
+}
+
+// TestDetectValidIPv6 ports test_detect_valid_ipv6 (langchain PR #42521):
+// full, compressed, loopback, unspecified, link-local, and IPv4-mapped IPv6
+// addresses are detected alongside a dotted-quad in the same text, and every
+// match's span slices back to its value.
+func TestDetectValidIPv6(t *testing.T) {
+	for _, address := range []string{
+		"2001:0DB8:0:0:0:0:0:1", "2001:db8::1", "::1", "::", "fe80::abcd", "::ffff:192.0.2.1",
+	} {
+		content := fmt.Sprintf("Connect to [%s]:443 or 192.0.2.2.", address)
+		matches := DetectIP(content)
+		if len(matches) != 2 {
+			t.Fatalf("address %q: expected [address, 192.0.2.2], got %#v", address, matches)
+		}
+		if matches[0].Value != address {
+			t.Fatalf("address %q: first match is %#v", address, matches[0])
+		}
+		if matches[1].Value != "192.0.2.2" {
+			t.Fatalf("address %q: second match is %#v", address, matches[1])
+		}
+		for _, match := range matches {
+			if content[match.Start:match.End] != match.Value {
+				t.Fatalf("address %q: span %d:%d is %q, want %q", address, match.Start, match.End, content[match.Start:match.End], match.Value)
+			}
+		}
+	}
+}
+
+// TestRejectInvalidIPs ports test_reject_invalid_ips (langchain PR #42521):
+// clock-like colon runs, triple-colon shapes, trailing garbage, and
+// leading-zero octets are all rejected by the validator even when the
+// candidate regex matches them.
+func TestRejectInvalidIPs(t *testing.T) {
+	for _, text := range []string{"12:34:56", "2001:db8:::1", "2001:db8::1g", "010.001.001.001"} {
+		if matches := DetectIP(fmt.Sprintf("Value: %s.", text)); len(matches) != 0 {
+			t.Fatalf("text %q: expected no matches, got %#v", text, matches)
+		}
+	}
+}
+
+// TestDetectIPv4MappedKeepsWholeSpan locks the #42521 consumption semantics:
+// the IPv4-looking tail of an IPv4-mapped IPv6 address is consumed by the
+// IPv6 match and never surfaces as a second match (Python's combined
+// ipv6|ipv4 finditer behavior).
+func TestDetectIPv4MappedKeepsWholeSpan(t *testing.T) {
+	content := "peer ::ffff:192.0.2.1 upstream"
+	matches := DetectIP(content)
+	if len(matches) != 1 || matches[0].Value != "::ffff:192.0.2.1" {
+		t.Fatalf("expected one whole-span match, got %#v", matches)
+	}
+}
+
+// TestMaskIP ports test_mask_ip (langchain PR #42521, parametrized): IPv4
+// masks to *.*.*.<last octet> while IPv6 masks wholesale to ****.
+func TestMaskIP(t *testing.T) {
+	cases := []struct{ address, masked string }{
+		{"192.168.1.100", "*.*.*.100"},
+		{"2001:db8::1", "****"},
+		{"::ffff:192.0.2.1", "****"},
+	}
+	for _, tt := range cases {
+		middleware, err := NewPIIMiddleware("ip", WithPIIStrategy(RedactionMask), WithPIIApplyToInput(false), WithPIIApplyToOutput(true))
+		if err != nil {
+			t.Fatalf("new pii middleware: %v", err)
+		}
+		update, err := middleware.AfterModel(t.Context(), map[string]any{"messages": []messages.Message{
+			messages.AI(fmt.Sprintf("IP: %s", tt.address)),
+		}})
+		if err != nil {
+			t.Fatalf("address %q: after model: %v", tt.address, err)
+		}
+		if update == nil {
+			t.Fatalf("address %q: expected an after_model update, got nil", tt.address)
+		}
+		msgs := update["messages"].([]messages.Message)
+		if msgs[0].Content != fmt.Sprintf("IP: %s", tt.masked) {
+			t.Fatalf("address %q: masked content is %q, want %q", tt.address, msgs[0].Content, fmt.Sprintf("IP: %s", tt.masked))
+		}
 	}
 }
 

@@ -520,3 +520,13 @@ func ValueFromRuntime(rt Runtime, key string) (any, bool) {
 	v, ok := m[key]
 	return v, ok
 }
+
+// ContextOf returns the run-scoped context asserted to T. The graph
+// executor stores the configured context as a map[string]any bag, so T here
+// is an exact-typed bag the caller installed themselves (or
+// map[string]any). For the Python Runtime[ContextT] model coercion use
+// graph.TypedContext, which decodes the bag into a struct schema.
+func ContextOf[T any](rt Runtime) (T, bool) {
+	value, ok := rt.Context.(T)
+	return value, ok
+}

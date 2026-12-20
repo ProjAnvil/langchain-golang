@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/projanvil/langchain-golang/core/callbacks"
+
 	"github.com/projanvil/langchain-golang/core/messages"
 	"github.com/projanvil/langchain-golang/core/schema"
 	"github.com/projanvil/langchain-golang/langchain/tools"
@@ -744,5 +746,81 @@ func TestToolNodeSendTaskUsesEdgeState(t *testing.T) {
 	msgs := stateMessages(t, result.Values, "messages")
 	if len(msgs) != 1 || msgs[0].Content != "edge" {
 		t.Fatalf("tool result = %+v, want edge state value", msgs)
+	}
+}
+
+// TestToolNodeNamesTheToolCallInTheRunsItTraces ports
+// test_tool_node_names_the_tool_call_in_the_checkpoints_of_graphs_tools_run
+// (langgraph PR #10192): ToolNode names the tool call in the config it runs
+// each tool with — `lc_tool_call_id` in the metadata of the runs it traces —
+// so a graph a tool runs inherits it, and the runs the tool itself traces
+// name the call that produced them. A call without an id carries the empty
+// string (Python's None, which its checkpoints leave out).
+//
+// Divergence from Python's assertion shape, both language-forced: Go's
+// checkpoint.Metadata has no run-metadata field (checkpoint.go:67-88), so the
+// checkpoint-copy half of Python's test has no Go surface; and a CompiledGraph
+// invoked inside a tool emits no callback events at all (the stream modes are
+// the only node-event surface), so the subgraph-inheritance half is pinned
+// through the tool's own lifecycle events, which DO flow through the manager.
+func TestToolNodeNamesTheToolCallInTheRunsItTraces(t *testing.T) {
+	research := funcTool(t, "research", func(_ context.Context, args map[string]any) (tools.Result, error) {
+		topic, _ := args["x"].(string)
+		return tools.Result{Content: topic}, nil
+	})
+	toolNode, err := tools.NewToolNode([]tools.Tool{research})
+	if err != nil {
+		t.Fatalf("NewToolNode() error = %v", err)
+	}
+
+	g := graph.NewStateGraph()
+	g.AddReducer("messages", channels.MessagesReducer)
+	g.AddNode("model", modelNodeStub(aiWithCalls(
+		messages.ToolCall{ID: "call_apples", Name: "research", Args: map[string]any{"x": "apples"}},
+		// A call without an id: Python records None, Go records "".
+		messages.ToolCall{Name: "research", Args: map[string]any{"x": "bananas"}},
+	)))
+	g.AddNode("tools", ToolNode(toolNode))
+	g.AddEdge(types.START, "model")
+	g.AddEdge("model", "tools")
+	g.AddEdge("tools", types.END)
+	compiled, err := g.Compile()
+	if err != nil {
+		t.Fatalf("Compile() error = %v", err)
+	}
+
+	recorder := callbacks.NewRecorder()
+	ctx := callbacks.ContextWithManager(t.Context(), callbacks.NewManager(recorder))
+	if _, err := compiled.Invoke(ctx, map[string]any{
+		"messages": []messages.Message{messages.Human("research two topics")},
+	}); err != nil {
+		t.Fatalf("Invoke() error = %v", err)
+	}
+
+	// Every tool run names its own call; the parent graph's own runs name
+	// none.
+	toolStarts := map[string]string{} // call id → the lc_tool_call_id its start event carried
+	for _, event := range recorder.Events() {
+		if event.Kind != callbacks.EventToolStart {
+			continue
+		}
+		switch event.Name {
+		case "research":
+			id, ok := event.Metadata["lc_tool_call_id"]
+			if !ok {
+				t.Fatalf("tool run %q carries no lc_tool_call_id: %+v", event.Name, event)
+			}
+			toolStarts[fmt.Sprint(id)] = event.Name
+		case "model", "tools":
+			if id, ok := event.Metadata["lc_tool_call_id"]; ok {
+				t.Fatalf("parent run %q must not name a tool call, got %v", event.Name, id)
+			}
+		}
+	}
+	if _, ok := toolStarts["call_apples"]; !ok {
+		t.Fatalf("call_apples run not named: %v", toolStarts)
+	}
+	if _, ok := toolStarts[""]; !ok {
+		t.Fatalf("the id-less call must still be tagged (empty value, Python None analog): %v", toolStarts)
 	}
 }
