@@ -80,6 +80,7 @@ func (m ChatModel) createResponseStream(
 		textBlocks:        make(map[int]*streamTextBlock),
 		reasoningBlocks:   make(map[int]*streamReasoningBlock),
 		itemOutputIndices: make(map[string]int),
+		customToolCalls:   make(map[string]*customToolCallState),
 		// base.py:1787-1789: counters start at -1 so the first block lands on
 		// index 0.
 		currentIndex:        -1,
@@ -110,6 +111,10 @@ type responseStream struct {
 	textBlocks        map[int]*streamTextBlock
 	reasoningBlocks   map[int]*streamReasoningBlock
 	itemOutputIndices map[string]int
+	// customToolCalls mirrors Python's custom_tool_calls dict (langchain PR
+	// #42388): item id → the streaming state of one custom_tool_call item, so
+	// its input can stream incrementally and finish exactly once.
+	customToolCalls map[string]*customToolCallState
 	// currentIndex/currentOutputIndex/currentSubIndex port Python's running
 	// content-block counter (base.py:5729-5778): a multi-part item (shared
 	// output_index, several sub-indexes) yields one block per part, and every
@@ -373,9 +378,10 @@ func (s *responseStream) consumeEvent(ctx context.Context) (messages.Message, bo
 		return chunk, true, nil
 	case "response.output_item.added":
 		if event.Item.Type != "function_call" {
-			// Python's added handling covers only message items (phase),
-			// function_call, and reasoning (base.py:5890-5911, 6002-6011);
-			// built-in tool items yield nothing until their done event.
+			// Python's added handling covers message items (phase),
+			// function_call, reasoning, and custom_tool_call
+			// (base.py:5890-5911, 6002-6011, and #42388's custom branch);
+			// other built-in tool items yield nothing until their done event.
 			switch {
 			case event.Item.Type == "reasoning":
 				idx := s.advance(event.Item.ID, event.OutputIndex, nil)
@@ -387,6 +393,68 @@ func (s *responseStream) consumeEvent(ctx context.Context) (messages.Message, bo
 				item := event.Item
 				item.deleteEncryptedContent()
 				return s.emitOutputItemStart(ctx, idx, item)
+			case event.Item.Type == "custom_tool_call":
+				idx := s.advance(event.Item.ID, event.OutputIndex, nil)
+				initialInput := event.Item.Input
+				// The streamed block is built from the full item dump minus
+				// status (base.py:6162-6171, langchain PR #42388), so fields
+				// such as caller and namespace are kept; input and index are
+				// pinned to the streamed state.
+				itemMap := nonNilCopy(event.Item.Raw)
+				delete(itemMap, "status")
+				itemMap["input"] = initialInput
+				itemMap["index"] = idx
+				if event.Item.ID != "" {
+					emitted := make(map[string]struct{}, len(itemMap))
+					for k := range itemMap {
+						emitted[k] = struct{}{}
+					}
+					s.customToolCalls[event.Item.ID] = &customToolCallState{
+						index:         idx,
+						input:         initialInput,
+						emittedFields: emitted,
+					}
+				}
+				block := messages.ParseContentBlock(itemMap)
+				// Protocol start skeleton, mirroring the function-call path's
+				// #41257 shape: one start, then deltas, then the finish the
+				// done event emits.
+				if event.Item.ID != "" {
+					state := s.customToolCalls[event.Item.ID]
+					if !state.started {
+						state.started = true
+						if err := s.emitProtocol(ctx, streamevents.Event{
+							Event: streamevents.EventContentBlockStart,
+							Index: idx,
+							Content: messages.ToolCallChunkBlock{
+								ID:    event.Item.CallID,
+								Name:  event.Item.Name,
+								Args:  "",
+								Index: idx,
+							},
+						}); err != nil {
+							return messages.Message{}, false, err
+						}
+					}
+				}
+				// The tool_call_chunk OPENS the {"__arg1": ...} wrapper
+				// (base.py:6179-6186): args carry the key and the escaped
+				// initial input with no closing quote — the input deltas
+				// append to it and the done events close it.
+				chunk := messages.AI("")
+				chunk.ContentBlocks = []messages.ContentBlock{
+					block,
+					messages.ToolCallChunkBlock{
+						ID:    event.Item.CallID,
+						Name:  event.Item.Name,
+						Args:  `{"__arg1": "` + jsonQuoteValue(initialInput),
+						Index: idx,
+					},
+				}
+				if err := emitStream(ctx, s.cfg, chunk); err != nil {
+					return messages.Message{}, false, err
+				}
+				return chunk, true, nil
 			case event.Item.Type == "message" && event.Item.Phase != "":
 				// Python emits a phase-bearing empty text block for phased
 				// message items (base.py:5893-5902).
@@ -472,8 +540,102 @@ func (s *responseStream) consumeEvent(ctx context.Context) (messages.Message, bo
 		s.recordArgsByID(event.ItemID, event.Arguments)
 		idx := s.functionCallIndex(event.ItemID, event.OutputIndex)
 		return s.remainingArgsTail(ctx, idx, streamed, event.Arguments)
+	case "response.custom_tool_call_input.delta":
+		// The input streams piece by piece (langchain PR #42388): raw in a
+		// custom_tool_call content block, JSON-escaped in the tool_call_chunk
+		// slice appended to the opened wrapper (base.py:6201-6213).
+		state, idx := s.customToolCallStateFor(event.ItemID, event.OutputIndex)
+		state.input += event.Delta
+		if state.started {
+			if err := s.emitProtocol(ctx, streamevents.Event{
+				Event: streamevents.EventContentBlockDelta,
+				Index: idx,
+				Delta: messages.NonStandardContentBlock{
+					Type:  streamevents.ToolCallDeltaType,
+					Value: map[string]any{"args": event.Delta},
+				},
+			}); err != nil {
+				return messages.Message{}, false, err
+			}
+		}
+		chunk := messages.AI("")
+		chunk.ContentBlocks = []messages.ContentBlock{
+			messages.NonStandardContentBlock{
+				Type:  "custom_tool_call",
+				Value: map[string]any{"input": event.Delta, "index": idx},
+			},
+			messages.ToolCallChunkBlock{
+				Args:  jsonQuoteValue(event.Delta),
+				Index: idx,
+			},
+		}
+		if err := emitStream(ctx, s.cfg, chunk); err != nil {
+			return messages.Message{}, false, err
+		}
+		return chunk, true, nil
+	case "response.custom_tool_call_input.done":
+		// Adds any input not streamed yet and closes the wrapper (langchain
+		// PR #42388, base.py:6214-6215).
+		state, idx := s.customToolCallStateFor(event.ItemID, event.OutputIndex)
+		blocks, err := s.finishCustomToolCall(state, event.Input, idx, true, nil)
+		if err != nil {
+			return messages.Message{}, false, err
+		}
+		if len(blocks) == 0 {
+			// Python's empty-chunk suppression for done events.
+			return messages.Message{}, false, nil
+		}
+		chunk := messages.AI("")
+		chunk.ContentBlocks = blocks
+		if err := emitStream(ctx, s.cfg, chunk); err != nil {
+			return messages.Message{}, false, err
+		}
+		return chunk, true, nil
 	case "response.output_item.done":
 		if event.Item.Type != "function_call" {
+			if event.Item.Type == "custom_tool_call" {
+				if state, tracked := s.customToolCalls[event.Item.ID]; tracked {
+					// Finish the tracked call at its pinned index (Python
+					// does not advance here, base.py:6187-6200): any input
+					// not streamed yet rides this chunk, the wrapper closes
+					// unless the item is incomplete, and fields first known
+					// at the end (status, caller, ...) are emitted once.
+					status, _ := event.Item.Raw["status"].(string)
+					blocks, ferr := s.finishCustomToolCall(state, event.Item.Input, state.index, status != "incomplete", &event.Item)
+					if ferr != nil {
+						return messages.Message{}, false, ferr
+					}
+					if !state.started {
+						state.started = true
+						if perr := s.emitProtocol(ctx, streamevents.Event{
+							Event: streamevents.EventContentBlockStart,
+							Index: state.index,
+							Content: messages.ToolCallChunkBlock{
+								ID:    event.Item.CallID,
+								Name:  event.Item.Name,
+								Args:  "",
+								Index: state.index,
+							},
+						}); perr != nil {
+							return messages.Message{}, false, perr
+						}
+					}
+					if err := s.emitOutputItemFinish(ctx, state.index, event.Item); err != nil {
+						return messages.Message{}, false, err
+					}
+					if len(blocks) == 0 {
+						// Python's empty-chunk suppression for done events;
+						// the protocol finish above still fired.
+						return messages.Message{}, false, nil
+					}
+					chunk := messages.AI("")
+					chunk.ContentBlocks = blocks
+					if err := emitStream(ctx, s.cfg, chunk); err != nil {
+						return messages.Message{}, false, err
+					}
+					return chunk, true, nil
+				}
+			}
 			if isProtocolOutputItem(event.Item.Type) {
 				idx := s.advance(event.Item.ID, event.OutputIndex, nil)
 				if err := s.emitOutputItemFinish(ctx, idx, event.Item); err != nil {
@@ -631,22 +793,38 @@ func (s *responseStream) consumeEvent(ctx context.Context) (messages.Message, bo
 		var tailBlocks []messages.ContentBlock
 		if event.Response != nil {
 			for _, item := range event.Response.Output {
-				if item.Type != "function_call" {
-					continue
-				}
-				index, tracked := s.toolIndexByID[item.ID]
-				if !tracked {
-					continue
-				}
-				streamed := s.toolArgsByID[item.ID]
-				if strings.HasPrefix(item.Arguments, streamed) {
-					if tail := item.Arguments[len(streamed):]; tail != "" {
-						tailBlocks = append(tailBlocks, messages.ToolCallChunkBlock{
-							Args:  tail,
-							Index: index,
-						})
+				switch item.Type {
+				case "function_call":
+					index, tracked := s.toolIndexByID[item.ID]
+					if !tracked {
+						continue
 					}
-					s.toolArgsByID[item.ID] = item.Arguments
+					streamed := s.toolArgsByID[item.ID]
+					if strings.HasPrefix(item.Arguments, streamed) {
+						if tail := item.Arguments[len(streamed):]; tail != "" {
+							tailBlocks = append(tailBlocks, messages.ToolCallChunkBlock{
+								Args:  tail,
+								Index: index,
+							})
+						}
+						s.toolArgsByID[item.ID] = item.Arguments
+					}
+				case "custom_tool_call":
+					// Finish any tracked custom call (langchain PR #42388,
+					// base.py:6039-6046): remaining input and the closing
+					// wrapper ride the final chunk, and the wrapper only
+					// closes on a completed response whose item is not
+					// incomplete.
+					state, tracked := s.customToolCalls[item.ID]
+					if !tracked {
+						continue
+					}
+					status, _ := item.Raw["status"].(string)
+					blocks, ferr := s.finishCustomToolCall(state, item.Input, state.index, eventType == "response.completed" && status != "incomplete", &item)
+					if ferr != nil {
+						return messages.Message{}, false, ferr
+					}
+					tailBlocks = append(tailBlocks, blocks...)
 				}
 			}
 		}
@@ -803,18 +981,21 @@ type streamEvent struct {
 	Delta string `json:"delta"`
 	Text  string `json:"text"`
 	// Annotation rides response.output_text.annotation.added.
-	Annotation   map[string]any   `json:"annotation"`
-	OutputIndex  int              `json:"output_index"`
-	ContentIndex int              `json:"content_index"`
-	SummaryIndex int              `json:"summary_index"`
-	ItemID       string           `json:"item_id"`
-	Refusal      string           `json:"refusal"`
-	Item         outputItem       `json:"item"`
-	Part         reasoningPart    `json:"part"`
-	Name         string           `json:"name"`
-	Arguments    string           `json:"arguments"`
-	Response     *responsePayload `json:"response"`
-	Error        streamError      `json:"error"`
+	Annotation   map[string]any `json:"annotation"`
+	OutputIndex  int            `json:"output_index"`
+	ContentIndex int            `json:"content_index"`
+	SummaryIndex int            `json:"summary_index"`
+	ItemID       string         `json:"item_id"`
+	Refusal      string         `json:"refusal"`
+	// Input carries response.custom_tool_call_input.done's full input (langchain
+	// PR #42388; the delta event streams the same field incrementally).
+	Input     string           `json:"input"`
+	Item      outputItem       `json:"item"`
+	Part      reasoningPart    `json:"part"`
+	Name      string           `json:"name"`
+	Arguments string           `json:"arguments"`
+	Response  *responsePayload `json:"response"`
+	Error     streamError      `json:"error"`
 	// Code and Message carry a top-level error event's payload (the real
 	// Responses wire shape; base.py:5744-5748 reads chunk.code and
 	// chunk.message directly).
@@ -826,6 +1007,113 @@ type streamError struct {
 	Message string `json:"message"`
 	Code    string `json:"code"`
 	Type    string `json:"type"`
+}
+
+// customToolCallState mirrors Python's _CustomToolCallState (langchain PR
+// #42388): the streaming state of one Responses custom_tool_call item — its
+// content index, the input streamed so far, the item fields already sent, and
+// whether the {"__arg1": ...} wrapper is closed.
+type customToolCallState struct {
+	index         int
+	input         string
+	emittedFields map[string]struct{}
+	closed        bool
+	// started tracks whether the protocol content-block-start skeleton has
+	// been emitted for this call (the function-call path's #41257 shape).
+	started bool
+}
+
+// jsonQuoteValue returns s as the body of a JSON string literal with the
+// surrounding quotes stripped — the Go form of Python's
+// json.dumps(s)[1:-1] slices the custom-tool-call wrapper builds on.
+func jsonQuoteValue(s string) string {
+	encoded, err := json.Marshal(s)
+	if err != nil {
+		return ""
+	}
+	return string(encoded[1 : len(encoded)-1])
+}
+
+// nonNilCopy copies raw without nil values (Python's
+// model_dump(exclude_none=True, mode="json", by_alias=True) — the wire dump
+// with nulls dropped, keys already aliased).
+func nonNilCopy(raw map[string]any) map[string]any {
+	out := make(map[string]any, len(raw))
+	for k, v := range raw {
+		if v == nil {
+			continue
+		}
+		out[k] = v
+	}
+	return out
+}
+
+// customToolCallStateFor ports Python's _custom_tool_call_state: a tracked
+// item keeps the content index it started on; an unknown one advances the
+// counter, pins it, and starts an empty state (a stream that sends input
+// deltas with no output_item.added builds the call from the deltas).
+func (s *responseStream) customToolCallStateFor(itemID string, outputIdx int) (*customToolCallState, int) {
+	if state, ok := s.customToolCalls[itemID]; ok {
+		return state, state.index
+	}
+	index := s.advance(itemID, outputIdx, nil)
+	state := &customToolCallState{index: index, emittedFields: make(map[string]struct{})}
+	s.customToolCalls[itemID] = state
+	return state, index
+}
+
+// finishCustomToolCall ports Python's _finish_custom_tool_call (langchain PR
+// #42388): appends any input not streamed yet, closes the {"__arg1": ...}
+// wrapper when closing, and emits item fields first known at the end (status,
+// caller, ...) without repeating fields already sent. Returns nil when there
+// is nothing to emit (Python's empty-chunk suppression for done events).
+func (s *responseStream) finishCustomToolCall(state *customToolCallState, fullInput string, index int, close bool, item *outputItem) ([]messages.ContentBlock, error) {
+	var blocks []messages.ContentBlock
+	remaining := ""
+	if fullInput != "" && strings.HasPrefix(fullInput, state.input) {
+		remaining = fullInput[len(state.input):]
+		state.input = fullInput
+	}
+	closing := ""
+	if close && !state.closed {
+		closing = "\"}"
+		state.closed = true
+	}
+	if remaining != "" {
+		blocks = append(blocks, messages.NonStandardContentBlock{
+			Type:  "custom_tool_call",
+			Value: map[string]any{"input": remaining, "index": index},
+		})
+	}
+	if remaining != "" || closing != "" {
+		blocks = append(blocks, messages.ToolCallChunkBlock{
+			Args:  jsonQuoteValue(remaining) + closing,
+			Index: index,
+		})
+	}
+	if item != nil {
+		itemMap := nonNilCopy(item.Raw)
+		delete(itemMap, "input")
+		finalFields := map[string]any{}
+		for k, v := range itemMap {
+			if _, emitted := state.emittedFields[k]; emitted {
+				continue
+			}
+			finalFields[k] = v
+			state.emittedFields[k] = struct{}{}
+		}
+		if len(finalFields) > 0 {
+			if _, ok := finalFields["type"]; !ok {
+				finalFields["type"] = "custom_tool_call"
+			}
+			finalFields["index"] = index
+			blocks = append(blocks, messages.ParseContentBlock(finalFields))
+		}
+	}
+	if len(blocks) == 0 {
+		return nil, nil
+	}
+	return blocks, nil
 }
 
 type streamToolCall struct {
@@ -993,6 +1281,13 @@ func isProtocolOutputItem(itemType string) bool {
 		"tool_search_output",
 		"apply_patch_call",
 		"apply_patch_call_output",
+		// Persistent-reasoning timing items (langchain PR #42490): streamed
+		// like the other built-in output items — whole dump plus the running
+		// content index — instead of being dropped.
+		"reasoning_deadline",
+		"current_time_reminder",
+		"clock_call",
+		"clock_call_output",
 		"compaction":
 		return true
 	default:

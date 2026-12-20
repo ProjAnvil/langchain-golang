@@ -929,6 +929,31 @@ func (m ChatModel) buildRequest(input []messages.Message) (requestPayload, error
 								ID:   stringFrom(ns.Value, "id"),
 							})
 						}
+					case "reasoning_deadline", "current_time_reminder", "clock_call", "clock_call_output":
+						// Persistent-reasoning timing items (langchain PR
+						// #42490, the beta "persistent reasoning" feature)
+						// replay WHOLE — payload fields (deadline,
+						// current_time, output, reason) ride along like
+						// Python's _pop_index_and_sub_index pass-through —
+						// and WITHOUT the store gate: Python's shared
+						// pass-through branch has no store condition
+						// (base.py:5352-5372), pinned by
+						// test_persistent_reasoning_items_replayed_with_store_false
+						// (stateless continuation re-sends the items so the
+						// API can keep timing the task without server state).
+						m := maps.Clone(ns.Value)
+						if m == nil {
+							m = map[string]any{"type": ns.Type}
+						} else {
+							m["type"] = ns.Type
+						}
+						delete(m, "index")
+						delete(m, "sub_index")
+						payload.Input = append(payload.Input, inputItem{
+							Type: ns.Type,
+							ID:   stringFrom(ns.Value, "id"),
+							Raw:  m,
+						})
 					}
 				}
 			}

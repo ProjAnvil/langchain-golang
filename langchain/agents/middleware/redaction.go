@@ -72,15 +72,173 @@ func DetectCreditCard(content string) []PIIMatch {
 	return out
 }
 
+// ipv4Pattern matches dotted-quad IPv4 candidates (Python's ipv4_pattern,
+// _redaction.py:113). Each candidate is validated afterwards with net.ParseIP
+// — Python's ipaddress.ip_address, which also rejects leading-zero octets
+// ("010.001.001.001"); net.ParseIP rejects those too.
+const ipv4Pattern = `\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b`
+
+// DetectIP finds IPv4 and IPv6 addresses in content (langchain PR #42521
+// added IPv6 detection; the `ip` built-in detector docstring — "IPv4 and
+// IPv6 addresses, validated with the standard library").
+//
+// Python matches both families with one combined regex,
+//
+//	ipv6_pattern | ipv4_pattern
+//
+// scanned left to right: at each position the IPv6 alternative is tried
+// first, the winning match is consumed, and scanning resumes at its end — so
+// an IPv4 candidate inside a consumed IPv6 match (the "192.0.2.1" inside
+// "::ffff:192.0.2.1") never surfaces as a second match. DetectIP reproduces
+// that single-pass consumption by merging the two candidate streams in
+// position order and dropping any candidate that starts inside an already
+// consumed span. Every surviving candidate is validated with net.ParseIP
+// (Python's ipaddress.ip_address), so malformed shapes the pattern lets
+// through ("12:34:56", "2001:db8:::1") yield no matches.
 func DetectIP(content string) []PIIMatch {
-	candidates := regexMatches("ip", `\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b`, content)
-	out := candidates[:0]
-	for _, match := range candidates {
-		if parsed := net.ParseIP(match.Value); parsed != nil {
-			out = append(out, match)
+	ipv4 := regexMatches("ip", ipv4Pattern, content)
+	ipv6 := detectIPv6Candidates(content)
+	// Merge the two ascending candidate streams in position order (stable
+	// sort keeps the IPv6-before-IPv4 tie order, though equal starts are
+	// impossible: an IPv6 match at p requires a colon reachable from p while
+	// an IPv4 match at p requires a dot after the first digit group).
+	candidates := make([]PIIMatch, 0, len(ipv4)+len(ipv6))
+	i4, i6 := 0, 0
+	for i4 < len(ipv4) || i6 < len(ipv6) {
+		if i6 >= len(ipv6) || (i4 < len(ipv4) && ipv4[i4].Start <= ipv6[i6].Start) {
+			candidates = append(candidates, ipv4[i4])
+			i4++
+		} else {
+			candidates = append(candidates, ipv6[i6])
+			i6++
+		}
+	}
+	out := []PIIMatch{}
+	consumed := 0
+	for _, candidate := range candidates {
+		if candidate.Start < consumed {
+			// Python consumed this region with an earlier match (finditer is
+			// non-overlapping), so this candidate never reached the detector.
+			continue
+		}
+		consumed = candidate.End
+		if parsed := net.ParseIP(candidate.Value); parsed != nil {
+			out = append(out, candidate)
 		}
 	}
 	return out
+}
+
+// isIPWordByte reports whether the byte is part of a Python `\w` run for the
+// IP boundary guards — ASCII letters, digits, or underscore, plus the colon
+// the IPv6 lookbehind/lookahead also exclude. Byte-level ASCII matches the
+// semantics of Go's regexp `\b` (used by ipv4Pattern in this same function);
+// Python's `\w`/`\b` are Unicode-aware, a divergence inherited from the rest
+// of this port's regex surfaces.
+func isIPWordByte(b byte) bool {
+	return b == '_' || b == ':' || ('0' <= b && b <= '9') || ('a' <= b && b <= 'z') || ('A' <= b && b <= 'Z')
+}
+
+func isIPHexByte(b byte) bool {
+	return ('0' <= b && b <= '9') || ('a' <= b && b <= 'f') || ('A' <= b && b <= 'F')
+}
+
+// detectIPv6Candidates finds IPv6 candidate spans, reproducing Python's
+// IPv6 candidate regex (langchain PR #42521, _redaction.py:116-118):
+//
+//	(?<![\w:])[0-9A-Fa-f]*:[0-9A-Fa-f]*:[0-9A-Fa-f:]*(?:\.[0-9]{1,3}){0,3}
+//	(?![\w:]|\.\w)
+//
+// Go's RE2 engine has no lookbehind or lookahead, so the pattern is
+// implemented as a byte scanner that is exact for this pattern, because two
+// properties collapse its backtracking behavior:
+//
+//  1. P and Q ([0-9A-Fa-f]*) must each be immediately followed by a literal
+//     ':', and neither class contains one, so each has exactly one viable
+//     length — its full greedy run.
+//  2. R ([0-9A-Fa-f:]*) and S ((?:\.[0-9]{1,3}){0,3}) prefer longer matches,
+//     and every shorter alternative ends right before a hex digit, a colon,
+//     or a '.' followed by a digit — each of which the lookahead
+//     (?![\w:]|\.\w) rejects. So the full greedy run is the ONLY shape that
+//     can satisfy the end guard, and a failed guard means no match at that
+//     position (never a shorter one).
+//
+// The leading guard excludes starts preceded by a word char or colon; the
+// trailing guard excludes ends followed by a word char, a colon, or a
+// '.' + word-char pair ("2001:db8::1g" and "fe80::1.2.3.4.5" match nowhere,
+// while "fe80::1." at end-of-string matches "fe80::1"). The returned spans
+// never overlap and are in ascending position order.
+func detectIPv6Candidates(content string) []PIIMatch {
+	out := []PIIMatch{}
+	n := len(content)
+	for p := 0; p < n; p++ {
+		// Lookbehind (?<![\w:]): start-of-string, or a non-word non-colon
+		// byte immediately before p.
+		if p > 0 && isIPWordByte(content[p-1]) {
+			continue
+		}
+		end, ok := matchIPv6At(content, p)
+		if ok {
+			out = append(out, PIIMatch{Type: "ip", Value: content[p:end], Start: p, End: end})
+		}
+	}
+	return out
+}
+
+// matchIPv6At attempts the IPv6 candidate shape at position p; the caller has
+// already checked the leading guard. Returns the exclusive end offset.
+func matchIPv6At(content string, p int) (int, bool) {
+	n := len(content)
+	// P = [0-9A-Fa-f]* followed by a literal ':'.
+	c1 := p
+	for c1 < n && isIPHexByte(content[c1]) {
+		c1++
+	}
+	if c1 >= n || content[c1] != ':' {
+		return 0, false
+	}
+	// Q = [0-9A-Fa-f]* followed by a literal ':'.
+	c2 := c1 + 1
+	for c2 < n && isIPHexByte(content[c2]) {
+		c2++
+	}
+	if c2 >= n || content[c2] != ':' {
+		return 0, false
+	}
+	// R = [0-9A-Fa-f:]* (greedy; may end on trailing colons — "::" and
+	// "2001:db8::" are valid addresses).
+	end := c2 + 1
+	for end < n && (isIPHexByte(content[end]) || content[end] == ':') {
+		end++
+	}
+	// S = (?:\.[0-9]{1,3}){0,3} (greedy, up to three dot-digit groups — the
+	// IPv4-mapped tail, e.g. "::ffff:192.0.2.1").
+	for group := 0; group < 3; group++ {
+		if end < n && content[end] == '.' {
+			d := end + 1
+			digits := 0
+			for d < n && digits < 3 && '0' <= content[d] && content[d] <= '9' {
+				d++
+				digits++
+			}
+			if digits > 0 {
+				end = d
+				continue
+			}
+		}
+		break
+	}
+	// Lookahead (?![\w:]|\.\w).
+	if end < n {
+		b := content[end]
+		if isIPWordByte(b) {
+			return 0, false
+		}
+		if b == '.' && end+1 < n && isIPWordByte(content[end+1]) {
+			return 0, false
+		}
+	}
+	return end, true
 }
 
 func DetectMACAddress(content string) []PIIMatch {
@@ -253,6 +411,12 @@ func maskMatch(match PIIMatch) string {
 		}
 		return "************" + last
 	case "ip":
+		// Python (_apply_mask_strategy, _redaction.py:287-291): an IPv4
+		// address keeps its last octet visible ("*.*.*.100"); anything with a
+		// colon (IPv6, langchain PR #42521) masks wholesale to "****".
+		if strings.Contains(match.Value, ":") {
+			return "****"
+		}
 		parts := strings.Split(match.Value, ".")
 		if len(parts) == 4 {
 			return "*.*.*." + parts[3]
