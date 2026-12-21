@@ -37,6 +37,7 @@ Thanks for contributing! New partner integrations are especially welcome (Google
 - `make test` — offline unit suite (root module)
 - `make test-sqlite` / `make test-redis` / `make test-postgres` — nested checkpoint saver modules
 - `make test-integration` — live-provider tests (needs `.env`)
+- `make bench` — the typed-façade performance suite (`langgraph/graph` benchmarks: codec round trips, the state-size matrix, typed vs untyped node runs); compare across changes with `benchstat`
 - `make vet-integration` — type-check integration tests without network
 - `make check-dep-alignment` — verify the root go.mod pins of pgx/go-redis match the nested checkpoint modules (enforced in CI; keep versions in sync when bumping either side)
 

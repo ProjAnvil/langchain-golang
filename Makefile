@@ -32,6 +32,13 @@ COVERAGE_HTML := coverage.html
 ## Run the parity catch-up packages with per-package coverprofiles, print the
 ## per-package coverage table plus the merged total, and exit non-zero when
 ## any package is below COVERAGE_THRESHOLD percent.
+## bench runs the typed-façade performance suite (langgraph/graph
+## benchmarks): codec round trips, the issue-#6 matrix, typed vs untyped
+## node runs, and the reader/adapter/embedded surfaces. Compare across
+## changes with -count and benchstat.
+bench:
+	go test ./langgraph/graph/ -run '^$$' -bench . -benchtime 2s -count 3
+
 coverage:
 	@set -e; \
 	rm -rf $(COVERAGE_DIR); mkdir -p $(COVERAGE_DIR); \
