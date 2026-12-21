@@ -68,6 +68,8 @@ func NewRootListenerTracer(onStart func(Event), onEnd func(Event), onError func(
 	return tracer
 }
 
+// OnStart invokes OnStartFunc with a cloned event when set, skipping
+// non-root events on RootOnly tracers.
 func (t ListenerTracer) OnStart(event Event) {
 	if t.skip(event) || t.OnStartFunc == nil {
 		return
@@ -75,6 +77,8 @@ func (t ListenerTracer) OnStart(event Event) {
 	t.OnStartFunc(cloneEvent(event))
 }
 
+// OnEnd invokes OnEndFunc with a cloned event when set, skipping non-root
+// events on RootOnly tracers.
 func (t ListenerTracer) OnEnd(event Event) {
 	if t.skip(event) || t.OnEndFunc == nil {
 		return
@@ -82,6 +86,8 @@ func (t ListenerTracer) OnEnd(event Event) {
 	t.OnEndFunc(cloneEvent(event))
 }
 
+// OnError invokes OnErrorFunc with a cloned event when set, skipping
+// non-root events on RootOnly tracers.
 func (t ListenerTracer) OnError(event Event) {
 	if t.skip(event) || t.OnErrorFunc == nil {
 		return
@@ -89,6 +95,7 @@ func (t ListenerTracer) OnError(event Event) {
 	t.OnErrorFunc(cloneEvent(event))
 }
 
+// Events always returns nil: ListenerTracer records nothing itself.
 func (t ListenerTracer) Events() []Event { return nil }
 
 func (t ListenerTracer) skip(event Event) bool {
@@ -102,14 +109,22 @@ type MemoryTracer struct {
 	subscribers []chan Event
 }
 
+// NewMemoryTracer creates an empty MemoryTracer ready to record events.
 func NewMemoryTracer() *MemoryTracer {
 	return &MemoryTracer{}
 }
 
+// OnStart records the event tagged as a start event.
 func (t *MemoryTracer) OnStart(event Event) { t.append("start", event) }
-func (t *MemoryTracer) OnEnd(event Event)   { t.append("end", event) }
+
+// OnEnd records the event tagged as an end event.
+func (t *MemoryTracer) OnEnd(event Event) { t.append("end", event) }
+
+// OnError records the event tagged as an error event.
 func (t *MemoryTracer) OnError(event Event) { t.append("error", event) }
 
+// Events returns a copy of the recorded events in order, with cloned
+// metadata maps.
 func (t *MemoryTracer) Events() []Event {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -198,6 +213,8 @@ type StdOutTracer struct {
 	Writer io.Writer
 }
 
+// NewStdOutTracer creates a StdOutTracer writing to writer; a nil writer
+// falls back to os.Stdout.
 func NewStdOutTracer(writer io.Writer) StdOutTracer {
 	if writer == nil {
 		writer = os.Stdout
@@ -205,10 +222,17 @@ func NewStdOutTracer(writer io.Writer) StdOutTracer {
 	return StdOutTracer{Writer: writer}
 }
 
+// OnStart writes the start event to the writer.
 func (t StdOutTracer) OnStart(event Event) { t.write("start", event) }
-func (t StdOutTracer) OnEnd(event Event)   { t.write("end", event) }
+
+// OnEnd writes the end event to the writer.
+func (t StdOutTracer) OnEnd(event Event) { t.write("end", event) }
+
+// OnError writes the error event, including event.Error, to the writer.
 func (t StdOutTracer) OnError(event Event) { t.write("error", event) }
-func (t StdOutTracer) Events() []Event     { return nil }
+
+// Events always returns nil: StdOutTracer records nothing itself.
+func (t StdOutTracer) Events() []Event { return nil }
 
 func (t StdOutTracer) write(kind string, event Event) {
 	writer := t.Writer
@@ -230,14 +254,22 @@ type RunCollector struct {
 	tracer *MemoryTracer
 }
 
+// NewRunCollector creates a collector backed by a fresh MemoryTracer.
 func NewRunCollector() *RunCollector {
 	return &RunCollector{tracer: NewMemoryTracer()}
 }
 
+// OnStart forwards the event to the backing MemoryTracer.
 func (c *RunCollector) OnStart(event Event) { c.tracer.OnStart(event) }
-func (c *RunCollector) OnEnd(event Event)   { c.tracer.OnEnd(event) }
+
+// OnEnd forwards the event to the backing MemoryTracer.
+func (c *RunCollector) OnEnd(event Event) { c.tracer.OnEnd(event) }
+
+// OnError forwards the event to the backing MemoryTracer.
 func (c *RunCollector) OnError(event Event) { c.tracer.OnError(event) }
-func (c *RunCollector) Events() []Event     { return c.tracer.Events() }
+
+// Events returns everything the backing MemoryTracer recorded.
+func (c *RunCollector) Events() []Event { return c.tracer.Events() }
 
 // Runs returns start events, which represent collected runs in this lightweight
 // tracer model.

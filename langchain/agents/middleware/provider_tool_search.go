@@ -11,6 +11,10 @@ import (
 	"github.com/projanvil/langchain-golang/core/tools"
 )
 
+// ServerToolSearchTools maps the supported provider names to the server-side
+// tool-search tool spec appended to the request's tools
+// (Python's _SERVER_TOOL_SEARCH_TOOLS, provider_tool_search.py): Anthropic
+// gets its BM25 search tool, OpenAI its native "tool_search" type.
 var ServerToolSearchTools = map[string]map[string]any{
 	"anthropic": {"type": "tool_search_tool_bm25_20251119", "name": "tool_search_tool_bm25"},
 	"openai":    {"type": "tool_search"},
@@ -21,6 +25,11 @@ var ServerToolSearchTools = map[string]map[string]any{
 // tool_search.py:63-64 / provider_tool_search.py:214,229).
 const DeferLoadingExtra = "defer_loading"
 
+// DeferredTool wraps a tools.Tool carrying merged extras with the
+// `defer_loading` flag, so it satisfies tools.Tool while signaling provider
+// tool search that it should not be bound up front
+// (Python langchain/agents/middleware/provider_tool_search.py). Build via
+// NewDeferredTool.
 type DeferredTool struct {
 	Tool tools.Tool
 	// ToolExtras is the merged passthrough extras (named ToolExtras because
@@ -135,31 +144,45 @@ func (v extrasToolView) Invoke(ctx context.Context, input map[string]any) (tools
 }
 func (v extrasToolView) Extras() map[string]any { return v.extras }
 
+// Name delegates to the wrapped tool, satisfying tools.Tool.
 func (t DeferredTool) Name() string {
 	return t.Tool.Name()
 }
 
+// Description delegates to the wrapped tool, satisfying tools.Tool.
 func (t DeferredTool) Description() string {
 	return t.Tool.Description()
 }
 
+// ArgsSchema delegates to the wrapped tool, satisfying tools.Tool.
 func (t DeferredTool) ArgsSchema() schema.Schema {
 	return t.Tool.ArgsSchema()
 }
 
+// Invoke executes the wrapped tool directly, satisfying tools.Tool: deferral
+// only affects model binding, not invocation.
 func (t DeferredTool) Invoke(ctx context.Context, input map[string]any) (tools.Result, error) {
 	return t.Tool.Invoke(ctx, input)
 }
 
+// DeferLoading reports whether the merged extras carry the `defer_loading`
+// flag.
 func (t DeferredTool) DeferLoading() bool {
 	value, _ := t.ToolExtras["defer_loading"].(bool)
 	return value
 }
 
+// ProviderToolSearchMiddleware defers the listed tools behind a provider's
+// server-side tool search (Anthropic BM25 / OpenAI tool_search), mirroring
+// Python's ProviderToolSearchMiddleware (provider_tool_search.py): the listed
+// tools get `defer_loading` extras and the provider's search tool is appended
+// to the request's tools.
 type ProviderToolSearchMiddleware struct {
 	SearchableToolNames map[string]bool
 }
 
+// NewProviderToolSearchMiddleware lists the tools to defer by name; every
+// name must be bound to the model or the middleware errors at call time.
 func NewProviderToolSearchMiddleware(searchableTools ...string) *ProviderToolSearchMiddleware {
 	names := map[string]bool{}
 	for _, name := range searchableTools {
@@ -168,6 +191,10 @@ func NewProviderToolSearchMiddleware(searchableTools ...string) *ProviderToolSea
 	return &ProviderToolSearchMiddleware{SearchableToolNames: names}
 }
 
+// WrapModelCall validates the searchable names against the bound tools,
+// defers them, appends the provider's server-side search tool, and delegates;
+// it errors when no deferred tool is present, the provider is undetectable,
+// or the provider lacks server-side search support.
 func (m *ProviderToolSearchMiddleware) WrapModelCall(ctx context.Context, request ModelRequest, handler ModelHandler) (ModelResponse, error) {
 	next, err := m.prepareRequest(request)
 	if err != nil {

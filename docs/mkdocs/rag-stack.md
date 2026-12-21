@@ -143,6 +143,19 @@ pd.AddDocuments(ctx, docs) // parents to docstore, chunks to vector store
 `MultiQueryRetriever` needs either `WithQueryModel` or a deterministic
 `WithQueryVariants` function. Any partner chat model works as the query model.
 
+## Retriever lifecycle events
+
+Every retrieval through `retrievers.Invoke` emits `retriever_start` plus
+`retriever_end` (documents as output) or `retriever_error` (then re-raises)
+— the port of Python `BaseRetriever.invoke`'s callback contract
+(retrievers.py:179-300). Composites (ensemble, merger, multiquery,
+parentdocument, ...) route member calls through it as tagged child runs
+(`retriever_1`, ...), `retrievers.AsRunnable` drives chains and
+StreamEvents as a root run, and `create_retriever_tool` nests the
+retrieval under the tool run. The v2 `on_retriever_error` projection
+therefore has a producer: a failing retriever in a stream yields
+`[retriever_start, retriever_error]` with `data.error` and `data.input`.
+
 ## Switching points
 
 - **Store**: swap `pgvector.New` / `redisvector.New` /

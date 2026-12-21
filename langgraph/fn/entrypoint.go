@@ -555,6 +555,7 @@ type InterruptError struct {
 	Interrupts []types.Interrupt
 }
 
+// Error implements the error interface, reporting the pending interrupt count.
 func (e *InterruptError) Error() string {
 	return fmt.Sprintf("fn: entrypoint interrupted (%d pending)", len(e.Interrupts))
 }

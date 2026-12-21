@@ -108,6 +108,11 @@ func isControlFlowError(err error) bool {
 	return errors.As(err, &drained)
 }
 
+// NewModelFallbackMiddleware builds the middleware with firstModel as the
+// primary and additionalModels as the ordered fallbacks. Models may be
+// ChatModel values or "provider:model" strings (resolved on first use via
+// chatmodels.ParseModelString/Resolve, Python's init_chat_model). The
+// FallbackOn filter defaults to matching every error.
 func NewModelFallbackMiddleware(firstModel any, additionalModels ...any) *ModelFallbackMiddleware {
 	models := make([]any, 0, 1+len(additionalModels))
 	models = append(models, firstModel)
@@ -115,6 +120,10 @@ func NewModelFallbackMiddleware(firstModel any, additionalModels ...any) *ModelF
 	return &ModelFallbackMiddleware{Models: models}
 }
 
+// WrapModelCall tries the primary model, then each fallback in order when an
+// error matches FallbackOn, sanitizing provider-specific cache settings the
+// current model cannot accept; the last error is returned when every model
+// fails.
 func (m *ModelFallbackMiddleware) WrapModelCall(ctx context.Context, request ModelRequest, handler ModelHandler) (ModelResponse, error) {
 	// Try primary model first. Control-flow errors re-raise untouched;
 	// non-matching errors (per FallbackOn, PR #42349) propagate unchanged.

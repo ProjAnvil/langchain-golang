@@ -22,6 +22,10 @@ type InMemoryRateLimiter struct {
 	last            time.Time
 }
 
+// NewInMemory creates a token-bucket limiter with the given rate, poll
+// interval, and burst size (parameters mirror Python's InMemoryRateLimiter).
+// Non-positive rates fall back to 1 request per second, non-positive poll
+// intervals to 100ms, and the bucket size is raised to at least 1.
 func NewInMemory(requestsPerSecond float64, checkEvery time.Duration, maxBucketSize float64) *InMemoryRateLimiter {
 	if requestsPerSecond <= 0 {
 		requestsPerSecond = 1
@@ -37,6 +41,11 @@ func NewInMemory(requestsPerSecond float64, checkEvery time.Duration, maxBucketS
 	}
 }
 
+// Acquire consumes one token from the bucket (Python's acquire). With
+// blocking=false it returns immediately reporting whether a token was
+// available; with blocking=true it polls every CheckEvery until a token is
+// available or ctx is cancelled, in which case the context error is
+// returned.
 func (l *InMemoryRateLimiter) Acquire(ctx context.Context, blocking bool) (bool, error) {
 	if !blocking {
 		return l.consume(), ctx.Err()

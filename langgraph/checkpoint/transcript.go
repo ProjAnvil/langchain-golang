@@ -127,6 +127,8 @@ type TranscriptConflictError struct {
 	Message string
 }
 
+// Error implements the error interface, prefixing the saver's conflict
+// message.
 func (e *TranscriptConflictError) Error() string {
 	return "checkpoint: transcript conflict: " + e.Message
 }

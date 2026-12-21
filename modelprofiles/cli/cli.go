@@ -38,6 +38,9 @@ const profilesFileName = "profiles.json"
 // Profile and Registry alias the shared model profile types so callers of
 // this package do not need to import modelprofiles directly for basic use.
 type Profile = modelprofiles.Profile
+
+// Registry is the model-ID-to-profile map shape of profiles.json (Python's
+// `_PROFILES` dict), aliased from modelprofiles.
 type Registry = modelprofiles.Registry
 
 // RefreshOptions configures a Refresh invocation. HTTPClient, Stdout, Stderr,

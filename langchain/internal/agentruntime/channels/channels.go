@@ -6,6 +6,8 @@ package channels
 
 import "github.com/projanvil/langchain-golang/langgraph/channels"
 
+// Reducer aliases channels.Reducer: the binary operator combining a channel's
+// existing value with an update (Python's BinaryOperatorAggregate operator).
 type Reducer = channels.Reducer
 
 var (

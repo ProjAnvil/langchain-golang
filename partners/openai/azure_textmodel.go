@@ -36,6 +36,9 @@ func NewAzureTextModelWithADToken(endpoint, deployment, apiVersion, adToken stri
 	return AzureTextModel{text: NewTextModel(opts...), az: az}
 }
 
+// Invoke runs one completion against the Azure deployment's /completions
+// endpoint and returns choices[0].text, mirroring Python's AzureOpenAI.Invoke
+// (llms/azure.py).
 func (m AzureTextModel) Invoke(ctx context.Context, prompt string, opts ...runnables.Option) (string, error) {
 	resp, err := azurePost[completionResponse](m.az, ctx, m.text.config, "/completions", m.text.buildRequest(prompt))
 	if err != nil {
@@ -47,19 +50,26 @@ func (m AzureTextModel) Invoke(ctx context.Context, prompt string, opts ...runna
 	return resp.Choices[0].Text, nil
 }
 
+// Batch invokes the model for each prompt while preserving order.
 func (m AzureTextModel) Batch(ctx context.Context, inputs []string, opts ...runnables.Option) ([]string, error) {
 	runnable := runnables.NewFunc(m.Invoke, m.InputSchema(), m.OutputSchema())
 	return runnable.Batch(ctx, inputs, opts...)
 }
 
+// Stream invokes the model once and exposes the completion as a single-element
+// stream (no server-side streaming; mirrors TextModel.Stream).
 func (m AzureTextModel) Stream(ctx context.Context, input string, opts ...runnables.Option) (runnables.Stream[string], error) {
 	runnable := runnables.NewFunc(m.Invoke, m.InputSchema(), m.OutputSchema())
 	return runnable.Stream(ctx, input, opts...)
 }
 
-func (m AzureTextModel) InputSchema() schema.Schema  { return schema.String("text prompt") }
+// InputSchema returns the text prompt input schema.
+func (m AzureTextModel) InputSchema() schema.Schema { return schema.String("text prompt") }
+
+// OutputSchema returns the text completion output schema.
 func (m AzureTextModel) OutputSchema() schema.Schema { return schema.String("text completion") }
 
+// ModelProfile returns a minimal text-only profile (mirrors TextModel.ModelProfile).
 func (m AzureTextModel) ModelProfile() modelprofiles.Profile {
 	return modelprofiles.Profile{"text_inputs": true, "text_outputs": true}
 }

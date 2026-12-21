@@ -9,14 +9,29 @@ import (
 	"github.com/projanvil/langchain-golang/core/messages"
 )
 
+// DefaultToolPlaceholder replaces cleared tool-result content when
+// ClearToolUsesEdit.Placeholder is unset (Python's "[cleared]" default,
+// langchain/agents/middleware/context_editing.py).
 const DefaultToolPlaceholder = "[cleared]"
 
+// TokenCounter estimates the token count of a message list; swap in a
+// provider-accurate counter via ContextEditingMiddleware.CountTokens.
 type TokenCounter func([]messages.Message) int
 
+// ContextEdit is one strategy for rewriting the message list before the model
+// call. Implementations must be pure functions of their input (the
+// middleware clones messages before applying edits) and mark everything they
+// clear so later passes are idempotent
+// (Python langchain/agents/middleware/context_editing.py, ContextEdit).
 type ContextEdit interface {
 	Apply(messages []messages.Message, countTokens TokenCounter) []messages.Message
 }
 
+// ClearToolUsesEdit clears the content of old tool results once the
+// conversation exceeds a token trigger, keeping recent results intact
+// (Python's ClearToolUsesEdit, context_editing.py). Cleared results get
+// Placeholder content and a "context_editing" marker in ResponseMetadata.
+// The zero value is not usable; construct via NewClearToolUsesEdit.
 type ClearToolUsesEdit struct {
 	Trigger         int
 	ClearAtLeast    int
@@ -26,6 +41,9 @@ type ClearToolUsesEdit struct {
 	Placeholder     string
 }
 
+// NewClearToolUsesEdit builds the edit with Python's defaults: clear only
+// past 100,000 tokens, always keep the 3 most recent tool results, and
+// replace content with DefaultToolPlaceholder.
 func NewClearToolUsesEdit() ClearToolUsesEdit {
 	return ClearToolUsesEdit{
 		Trigger:     100000,
@@ -34,6 +52,10 @@ func NewClearToolUsesEdit() ClearToolUsesEdit {
 	}
 }
 
+// Apply clears the placeholder-eligible tool results (all but the Keep most
+// recent, minus ExcludeTools), optionally blanking their call arguments on
+// the originating AI message when ClearToolInputs is set, and stops early
+// once ClearAtLeast tokens have been freed.
 func (e ClearToolUsesEdit) Apply(input []messages.Message, countTokens TokenCounter) []messages.Message {
 	out := cloneMessages(input)
 	if e.Placeholder == "" {
@@ -98,12 +120,20 @@ func (e ClearToolUsesEdit) Apply(input []messages.Message, countTokens TokenCoun
 	return out
 }
 
+// ContextEditingMiddleware rewrites the request's message list through its
+// ContextEdit strategies before each model call, mirroring Python's
+// ContextEditingMiddleware (context_editing.py). Edits run in order; the
+// agent state itself is never modified.
 type ContextEditingMiddleware struct {
 	Edits       []ContextEdit
 	CountTokens TokenCounter
 	TokenMethod string
 }
 
+// NewContextEditingMiddleware builds the middleware over edits, defaulting to
+// a single NewClearToolUsesEdit when none are given, with the approximate
+// word-based token counter ("approximate" TokenMethod) that Python uses
+// without a model.
 func NewContextEditingMiddleware(edits ...ContextEdit) *ContextEditingMiddleware {
 	if len(edits) == 0 {
 		defaultEdit := NewClearToolUsesEdit()
@@ -116,6 +146,8 @@ func NewContextEditingMiddleware(edits ...ContextEdit) *ContextEditingMiddleware
 	}
 }
 
+// WrapModelCall applies the middleware's edits to a copy of the request's
+// messages before delegating to the handler.
 func (m *ContextEditingMiddleware) WrapModelCall(ctx context.Context, request ModelRequest, handler ModelHandler) (ModelResponse, error) {
 	if len(request.Messages) == 0 {
 		return handler(ctx, request)
@@ -135,6 +167,10 @@ func (m *ContextEditingMiddleware) WrapModelCall(ctx context.Context, request Mo
 	return handler(ctx, next)
 }
 
+// ApproximateTokenCount estimates tokens as the number of whitespace-separated
+// words across message text, content blocks, and tool calls, mirroring
+// Python's count_tokens_approximately default (chars_per_token None ->
+// word count). It is the default TokenCounter for context editing.
 func ApproximateTokenCount(msgs []messages.Message) int {
 	total := 0
 	for _, msg := range msgs {

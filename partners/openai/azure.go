@@ -135,6 +135,10 @@ func (m AzureChatModel) finishSignalRequired() bool {
 	return false
 }
 
+// Invoke runs one chat completion against the Azure deployment's
+// /chat/completions endpoint, mirroring Python's AzureChatOpenAI.Invoke
+// (chat_models/azure.py). The request/response bodies are built and decoded
+// by the embedded ChatModel; only the URL and auth headers differ.
 func (m AzureChatModel) Invoke(ctx context.Context, input []messages.Message, opts ...runnables.Option) (messages.Message, error) {
 	request, err := m.chat.buildChatCompletionsRequest(input)
 	if err != nil {
@@ -147,19 +151,27 @@ func (m AzureChatModel) Invoke(ctx context.Context, input []messages.Message, op
 	return resp.toResponsesPayload().toMessage(), nil
 }
 
+// Batch invokes the model for each input while preserving order.
 func (m AzureChatModel) Batch(ctx context.Context, inputs [][]messages.Message, opts ...runnables.Option) ([]messages.Message, error) {
 	runnable := runnables.NewFunc(m.Invoke, m.InputSchema(), m.OutputSchema())
 	return runnable.Batch(ctx, inputs, opts...)
 }
 
+// Stream opens a server-sent-event stream against the Azure deployment's
+// /chat/completions endpoint (see createStream).
 func (m AzureChatModel) Stream(ctx context.Context, input []messages.Message, opts ...runnables.Option) (runnables.Stream[messages.Message], error) {
 	cfg := runnables.NewConfig(opts...)
 	return m.createStream(ctx, input, cfg)
 }
 
-func (m AzureChatModel) InputSchema() schema.Schema  { return m.chat.InputSchema() }
+// InputSchema returns the chat input schema of the embedded ChatModel.
+func (m AzureChatModel) InputSchema() schema.Schema { return m.chat.InputSchema() }
+
+// OutputSchema returns the chat output schema of the embedded ChatModel.
 func (m AzureChatModel) OutputSchema() schema.Schema { return m.chat.OutputSchema() }
 
+// BindTools returns a copy of the model with function tools bound,
+// delegating to the embedded ChatModel.
 func (m AzureChatModel) BindTools(bound []tools.Tool) (language.ChatModel, error) {
 	next := m
 	boundChat, err := m.chat.BindTools(bound)
@@ -170,10 +182,13 @@ func (m AzureChatModel) BindTools(bound []tools.Tool) (language.ChatModel, error
 	return next, nil
 }
 
+// Capabilities reports the embedded ChatModel's capabilities.
 func (m AzureChatModel) Capabilities() language.ChatModelCapabilities {
 	return m.chat.Capabilities()
 }
 
+// LLMType returns "azure-openai-chat", mirroring Python's
+// AzureChatOpenAI._llm_type (chat_models/azure.py).
 func (m AzureChatModel) LLMType() string { return "azure-openai-chat" }
 
 // createStream mirrors ChatModel.createChatCompletionsStream but targets the

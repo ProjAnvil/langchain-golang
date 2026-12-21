@@ -11,6 +11,9 @@ import (
 	"github.com/projanvil/langchain-golang/core/messages"
 )
 
+// ErrNotImplemented is returned by BaseChatMessageHistory methods whose
+// backing func field is nil, mirroring the NotImplementedError Python's
+// BaseChatMessageHistory raises for unimplemented methods.
 var ErrNotImplemented = errors.New("chat history method is not implemented")
 
 // History stores the message interactions in a chat.
@@ -31,6 +34,8 @@ type BaseChatMessageHistory struct {
 	ClearFunc       func(context.Context) error
 }
 
+// Messages returns the stored messages by calling MessagesFunc, or an error
+// wrapping ErrNotImplemented when it is nil (Python's messages property).
 func (h *BaseChatMessageHistory) Messages(ctx context.Context) ([]messages.Message, error) {
 	if h.MessagesFunc == nil {
 		return nil, fmt.Errorf("%w: messages", ErrNotImplemented)
@@ -38,6 +43,10 @@ func (h *BaseChatMessageHistory) Messages(ctx context.Context) ([]messages.Messa
 	return h.MessagesFunc(ctx)
 }
 
+// AddMessage appends one message. It calls AddMessageFunc when set,
+// delegating to AddMessagesFunc with a single-element batch otherwise
+// (Python's add_message fallback onto add_messages), and returns an error
+// wrapping ErrNotImplemented when neither is set.
 func (h *BaseChatMessageHistory) AddMessage(ctx context.Context, message messages.Message) error {
 	if h.AddMessageFunc != nil {
 		return h.AddMessageFunc(ctx, message)
@@ -48,6 +57,10 @@ func (h *BaseChatMessageHistory) AddMessage(ctx context.Context, message message
 	return fmt.Errorf("%w: add message or add messages", ErrNotImplemented)
 }
 
+// AddMessages appends a batch of messages. It calls AddMessagesFunc when set
+// and otherwise falls back to AddMessageFunc per message — the
+// backwards-compatible default Python's add_messages provides — returning an
+// error wrapping ErrNotImplemented when neither is set.
 func (h *BaseChatMessageHistory) AddMessages(ctx context.Context, batch []messages.Message) error {
 	if h.AddMessagesFunc != nil {
 		return h.AddMessagesFunc(ctx, batch)
@@ -63,14 +76,20 @@ func (h *BaseChatMessageHistory) AddMessages(ctx context.Context, batch []messag
 	return nil
 }
 
+// AddUserMessage adds a human message with the given text content
+// (Python's add_user_message).
 func (h *BaseChatMessageHistory) AddUserMessage(ctx context.Context, content string) error {
 	return h.AddMessage(ctx, messages.Human(content))
 }
 
+// AddAIMessage adds an AI message with the given text content
+// (Python's add_ai_message).
 func (h *BaseChatMessageHistory) AddAIMessage(ctx context.Context, content string) error {
 	return h.AddMessage(ctx, messages.AI(content))
 }
 
+// Clear removes all messages by calling ClearFunc, or returns an error
+// wrapping ErrNotImplemented when it is nil (Python's clear).
 func (h *BaseChatMessageHistory) Clear(ctx context.Context) error {
 	if h.ClearFunc == nil {
 		return fmt.Errorf("%w: clear", ErrNotImplemented)
@@ -78,6 +97,9 @@ func (h *BaseChatMessageHistory) Clear(ctx context.Context) error {
 	return h.ClearFunc(ctx)
 }
 
+// String renders the history via BufferString (Python's __str__ is
+// get_buffer_string(self.messages)). It returns "" when MessagesFunc is nil
+// or messages fails.
 func (h *BaseChatMessageHistory) String() string {
 	if h.MessagesFunc == nil {
 		return ""
@@ -89,23 +111,31 @@ func (h *BaseChatMessageHistory) String() string {
 	return BufferString(batch)
 }
 
+// InMemoryChatMessageHistory stores messages in a mutex-guarded slice,
+// mirroring Python's InMemoryChatMessageHistory. All methods are safe for
+// concurrent use, and stored and returned messages are deep-cloned so
+// callers never share mutable state with the history.
 type InMemoryChatMessageHistory struct {
 	mu       sync.RWMutex
 	messages []messages.Message
 }
 
+// NewInMemoryChatMessageHistory creates an in-memory history preloaded with
+// the optional initial messages, which are cloned.
 func NewInMemoryChatMessageHistory(initial ...messages.Message) *InMemoryChatMessageHistory {
 	return &InMemoryChatMessageHistory{
 		messages: cloneMessages(initial),
 	}
 }
 
+// Messages returns a cloned copy of the stored messages.
 func (h *InMemoryChatMessageHistory) Messages(context.Context) ([]messages.Message, error) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	return cloneMessages(h.messages), nil
 }
 
+// AddMessage appends message to the in-memory buffer.
 func (h *InMemoryChatMessageHistory) AddMessage(_ context.Context, message messages.Message) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -113,6 +143,7 @@ func (h *InMemoryChatMessageHistory) AddMessage(_ context.Context, message messa
 	return nil
 }
 
+// AddMessages appends batch to the in-memory buffer.
 func (h *InMemoryChatMessageHistory) AddMessages(_ context.Context, batch []messages.Message) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -120,14 +151,19 @@ func (h *InMemoryChatMessageHistory) AddMessages(_ context.Context, batch []mess
 	return nil
 }
 
+// AddUserMessage adds a human message with the given text content
+// (Python's add_user_message).
 func (h *InMemoryChatMessageHistory) AddUserMessage(ctx context.Context, content string) error {
 	return h.AddMessage(ctx, messages.Human(content))
 }
 
+// AddAIMessage adds an AI message with the given text content
+// (Python's add_ai_message).
 func (h *InMemoryChatMessageHistory) AddAIMessage(ctx context.Context, content string) error {
 	return h.AddMessage(ctx, messages.AI(content))
 }
 
+// Clear removes all messages from the buffer.
 func (h *InMemoryChatMessageHistory) Clear(context.Context) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -135,6 +171,7 @@ func (h *InMemoryChatMessageHistory) Clear(context.Context) error {
 	return nil
 }
 
+// String renders the history via BufferString (Python's __str__).
 func (h *InMemoryChatMessageHistory) String() string {
 	batch, err := h.Messages(context.Background())
 	if err != nil {
@@ -143,6 +180,11 @@ func (h *InMemoryChatMessageHistory) String() string {
 	return BufferString(batch)
 }
 
+// BufferString renders a message batch as one "Role: content" line per
+// message joined by newlines, the Go equivalent of
+// langchain_core.messages.get_buffer_string. Human, AI, System, and Tool
+// roles use their conventional display names; other roles use the raw role
+// string.
 func BufferString(batch []messages.Message) string {
 	lines := make([]string, 0, len(batch))
 	for _, message := range batch {

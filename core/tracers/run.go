@@ -29,10 +29,16 @@ import (
 type RunType string
 
 const (
-	RunTypeChain     RunType = "chain"
-	RunTypeLLM       RunType = "llm"
+	// RunTypeChain classifies runs for chain and runnable-sequence steps.
+	RunTypeChain RunType = "chain"
+	// RunTypeLLM classifies runs for the legacy text-completion LLM interface.
+	RunTypeLLM RunType = "llm"
+	// RunTypeChatModel classifies runs for chat models; the v2
+	// streaming-events schema keeps them distinct from the legacy "llm".
 	RunTypeChatModel RunType = "chat_model"
-	RunTypeTool      RunType = "tool"
+	// RunTypeTool classifies runs for tool invocations.
+	RunTypeTool RunType = "tool"
+	// RunTypeRetriever classifies runs for retriever calls.
 	RunTypeRetriever RunType = "retriever"
 )
 

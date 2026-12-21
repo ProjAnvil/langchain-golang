@@ -69,8 +69,14 @@ type PIIMiddleware struct {
 	inputRule []byte
 }
 
+// PIIOption customizes the middleware built by NewPIIMiddleware.
 type PIIOption func(*PIIMiddleware)
 
+// NewPIIMiddleware builds a PII scanner for piiType (a BuiltinDetectors key
+// or a custom type with WithPIIDetector). Defaults mirror Python's
+// constructor: the "redact" strategy, input scanning on, output scanning off,
+// tool-result scanning off. piiType must resolve to a detector or
+// construction fails.
 func NewPIIMiddleware(piiType string, opts ...PIIOption) (*PIIMiddleware, error) {
 	m := &PIIMiddleware{
 		PIIType:       piiType,
@@ -108,18 +114,26 @@ func NewPIIMiddleware(piiType string, opts ...PIIOption) (*PIIMiddleware, error)
 	return m, nil
 }
 
+// WithPIIStrategy sets how detected PII is handled: "block" raises
+// PIIDetectionError; "redact"/"mask"/"hash" rewrite the content (the default
+// is "redact").
 func WithPIIStrategy(strategy RedactionStrategy) PIIOption {
 	return func(m *PIIMiddleware) {
 		m.Strategy = strategy
 	}
 }
 
+// WithPIIDetector replaces the built-in detector for the middleware's PII
+// type with a custom one.
 func WithPIIDetector(detector Detector) PIIOption {
 	return func(m *PIIMiddleware) {
 		m.Detector = detector
 	}
 }
 
+// WithPIIApplyToInput toggles scanning all user messages in state before
+// each model call (default on; unchanged messages are skipped via stored
+// fingerprints).
 func WithPIIApplyToInput(apply bool) PIIOption {
 	return func(m *PIIMiddleware) {
 		// Python's apply_to_input docstring (pii.py:685-686): "Check all user
@@ -129,18 +143,23 @@ func WithPIIApplyToInput(apply bool) PIIOption {
 	}
 }
 
+// WithPIIApplyToOutput toggles scanning the AI message after each model call
+// (default off; Python's apply_to_output).
 func WithPIIApplyToOutput(apply bool) PIIOption {
 	return func(m *PIIMiddleware) {
 		m.ApplyToOutput = apply
 	}
 }
 
+// WithPIIApplyToToolResults toggles scanning tool results during tool
+// dispatch (default off; Python's apply_to_tool_results).
 func WithPIIApplyToToolResults(apply bool) PIIOption {
 	return func(m *PIIMiddleware) {
 		m.ApplyToToolResults = apply
 	}
 }
 
+// Name identifies the middleware instance by its PII type.
 func (m *PIIMiddleware) Name() string {
 	return "PIIMiddleware[" + m.PIIType + "]"
 }
@@ -262,6 +281,9 @@ func (m *PIIMiddleware) redactHumanMessage(msg messages.Message) (messages.Messa
 	return msg, changed, nil
 }
 
+// BeforeModel scans user messages (ApplyToInput) and tool results
+// (ApplyToToolResults) in state, returning redacted messages and updated
+// fingerprints; with the block strategy a detection raises PIIDetectionError.
 func (m *PIIMiddleware) BeforeModel(ctx context.Context, state map[string]any) (map[string]any, error) {
 	if !m.ApplyToInput && !m.ApplyToToolResults {
 		return nil, nil
@@ -373,6 +395,8 @@ func (m *PIIMiddleware) BeforeModel(ctx context.Context, state map[string]any) (
 	return updates, nil
 }
 
+// AfterModel scans the AI message produced by the model call when
+// ApplyToOutput is set, returning it redacted (or raising, for block).
 func (m *PIIMiddleware) AfterModel(ctx context.Context, state map[string]any) (map[string]any, error) {
 	if !m.ApplyToOutput {
 		return nil, nil

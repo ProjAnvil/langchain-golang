@@ -56,10 +56,13 @@ type Registry struct {
 	loaders map[string]Loader
 }
 
+// NewRegistry creates an empty Registry.
 func NewRegistry() *Registry {
 	return &Registry{loaders: map[string]Loader{}}
 }
 
+// Register installs loader under the "/"-joined id, rejecting empty ids and
+// nil loaders. Registering the same id again replaces the previous loader.
 func (r *Registry) Register(id []string, loader Loader) error {
 	if len(id) == 0 {
 		return fmt.Errorf("id is required")
@@ -71,6 +74,11 @@ func (r *Registry) Register(id []string, loader Loader) error {
 	return nil
 }
 
+// Load resolves payload's id through the registry and invokes its loader
+// with a cloned copy of the serialized attributes. It errors on payloads
+// that are not ("lc": 1, "type": "constructor") documents or whose id is
+// unknown, the Go counterpart of langchain_core.load's Reviver/mapping
+// dispatch.
 func (r *Registry) Load(payload Serialized) (any, error) {
 	if payload.LC != 1 || payload.Type != "constructor" {
 		return nil, fmt.Errorf("unsupported serialized payload")

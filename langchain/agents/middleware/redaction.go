@@ -12,15 +12,23 @@ import (
 	"strings"
 )
 
+// RedactionStrategy selects how detected PII is handled when a rule fires
+// (Python langchain/agents/middleware/_redaction.py strategies).
 type RedactionStrategy string
 
 const (
-	RedactionBlock  RedactionStrategy = "block"
+	// RedactionBlock raises PIIDetectionError instead of producing content.
+	RedactionBlock RedactionStrategy = "block"
+	// RedactionRedact replaces matches with "[REDACTED_<TYPE>]".
 	RedactionRedact RedactionStrategy = "redact"
-	RedactionMask   RedactionStrategy = "mask"
-	RedactionHash   RedactionStrategy = "hash"
+	// RedactionMask replaces matched characters with "*".
+	RedactionMask RedactionStrategy = "mask"
+	// RedactionHash replaces matches with an 8-hex-char SHA-256 prefix.
+	RedactionHash RedactionStrategy = "hash"
 )
 
+// PIIMatch is one detected PII occurrence: its type key, the matched text,
+// and its byte span in the content.
 type PIIMatch struct {
 	Type  string
 	Value string
@@ -28,11 +36,14 @@ type PIIMatch struct {
 	End   int
 }
 
+// PIIDetectionError is raised by the "block" strategy when PII is detected,
+// carrying the type and matches that triggered it (langchain PR #41580).
 type PIIDetectionError struct {
 	PIIType string
 	Matches []PIIMatch
 }
 
+// Error reports the number of instances and the PII type detected.
 func (e PIIDetectionError) Error() string {
 	return fmt.Sprintf("Detected %d instance(s) of %s in text content", len(e.Matches), e.PIIType)
 }
@@ -47,8 +58,13 @@ func (e PIIDetectionError) Error() string {
 // fallback middleware listed before PIIMiddleware sees the raise.
 func (e PIIDetectionError) IsModelRetryable() bool { return false }
 
+// Detector scans content and returns the PII matches it finds; used by
+// RedactionRule and PIIMiddleware (Python's detector callables).
 type Detector func(string) []PIIMatch
 
+// BuiltinDetectors maps the built-in PII type keys to their detectors
+// (Python's PIIType enum entries in _redaction.py). Rules may reference any
+// of these keys without providing their own Detector.
 var BuiltinDetectors = map[string]Detector{
 	"email":       DetectEmail,
 	"credit_card": DetectCreditCard,
@@ -57,10 +73,14 @@ var BuiltinDetectors = map[string]Detector{
 	"url":         DetectURL,
 }
 
+// DetectEmail finds email addresses in content.
 func DetectEmail(content string) []PIIMatch {
 	return regexMatches("email", `\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b`, content)
 }
 
+// DetectCreditCard finds 13-19 digit card numbers (optionally separated by
+// spaces or dashes) that pass a Luhn checksum, mirroring Python's
+// credit_card detector.
 func DetectCreditCard(content string) []PIIMatch {
 	matches := regexMatches("credit_card", `\b\d{4}[\s-]?\d{4}[\s-]?\d{4}[\s-]?\d{4}\b`, content)
 	out := matches[:0]
@@ -241,10 +261,14 @@ func matchIPv6At(content string, p int) (int, bool) {
 	return end, true
 }
 
+// DetectMACAddress finds colon- or hyphen-separated MAC addresses in content.
 func DetectMACAddress(content string) []PIIMatch {
 	return regexMatches("mac_address", `\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b`, content)
 }
 
+// DetectURL finds http(s) URLs and bare domains starting with "www." or
+// containing a path, validating each candidate with url.Parse and skipping
+// ranges already consumed by an earlier match.
 func DetectURL(content string) []PIIMatch {
 	out := []PIIMatch{}
 	for _, match := range regexMatches("url", `https?://[^\s<>"{}|\\^`+"`"+`\[\]]+`, content) {
@@ -270,6 +294,9 @@ func DetectURL(content string) []PIIMatch {
 	return out
 }
 
+// ApplyRedactionStrategy rewrites content by removing every match per
+// strategy; the "block" strategy produces no content and returns a
+// PIIDetectionError instead.
 func ApplyRedactionStrategy(content string, matches []PIIMatch, strategy RedactionStrategy) (string, error) {
 	if len(matches) == 0 {
 		return content, nil
@@ -293,6 +320,10 @@ func ApplyRedactionStrategy(content string, matches []PIIMatch, strategy Redacti
 	}
 }
 
+// RedactionRule declares one PII rule: a type key, the strategy to apply, and
+// how to detect matches — an explicit Detector, a regex Pattern, or (with
+// both empty) the built-in detector registered for PIIType. Resolve turns it
+// into a runnable ResolvedRedactionRule.
 type RedactionRule struct {
 	PIIType  string
 	Strategy RedactionStrategy
@@ -300,12 +331,17 @@ type RedactionRule struct {
 	Pattern  string
 }
 
+// ResolvedRedactionRule is a RedactionRule with defaults filled in and its
+// detector chosen, ready to run against content.
 type ResolvedRedactionRule struct {
 	PIIType  string
 	Strategy RedactionStrategy
 	Detector Detector
 }
 
+// Resolve fills the rule's defaults: an empty strategy becomes
+// RedactionRedact, and the detector comes from Detector, the compiled
+// Pattern, or BuiltinDetectors[PIIType] (an error when none applies).
 func (r RedactionRule) Resolve() (ResolvedRedactionRule, error) {
 	strategy := r.Strategy
 	if strategy == "" {
@@ -335,6 +371,8 @@ func (r RedactionRule) Resolve() (ResolvedRedactionRule, error) {
 	return ResolvedRedactionRule{PIIType: r.PIIType, Strategy: strategy, Detector: detector}, nil
 }
 
+// Apply detects matches in content and applies the rule's strategy, returning
+// the rewritten content and the matches (empty when nothing was detected).
 func (r ResolvedRedactionRule) Apply(content string) (string, []PIIMatch, error) {
 	matches := r.Detector(content)
 	if len(matches) == 0 {

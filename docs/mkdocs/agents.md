@@ -101,7 +101,7 @@ agent, _ := agents.CreateAgent(model, tools,
 )
 ```
 
-Sixteen middleware modules ship in-tree:
+Seventeen middleware modules ship in-tree:
 
 | Middleware | Purpose |
 |------------|---------|
@@ -117,6 +117,7 @@ Sixteen middleware modules ship in-tree:
 | `NewFilesystemFileSearchMiddleware` | Ripgrep-backed file search tool |
 | `NewProviderToolSearchMiddleware` | Provider-side tool search |
 | `NewToolSearchMiddleware` | Client-side tool search (bind / dispatch / native / search-only modes, #42055-#42248) with `NewBM25ToolRetriever` / `NewEmbeddingToolRetriever` |
+| `NewOpenAIPromptCachingMiddleware` | Inject a `prompt_cache_key` on OpenAI/Gateway endpoints (#42415) |
 | `NewShellToolMiddleware` | Persistent shell session tool |
 | `NewTodoListMiddleware` | Task-tracking tool |
 | `NewLLMToolEmulator` | Emulate tool calls via the LLM |

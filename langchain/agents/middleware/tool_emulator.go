@@ -83,6 +83,10 @@ func WithToolEmulatorFunc(emulate ToolEmulationFunc) LLMToolEmulatorOption {
 	}
 }
 
+// WrapToolCall intercepts calls to the emulator's tools and returns a
+// synthetic ToolMessage (structured model path when a ChatModel is
+// configured, callback otherwise); unlisted calls pass through to the
+// handler.
 func (m *LLMToolEmulator) WrapToolCall(ctx context.Context, request ToolCallRequest, handler ToolHandler) (messages.Message, error) {
 	toolName := request.ToolCall.Name
 	if !m.EmulateAll && !m.ToolsToEmulate[toolName] {
@@ -149,6 +153,9 @@ func (m *LLMToolEmulator) emulateViaStructured(
 	return msg, nil
 }
 
+// BuildToolEmulationPrompt renders the prompt handed to the emulator's model
+// or callback: the tool's name, description, and arguments, with instructions
+// to answer only with the tool's output.
 func BuildToolEmulationPrompt(request ToolCallRequest) string {
 	description := "No description available"
 	if request.Tool != nil {

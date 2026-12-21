@@ -9,11 +9,18 @@ import (
 	"sync"
 )
 
+// Generation is a single cached model output, mirroring
+// langchain_core.outputs.Generation (the element type of BaseCache's
+// RETURN_VAL_TYPE).
 type Generation struct {
 	Text           string         `json:"text"`
 	GenerationInfo map[string]any `json:"generation_info,omitempty"`
 }
 
+// Cache is the caching layer for LLMs and chat models, mirroring
+// langchain_core.caches.BaseCache: look up, update, and clear values keyed
+// by the (prompt, llmString) pair, where llmString serializes the model
+// configuration.
 type Cache interface {
 	Lookup(ctx context.Context, prompt string, llmString string) ([]Generation, bool, error)
 	Update(ctx context.Context, prompt string, llmString string, returnVal []Generation) error
@@ -44,8 +51,13 @@ func SetLLMCache(cache Cache) {
 	llmCache = cache
 }
 
+// InMemoryCacheOption configures a new InMemoryCache; options are applied by
+// NewInMemoryCache and may reject invalid settings with an error.
 type InMemoryCacheOption func(*InMemoryCache) error
 
+// WithMaxSize caps the cache at maxSize entries, evicting the oldest entries
+// once full. Values <= 0 are rejected, mirroring the ValueError Python's
+// InMemoryCache(maxsize=...) raises.
 func WithMaxSize(maxSize int) InMemoryCacheOption {
 	return func(cache *InMemoryCache) error {
 		if maxSize <= 0 {
@@ -56,6 +68,10 @@ func WithMaxSize(maxSize int) InMemoryCacheOption {
 	}
 }
 
+// InMemoryCache stores generations in memory keyed by (prompt, llmString),
+// mirroring Python's InMemoryCache. It is safe for concurrent use and
+// returns deep-cloned generations so callers never share mutable state with
+// the cache.
 type InMemoryCache struct {
 	mu      sync.RWMutex
 	entries map[cacheKey][]Generation
@@ -68,6 +84,8 @@ type cacheKey struct {
 	llmString string
 }
 
+// NewInMemoryCache creates an empty cache, applying opts in order; the first
+// failing option aborts construction and is returned.
 func NewInMemoryCache(opts ...InMemoryCacheOption) (*InMemoryCache, error) {
 	cache := &InMemoryCache{
 		entries: make(map[cacheKey][]Generation),
@@ -80,6 +98,9 @@ func NewInMemoryCache(opts ...InMemoryCacheOption) (*InMemoryCache, error) {
 	return cache, nil
 }
 
+// Lookup returns a copy of the generations cached for the (prompt, llmString)
+// pair and whether a hit was found (Python's lookup). A miss returns
+// (nil, false, nil).
 func (c *InMemoryCache) Lookup(_ context.Context, prompt string, llmString string) ([]Generation, bool, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -91,6 +112,9 @@ func (c *InMemoryCache) Lookup(_ context.Context, prompt string, llmString strin
 	return cloneGenerations(generations), true, nil
 }
 
+// Update stores a copy of returnVal under the (prompt, llmString) pair
+// (Python's update), evicting the oldest entry once the maxSize cap is
+// reached. Repeated updates for the same key keep its original position.
 func (c *InMemoryCache) Update(_ context.Context, prompt string, llmString string, returnVal []Generation) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -106,6 +130,7 @@ func (c *InMemoryCache) Update(_ context.Context, prompt string, llmString strin
 	return nil
 }
 
+// Clear removes every cached entry (Python's clear).
 func (c *InMemoryCache) Clear(context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -115,12 +140,15 @@ func (c *InMemoryCache) Clear(context.Context) error {
 	return nil
 }
 
+// Len reports the number of cached (prompt, llmString) entries.
 func (c *InMemoryCache) Len() int {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return len(c.entries)
 }
 
+// MaxSize returns the configured entry cap, or 0 when the cache is
+// unbounded.
 func (c *InMemoryCache) MaxSize() int {
 	c.mu.RLock()
 	defer c.mu.RUnlock()

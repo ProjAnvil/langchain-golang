@@ -16,6 +16,8 @@ type SSRFBlockedError struct {
 	Reason string
 }
 
+// Error implements the error interface with an "SSRF blocked: <reason>"
+// message.
 func (e SSRFBlockedError) Error() string {
 	return "SSRF blocked: " + e.Reason
 }

@@ -37,6 +37,8 @@ type InvalidUpdateError struct {
 	Reason  string
 }
 
+// Error implements the error interface, naming the channel and the violated
+// contract.
 func (e *InvalidUpdateError) Error() string {
 	return fmt.Sprintf("channels: invalid update for %s channel: %s", e.Channel, e.Reason)
 }

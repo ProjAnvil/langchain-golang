@@ -8,7 +8,14 @@ import (
 	"time"
 )
 
+// RetryPredicate classifies whether an error should be retried
+// (Python's retry_on / default_retry_on). DefaultRetryOn and RetryOnErrorTypes
+// build common predicates.
 type RetryPredicate func(error) bool
+
+// FailureFormatter renders a retried error as the message shown to the model
+// (or logged) when a retry gives up (Python's failure_formatter /
+// on_failure message).
 type FailureFormatter func(error) string
 
 // modelRetryable matches any error that declares model-retry semantics

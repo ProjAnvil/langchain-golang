@@ -11,6 +11,12 @@ import (
 	"github.com/projanvil/langchain-golang/langgraph/store"
 )
 
+// ModelRequest is the request middleware sees in wrap_model_call and the
+// model node binds on every call: the model, conversation, system prompt or
+// message (mutually exclusive), tool bindings, response format, agent state,
+// runtime, and provider settings (Python langchain/agents/middleware/types.py,
+// ModelRequest). Use Override to derive modified copies; construct with
+// NewModelRequest.
 type ModelRequest struct {
 	Model          any
 	Messages       []messages.Message
@@ -24,6 +30,10 @@ type ModelRequest struct {
 	ModelSettings  map[string]any
 }
 
+// ModelResponse is a wrap_model_call layer's result: the messages returned to
+// the conversation (typically a single AI message) plus the optional
+// structured response (Python langchain/agents/middleware/types.py,
+// ModelResponse).
 type ModelResponse struct {
 	Result             []messages.Message
 	StructuredResponse any
@@ -102,6 +112,9 @@ type Command struct {
 	Graph  string
 }
 
+// ToolCall is the middleware-package tool-call record carried in
+// ToolCallRequest (mirroring messages.ToolCall); Clone returns a deep copy
+// with its own Args map.
 type ToolCall struct {
 	Name string
 	Args map[string]any
@@ -229,6 +242,8 @@ type TracePolicyProvider interface {
 	TracePolicy() TracePolicyConfig
 }
 
+// Clone returns a deep copy of c so middleware mutating a ToolCallRequest's
+// Args cannot corrupt the caller's copy.
 func (c ToolCall) Clone() ToolCall {
 	return ToolCall{
 		Name: c.Name,
@@ -238,6 +253,10 @@ func (c ToolCall) Clone() ToolCall {
 	}
 }
 
+// ToolCallRequest is the request middleware sees in WrapToolCall: the call
+// being dispatched, the resolved tool, the agent state and runtime, and the
+// optional store. Use Override to derive modified copies
+// (Python langchain/agents/middleware/types.py, ToolCallRequest).
 type ToolCallRequest struct {
 	ToolCall ToolCall
 	Tool     tools.Tool
@@ -250,6 +269,9 @@ type ToolCallRequest struct {
 	Store store.Store
 }
 
+// ToolCallRequestOverride customizes the copy returned by
+// ToolCallRequest.Override; unset options leave the corresponding field
+// inherited from the receiver.
 type ToolCallRequestOverride func(*toolCallRequestOverride)
 
 type toolCallRequestOverride struct {
@@ -265,6 +287,7 @@ type toolCallRequestOverride struct {
 	store       store.Store
 }
 
+// WithToolCall replaces the tool call being dispatched (deep-copied).
 func WithToolCall(toolCall ToolCall) ToolCallRequestOverride {
 	return func(override *toolCallRequestOverride) {
 		override.toolCallSet = true
@@ -272,6 +295,8 @@ func WithToolCall(toolCall ToolCall) ToolCallRequestOverride {
 	}
 }
 
+// WithTool replaces the tool the call resolves to, letting middleware
+// redirect a call to a different implementation.
 func WithTool(tool tools.Tool) ToolCallRequestOverride {
 	return func(override *toolCallRequestOverride) {
 		override.toolSet = true
@@ -279,6 +304,8 @@ func WithTool(tool tools.Tool) ToolCallRequestOverride {
 	}
 }
 
+// WithToolCallState replaces the agent state snapshot visible to the
+// remainder of the tool-call chain.
 func WithToolCallState(state map[string]any) ToolCallRequestOverride {
 	return func(override *toolCallRequestOverride) {
 		override.stateSet = true
@@ -286,6 +313,8 @@ func WithToolCallState(state map[string]any) ToolCallRequestOverride {
 	}
 }
 
+// WithToolCallRuntime replaces the runtime visible to the remainder of the
+// tool-call chain.
 func WithToolCallRuntime(runtime any) ToolCallRequestOverride {
 	return func(override *toolCallRequestOverride) {
 		override.runtimeSet = true
@@ -304,6 +333,8 @@ func WithStore(s store.Store) ToolCallRequestOverride {
 	}
 }
 
+// Override returns a copy of r with the given replacements applied: ToolCall
+// is always deep-copied, and only explicitly set options replace fields.
 func (r ToolCallRequest) Override(opts ...ToolCallRequestOverride) ToolCallRequest {
 	override := toolCallRequestOverride{}
 	for _, opt := range opts {
@@ -350,6 +381,11 @@ func (c Command) ValidateForWrapModelCall() error {
 	return nil
 }
 
+// NewModelRequest normalizes request into the shape the model node binds:
+// SystemPrompt is converted to SystemMessage (never both), nil Tools/State/
+// ModelSettings become empty values (State seeded with "messages"), and
+// Messages/Tools/State/ModelSettings are defensively copied
+// (Python langchain/agents/middleware/types.py, ModelRequest.__post_init__).
 func NewModelRequest(request ModelRequest) (ModelRequest, error) {
 	if request.SystemPrompt != "" && request.SystemMessage != nil {
 		return ModelRequest{}, fmt.Errorf("cannot specify both system_prompt and system_message")
@@ -375,6 +411,9 @@ func NewModelRequest(request ModelRequest) (ModelRequest, error) {
 	return request, nil
 }
 
+// SystemPromptText returns the request's system prompt as plain text, joining
+// text blocks when SystemMessage carries content blocks; empty when no
+// system message is set.
 func (r ModelRequest) SystemPromptText() string {
 	if r.SystemMessage == nil {
 		return ""
@@ -397,6 +436,10 @@ func (r ModelRequest) SystemPromptText() string {
 	return strings.Join(parts, "")
 }
 
+// ModelRequestOverride customizes the copy returned by ModelRequest.Override;
+// unset options leave the corresponding field inherited from the receiver.
+// WithSystemPrompt/WithSystemMessage/WithSystemPromptNone are mutually
+// exclusive (Override rejects a combination of the first two).
 type ModelRequestOverride func(*modelRequestOverride)
 
 type modelRequestOverride struct {
@@ -421,6 +464,8 @@ type modelRequestOverride struct {
 	state             map[string]any
 }
 
+// WithModel replaces the model called for the remainder of the model-call
+// chain (e.g. ModelFallbackMiddleware swapping in a fallback model).
 func WithModel(model any) ModelRequestOverride {
 	return func(override *modelRequestOverride) {
 		override.modelSet = true
@@ -428,6 +473,7 @@ func WithModel(model any) ModelRequestOverride {
 	}
 }
 
+// WithMessages replaces the conversation messages (deep-copied).
 func WithMessages(messages []messages.Message) ModelRequestOverride {
 	return func(override *modelRequestOverride) {
 		override.messagesSet = true
@@ -435,6 +481,8 @@ func WithMessages(messages []messages.Message) ModelRequestOverride {
 	}
 }
 
+// WithTools replaces the tools bound for the remainder of the model-call
+// chain (copied).
 func WithTools(tools []any) ModelRequestOverride {
 	return func(override *modelRequestOverride) {
 		override.toolsSet = true
@@ -442,6 +490,7 @@ func WithTools(tools []any) ModelRequestOverride {
 	}
 }
 
+// WithSystemMessage replaces the system message, clearing SystemPrompt.
 func WithSystemMessage(message *messages.Message) ModelRequestOverride {
 	return func(override *modelRequestOverride) {
 		override.systemMessageSet = true
@@ -449,6 +498,8 @@ func WithSystemMessage(message *messages.Message) ModelRequestOverride {
 	}
 }
 
+// WithSystemPrompt sets the system prompt from text, replacing any system
+// message on bind.
 func WithSystemPrompt(prompt string) ModelRequestOverride {
 	return func(override *modelRequestOverride) {
 		override.systemPromptSet = true
@@ -456,6 +507,9 @@ func WithSystemPrompt(prompt string) ModelRequestOverride {
 	}
 }
 
+// WithSystemPromptNone removes the system prompt entirely, overriding any
+// agent-level system prompt for the remainder of the chain (Python's
+// system_prompt=None).
 func WithSystemPromptNone() ModelRequestOverride {
 	return func(override *modelRequestOverride) {
 		override.systemPromptSet = true
@@ -496,10 +550,16 @@ func WithModelSettings(settings map[string]any) ModelRequestOverride {
 	return func(o *modelRequestOverride) { o.modelSettingsSet = true; o.modelSettings = settings }
 }
 
+// WithState replaces the agent state snapshot visible to the remainder of the
+// model-call chain (copied).
 func WithState(state map[string]any) ModelRequestOverride {
 	return func(o *modelRequestOverride) { o.stateSet = true; o.state = state }
 }
 
+// Override returns a copy of r with the given replacements applied. Fields
+// are defensively copied, and specifying both a system prompt and a system
+// message is rejected. The model node re-derives effective bindings (tool
+// choice, response format, settings) from the overridden request per call.
 func (r ModelRequest) Override(opts ...ModelRequestOverride) (ModelRequest, error) {
 	override := modelRequestOverride{}
 	for _, opt := range opts {

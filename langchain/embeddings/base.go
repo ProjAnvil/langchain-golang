@@ -7,11 +7,19 @@ import (
 	"strings"
 )
 
+// ProviderInfo describes which Python integration package and class own a
+// provider name, mirroring the provider table of Python's
+// langchain.embeddings.init_embeddings.
 type ProviderInfo struct {
 	Package string
 	Class   string
 }
 
+// BuiltinProviders maps normalized provider names to the Python package and
+// class that implement them, mirroring the supported-provider table of
+// Python's init_embeddings (langchain/embeddings/base.py). It is reference
+// metadata used for validation and error messages only; it carries no Go
+// constructors.
 var BuiltinProviders = map[string]ProviderInfo{
 	"azure_ai":        {Package: "langchain_azure_ai.embeddings", Class: "AzureAIOpenAIApiEmbeddingsModel"},
 	"azure_openai":    {Package: "langchain_openai", Class: "AzureOpenAIEmbeddings"},
@@ -25,19 +33,27 @@ var BuiltinProviders = map[string]ProviderInfo{
 	"openai":          {Package: "langchain_openai", Class: "OpenAIEmbeddings"},
 }
 
+// BuiltinProviderNames returns all supported provider names in sorted order.
 func BuiltinProviderNames() []string {
 	return slices.Sorted(maps.Keys(BuiltinProviders))
 }
 
+// NormalizeProvider canonicalizes a provider name: surrounding whitespace is
+// trimmed, letters are lowercased, and '-' becomes '_' (mirroring Python's
+// provider normalization in init_embeddings).
 func NormalizeProvider(provider string) string {
 	return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(provider), "-", "_"))
 }
 
+// ProviderInfoFor looks up the Python package/class metadata for a provider,
+// normalizing the name first.
 func ProviderInfoFor(provider string) (ProviderInfo, bool) {
 	info, ok := BuiltinProviders[NormalizeProvider(provider)]
 	return info, ok
 }
 
+// SupportsProvider reports whether a provider is listed in BuiltinProviders
+// (after normalization).
 func SupportsProvider(provider string) bool {
 	_, ok := ProviderInfoFor(provider)
 	return ok
@@ -87,23 +103,34 @@ func inferModelAndProvider(model string, provider string) (string, string, error
 	return provider, modelName, nil
 }
 
+// EmbeddingsSpec is the parsed result of InitEmbeddings/ParseModel: a bare
+// model name plus a normalized provider.
 type EmbeddingsSpec struct {
 	Model    string
 	Provider string
 }
 
+// InitOption configures InitEmbeddings and ParseModel.
 type InitOption func(*initOptions)
 
 type initOptions struct {
 	provider string
 }
 
+// WithProvider sets the provider explicitly, equivalent to Python's
+// `provider=` kwarg of init_embeddings. When empty (the default), the
+// provider must come from a "provider:model" model string.
 func WithProvider(provider string) InitOption {
 	return func(opts *initOptions) {
 		opts.provider = provider
 	}
 }
 
+// ParseModel resolves a model identifier to an EmbeddingsSpec, mirroring
+// Python's init_embeddings parsing (langchain/embeddings/base.py). Either
+// pass a "provider:model-name" string, or a bare model name plus
+// WithProvider; unlike chatmodels.ParseModel there is no prefix-based
+// inference, and bare names without a provider are rejected.
 func ParseModel(model string, opts ...InitOption) (EmbeddingsSpec, error) {
 	options := initOptions{}
 	for _, opt := range opts {
@@ -117,6 +144,9 @@ func ParseModel(model string, opts ...InitOption) (EmbeddingsSpec, error) {
 	return EmbeddingsSpec{Model: modelName, Provider: provider}, nil
 }
 
+// InitEmbeddings mirrors Python's langchain.embeddings.init_embeddings. Like
+// InitChatModel it validates and parses into an EmbeddingsSpec rather than
+// constructing a model instance; Go callers resolve construction separately.
 func InitEmbeddings(model string, opts ...InitOption) (EmbeddingsSpec, error) {
 	return ParseModel(model, opts...)
 }

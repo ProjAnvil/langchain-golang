@@ -131,6 +131,7 @@ type UnhandledToolError struct {
 	Err error
 }
 
+// Error renders the sentinel, including the wrapped error when present.
 func (e *UnhandledToolError) Error() string {
 	if e.Err == nil {
 		return "tools: unhandled tool error"

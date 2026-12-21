@@ -8,8 +8,16 @@ import (
 	"github.com/projanvil/langchain-golang/core/messages"
 )
 
+// ModelHandler invokes the next wrap_model_call layer (ultimately the model)
+// for request and returns its response; wrap_model_call middleware call it to
+// delegate down the chain.
 type ModelHandler func(context.Context, ModelRequest) (ModelResponse, error)
 
+// ModelRetryMiddleware retries failed model calls with exponential backoff,
+// mirroring Python's ModelRetryMiddleware (langchain/agents/middleware/model_retry.py).
+// Errors RetryOn rejects propagate immediately (never masked by OnFailure);
+// exhausted retries either raise or surface as an AI failure message. The
+// zero value is not usable; construct via NewModelRetryMiddleware.
 type ModelRetryMiddleware struct {
 	MaxRetries    int
 	RetryOn       RetryPredicate
@@ -22,8 +30,14 @@ type ModelRetryMiddleware struct {
 	Sleep         func(time.Duration)
 }
 
+// ModelRetryOption customizes the middleware built by NewModelRetryMiddleware.
 type ModelRetryOption func(*ModelRetryMiddleware)
 
+// NewModelRetryMiddleware builds the middleware with Python's defaults: 2
+// retries, DefaultRetryOn classification, on_failure "continue", 1s initial
+// delay doubling to a 60s cap with jitter. on_failure must be "continue"
+// (failure becomes an AI message, rendered by Formatter when set) or "error"
+// (the error propagates).
 func NewModelRetryMiddleware(opts ...ModelRetryOption) (*ModelRetryMiddleware, error) {
 	m := &ModelRetryMiddleware{
 		MaxRetries:    2,
@@ -56,30 +70,41 @@ func NewModelRetryMiddleware(opts ...ModelRetryOption) (*ModelRetryMiddleware, e
 	return m, nil
 }
 
+// WithModelRetryMaxRetries sets how many times a failed call is retried after
+// the initial attempt (0 disables retries).
 func WithModelRetryMaxRetries(maxRetries int) ModelRetryOption {
 	return func(m *ModelRetryMiddleware) {
 		m.MaxRetries = maxRetries
 	}
 }
 
+// WithModelRetryOn replaces the error classifier; nil restores DefaultRetryOn.
 func WithModelRetryOn(predicate RetryPredicate) ModelRetryOption {
 	return func(m *ModelRetryMiddleware) {
 		m.RetryOn = predicate
 	}
 }
 
+// WithModelRetryOnFailure sets what happens when retries are exhausted:
+// "continue" returns an AI message describing the failure, "error" returns
+// the error to the caller.
 func WithModelRetryOnFailure(onFailure string) ModelRetryOption {
 	return func(m *ModelRetryMiddleware) {
 		m.OnFailure = onFailure
 	}
 }
 
+// WithModelRetryFailureFormatter overrides the failure message text used by
+// the "continue" on_failure mode.
 func WithModelRetryFailureFormatter(formatter FailureFormatter) ModelRetryOption {
 	return func(m *ModelRetryMiddleware) {
 		m.Formatter = formatter
 	}
 }
 
+// WithModelRetryBackoff tunes the exponential backoff: the first wait, its
+// ceiling, the growth factor (0 keeps every wait at initialDelay), and
+// whether a +/-25% jitter is applied.
 func WithModelRetryBackoff(initialDelay, maxDelay time.Duration, backoffFactor float64, jitter bool) ModelRetryOption {
 	return func(m *ModelRetryMiddleware) {
 		m.InitialDelay = initialDelay
@@ -89,12 +114,15 @@ func WithModelRetryBackoff(initialDelay, maxDelay time.Duration, backoffFactor f
 	}
 }
 
+// WithModelRetrySleep replaces the delay function, mainly for tests.
 func WithModelRetrySleep(sleep func(time.Duration)) ModelRetryOption {
 	return func(m *ModelRetryMiddleware) {
 		m.Sleep = sleep
 	}
 }
 
+// WrapModelCall invokes the handler, retrying per the middleware's policy
+// until success, a rejected error, or exhausted attempts.
 func (m *ModelRetryMiddleware) WrapModelCall(ctx context.Context, request ModelRequest, handler ModelHandler) (ModelResponse, error) {
 	for attempt := 0; attempt <= m.MaxRetries; attempt++ {
 		response, err := handler(ctx, request)

@@ -187,6 +187,19 @@ non-streaming `Invoke` path. `StreamEvents` always bypasses the cache so that
 `model_delta` / `model_end` events fire on every run — a cache hit would
 otherwise short-circuit the model call and emit nothing.
 
+## Finish signals
+
+Streams that end without a finish signal are treated as truncated when the
+model requires one: `partners/openai` and `partners/anthropic` default to
+requiring it **only against their own API endpoints** (a custom base URL,
+custom client, or Azure opts out), raising `lcerrors.IncompleteStreamError`
+carrying the partial reply after the delivered chunks — the port of
+langchain-core's `require_finish_signal` (#42321, #42351, #42365). A
+Chat Completions `finish_reason` chunk, an Anthropic `message_delta` stop
+reason, or a Responses `response.completed`/`response.incomplete` event all
+count as the signal. Opt out per model with `WithRequireFinishSignal(false)`
+(#42321 posture for OpenAI-compatible servers).
+
 ## Provider notes
 
 - **`partners/openai` usage chunk.** The OpenAI chat model's `Stream` opts

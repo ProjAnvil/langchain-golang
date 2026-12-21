@@ -8,11 +8,19 @@ import (
 	"strings"
 )
 
+// ProviderInfo describes which Python integration package and class own a
+// provider name, mirroring one entry of Python's _BUILTIN_PROVIDERS registry
+// (langchain/chat_models/base.py).
 type ProviderInfo struct {
 	Package string
 	Class   string
 }
 
+// BuiltinProviders maps normalized provider names to the Python package and
+// class that implement them, mirroring Python's _BUILTIN_PROVIDERS
+// (langchain/chat_models/base.py). It is reference metadata used for
+// inference and error messages only; it carries no Go constructors (see
+// RegisterProvider in resolve.go for the construction registry).
 var BuiltinProviders = map[string]ProviderInfo{
 	"anthropic":               {Package: "langchain_anthropic", Class: "ChatAnthropic"},
 	"anthropic_bedrock":       {Package: "langchain_aws", Class: "ChatAnthropicBedrock"},
@@ -42,24 +50,37 @@ var BuiltinProviders = map[string]ProviderInfo{
 	"xai":                     {Package: "langchain_xai", Class: "ChatXAI"},
 }
 
+// BuiltinProviderNames returns all supported provider names in sorted order.
 func BuiltinProviderNames() []string {
 	return slices.Sorted(maps.Keys(BuiltinProviders))
 }
 
+// NormalizeProvider canonicalizes a provider name: surrounding whitespace is
+// trimmed, letters are lowercased, and '-' becomes '_' (mirroring Python's
+// provider normalization in _parse_model), so "OpenAI" and "open-ai" read as
+// "open_ai".
 func NormalizeProvider(provider string) string {
 	return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(provider), "-", "_"))
 }
 
+// ProviderInfoFor looks up the Python package/class metadata for a provider,
+// normalizing the name first.
 func ProviderInfoFor(provider string) (ProviderInfo, bool) {
 	info, ok := BuiltinProviders[NormalizeProvider(provider)]
 	return info, ok
 }
 
+// SupportsProvider reports whether a provider is listed in BuiltinProviders
+// (after normalization).
 func SupportsProvider(provider string) bool {
 	_, ok := ProviderInfoFor(provider)
 	return ok
 }
 
+// InferModelProvider guesses the provider from a model name prefix (e.g.
+// "gpt-..." → "openai", "claude..." → "anthropic"), mirroring Python's
+// _attempt_infer_model_provider. It returns "" when no prefix matches;
+// inference is best-effort, so prefer an explicit provider when available.
 func InferModelProvider(modelName string) string {
 	return attemptInferModelProvider(modelName)
 }
@@ -126,23 +147,36 @@ func parseModel(model string, modelProvider string) (string, string, error) {
 	return model, modelProvider, nil
 }
 
+// ChatModelSpec is the parsed result of InitChatModel/ParseModel: a bare
+// model name plus a normalized provider.
 type ChatModelSpec struct {
 	Model    string
 	Provider string
 }
 
+// InitOption configures InitChatModel and ParseModel.
 type InitOption func(*initOptions)
 
 type initOptions struct {
 	modelProvider string
 }
 
+// WithModelProvider sets an explicit provider, equivalent to Python's
+// `model_provider=` kwarg of init_chat_model. When empty (the default), the
+// provider is parsed from a "provider:model" prefix or inferred from the
+// model name.
 func WithModelProvider(provider string) InitOption {
 	return func(opts *initOptions) {
 		opts.modelProvider = provider
 	}
 }
 
+// ParseModel resolves a model identifier to a ChatModelSpec, mirroring
+// Python's _parse_model (langchain/chat_models/base.py). The model may be
+// "provider:model" (the prefix wins over WithModelProvider only when no
+// explicit provider is given) or a bare name with the provider inferred by
+// prefix. It returns an error when the provider cannot be determined or is
+// not listed in BuiltinProviders.
 func ParseModel(model string, opts ...InitOption) (ChatModelSpec, error) {
 	options := initOptions{}
 	for _, opt := range opts {
@@ -159,6 +193,11 @@ func ParseModel(model string, opts ...InitOption) (ChatModelSpec, error) {
 	return ChatModelSpec{Model: parsedModel, Provider: provider}, nil
 }
 
+// InitChatModel mirrors Python's langchain.chat_models.init_chat_model. It
+// validates and parses a model identifier into a ChatModelSpec; unlike the
+// Python function it does NOT construct a model instance — resolve the spec
+// to a Go model via Resolve (resolve.go). Only string models are accepted;
+// Python's configurable_fields workflow is out of scope.
 func InitChatModel(model any, opts ...InitOption) (ChatModelSpec, error) {
 	modelString, ok := model.(string)
 	if !ok {

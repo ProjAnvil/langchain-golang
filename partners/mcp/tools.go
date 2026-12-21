@@ -508,6 +508,7 @@ type ToolError struct {
 	ToolName string
 }
 
+// Error renders the failure as "mcp tool <tool> failed: <server message>".
 func (e *ToolError) Error() string {
 	return fmt.Sprintf("mcp tool %s failed: %s", e.ToolName, e.Message)
 }
