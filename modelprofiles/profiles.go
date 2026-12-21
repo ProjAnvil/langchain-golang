@@ -31,6 +31,10 @@ type Diff struct {
 	AddedProfiles Registry
 }
 
+// IsEmpty reports whether the diff holds no model additions, removals, or
+// field changes, mirroring the is_empty property of Python's ProfileDiff
+// (langchain_model_profiles/_summary.py). AddedProfiles is not considered:
+// a diff of only added profiles is not empty, matching Python.
 func (d Diff) IsEmpty() bool {
 	return len(d.Added) == 0 && len(d.Removed) == 0 && len(d.Changed) == 0
 }

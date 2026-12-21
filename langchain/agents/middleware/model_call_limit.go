@@ -8,11 +8,17 @@ import (
 	"github.com/projanvil/langchain-golang/core/messages"
 )
 
+// State keys counting model calls: across the whole thread (persisted in
+// checkpoints) and within the current run, incremented by AfterModel
+// (Python's thread_model_call_count / run_model_call_count,
+// langchain/agents/middleware/model_call_limit.py).
 const (
 	ThreadModelCallCountKey = "thread_model_call_count"
 	RunModelCallCountKey    = "run_model_call_count"
 )
 
+// ModelCallLimitExceededError is returned when ExitBehavior is "error" and a
+// limit is reached; its fields snapshot the counts and limits that tripped.
 type ModelCallLimitExceededError struct {
 	ThreadCount int
 	RunCount    int
@@ -20,16 +26,24 @@ type ModelCallLimitExceededError struct {
 	RunLimit    *int
 }
 
+// Error renders the counts against the exceeded limits.
 func (e ModelCallLimitExceededError) Error() string {
 	return buildLimitExceededMessage(e.ThreadCount, e.RunCount, e.ThreadLimit, e.RunLimit)
 }
 
+// ModelCallLimitMiddleware stops the agent once model calls exceed a
+// per-thread or per-run cap, mirroring Python's ModelCallLimitMiddleware
+// (langchain/agents/middleware/model_call_limit.py). The zero value is not
+// usable; construct via NewModelCallLimitMiddleware.
 type ModelCallLimitMiddleware struct {
 	ThreadLimit  *int
 	RunLimit     *int
 	ExitBehavior string
 }
 
+// NewModelCallLimitMiddleware requires at least one non-nil limit. When nil,
+// exitBehavior defaults to "end" (jump to graph end with an explanatory AI
+// message); "error" raises ModelCallLimitExceededError instead.
 func NewModelCallLimitMiddleware(threadLimit, runLimit *int, exitBehavior string) (*ModelCallLimitMiddleware, error) {
 	if threadLimit == nil && runLimit == nil {
 		return nil, fmt.Errorf("at least one limit must be specified (thread_limit or run_limit)")
@@ -47,6 +61,8 @@ func NewModelCallLimitMiddleware(threadLimit, runLimit *int, exitBehavior string
 	}, nil
 }
 
+// BeforeModel ends the run (or errors, per ExitBehavior) when either limit
+// has been reached, and is a no-op below the limits.
 func (m *ModelCallLimitMiddleware) BeforeModel(ctx context.Context, state map[string]any) (*Command, error) {
 	threadCount := intFromState(state, ThreadModelCallCountKey)
 	runCount := intFromState(state, RunModelCallCountKey)

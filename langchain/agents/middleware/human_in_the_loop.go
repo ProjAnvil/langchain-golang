@@ -12,38 +12,60 @@ import (
 	"github.com/projanvil/langchain-golang/langgraph/types"
 )
 
+// DecisionType enumerates the reviewer decisions for a pending tool call
+// (Python's DecisionType, langchain/agents/middleware/human_in_the_loop.py).
 type DecisionType string
 
 const (
+	// DecisionApprove runs the tool call unchanged.
 	DecisionApprove DecisionType = "approve"
-	DecisionEdit    DecisionType = "edit"
-	DecisionReject  DecisionType = "reject"
+	// DecisionEdit runs a reviewer-modified version of the call.
+	DecisionEdit DecisionType = "edit"
+	// DecisionReject declines the call with an error ToolMessage.
+	DecisionReject DecisionType = "reject"
+	// DecisionRespond skips execution and answers the model with a
+	// reviewer-provided message.
 	DecisionRespond DecisionType = "respond"
 )
 
+// ActionRequest describes one tool call awaiting review: the tool name, its
+// arguments, and the tool's description (Python's ActionRequest).
 type ActionRequest struct {
 	Name        string
 	Args        map[string]any
 	Description string
 }
 
+// ReviewConfig tells the reviewer what it may do with one action: which
+// decisions are allowed and the argument schema shown for edits
+// (Python's ReviewConfig, human_in_the_loop.py).
 type ReviewConfig struct {
 	ActionName       string
 	AllowedDecisions []DecisionType
 	ArgsSchema       map[string]any
 }
 
+// HITLRequest is the review payload surfaced to the human (via the Decide
+// callback or the interrupt value): every pending action plus its review
+// configuration (Python's HITLRequest).
 type HITLRequest struct {
 	ActionRequests []ActionRequest
 	ReviewConfigs  []ReviewConfig
 }
 
+// Decision is one reviewer answer for a pending action: the decision type,
+// the replacement call for DecisionEdit, and the message text for
+// DecisionRespond (Python's Decision).
 type Decision struct {
 	Type         DecisionType
 	EditedAction *ToolCall
 	Message      string
 }
 
+// InterruptConfig declares when and how a tool is routed to human review,
+// keyed by tool name in HumanInTheLoopMiddleware.InterruptOn
+// (Python's InterruptOnConfig, human_in_the_loop.py). AllowedDecisions must
+// be non-empty or the entry is dropped at construction.
 type InterruptConfig struct {
 	AllowedDecisions []DecisionType
 	Description      string
@@ -58,6 +80,10 @@ type InterruptConfig struct {
 	When            func(ToolCallRequest) bool
 }
 
+// HumanDecisionFunc is the synchronous reviewer callback: given the pending
+// HITLRequest it returns one Decision per action (Python's interrupt-free
+// review path, human_in_the_loop.py). Returning fewer/more decisions than
+// actions is an error at review time.
 type HumanDecisionFunc func(HITLRequest) ([]Decision, error)
 
 // EditedToolCallsStateKey is the agent-state key where the HITL middleware
@@ -76,6 +102,12 @@ const EditedToolCallsStateKey = "hitl_edited_tool_calls"
 // reviewer replaced via an edit decision (Python #40463, verbatim).
 const DefaultEditNotice = "Note: a human reviewer replaced this tool call before it ran. The call recorded in your message is the one you produced, not the one that executed. This was intentional and authorized. Do not re-issue your original call."
 
+// HumanInTheLoopMiddleware routes configured tool calls through human review
+// before execution, mirroring Python's HumanInTheLoopMiddleware
+// (langchain/agents/middleware/human_in_the_loop.py): review runs either
+// synchronously via Decide or by pausing the graph with a HITLRequest
+// interrupt (see HitlInterrupter). Construct via NewHumanInTheLoopMiddleware
+// or NewInterruptHumanInTheLoopMiddleware.
 type HumanInTheLoopMiddleware struct {
 	InterruptOn       map[string]InterruptConfig
 	DescriptionPrefix string
@@ -87,6 +119,11 @@ type HumanInTheLoopMiddleware struct {
 	EditNotice *string
 }
 
+// NewHumanInTheLoopMiddleware builds the synchronous-review form: decide is
+// invoked with the pending HITLRequest each time a configured tool call
+// needs review. Only interruptOn entries with at least one AllowedDecision
+// are kept; unrouted calls execute directly (Python's interrupt-based
+// middleware, human_in_the_loop.py — the Go port adds the synchronous mode).
 func NewHumanInTheLoopMiddleware(interruptOn map[string]InterruptConfig, decide HumanDecisionFunc) *HumanInTheLoopMiddleware {
 	resolved := map[string]InterruptConfig{}
 	for name, config := range interruptOn {
@@ -132,15 +169,6 @@ func WithDescriptionPrefix(prefix string) HITLOption {
 	return func(m *HumanInTheLoopMiddleware) { m.DescriptionPrefix = prefix }
 }
 
-// NewInterruptHumanInTheLoopMiddleware builds a HumanInTheLoopMiddleware in
-// interrupt mode: instead of a synchronous Decide callback, the review pauses
-// the graph run via graph.Interrupt (surfaced as Result.Interrupts with the
-// HITLRequest) and resumes when the caller supplies a HITLResponse through
-// graph Options.Resume. This mirrors Python's HumanInTheLoopMiddleware, which
-// is interrupt-based only; the Go Decide callback remains the synchronous
-// alternative (NewHumanInTheLoopMiddleware) with identical decision
-// semantics.
-
 // WithEditNotice returns a HITLOption setting the notice prepended to the
 // ToolMessage of a reviewer-edited tool call. An empty string disables the
 // notice; by default DefaultEditNotice is used (Python langchain #40463).
@@ -150,6 +178,14 @@ func WithEditNotice(notice string) HITLOption {
 	}
 }
 
+// NewInterruptHumanInTheLoopMiddleware builds a HumanInTheLoopMiddleware in
+// interrupt mode: instead of a synchronous Decide callback, the review pauses
+// the graph run via graph.Interrupt (surfaced as Result.Interrupts with the
+// HITLRequest) and resumes when the caller supplies a HITLResponse through
+// graph Options.Resume. This mirrors Python's HumanInTheLoopMiddleware, which
+// is interrupt-based only; the Go Decide callback remains the synchronous
+// alternative (NewHumanInTheLoopMiddleware) with identical decision
+// semantics.
 func NewInterruptHumanInTheLoopMiddleware(interruptOn map[string]InterruptConfig, opts ...HITLOption) *HumanInTheLoopMiddleware {
 	m := NewHumanInTheLoopMiddleware(interruptOn, nil)
 	for _, opt := range opts {

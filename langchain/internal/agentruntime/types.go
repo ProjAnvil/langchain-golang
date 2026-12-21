@@ -13,7 +13,19 @@ const (
 	ParentGraph = types.ParentGraph
 )
 
+// Send aliases types.Send: a directional dispatch invoking a node with
+// per-invocation input (Python's langgraph.types.Send).
 type Send = types.Send
+
+// Command aliases types.Command: a state update and/or routing decision
+// returned by a node or tool (Python's langgraph.types.Command).
 type Command = types.Command
+
+// Interrupt aliases types.Interrupt: one pause in graph execution surfaced to
+// the caller (Python's langgraph.types.Interrupt).
 type Interrupt = types.Interrupt
+
+// GraphInterrupt aliases types.GraphInterrupt: the sentinel error a node's
+// execution stops with on an unresolved Interrupt (Python's GraphInterrupt
+// GraphBubbleUp exception).
 type GraphInterrupt = types.GraphInterrupt

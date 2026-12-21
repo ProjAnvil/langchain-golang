@@ -16,12 +16,22 @@ import (
 	"github.com/projanvil/langchain-golang/core/tools"
 )
 
+// ShellToolName is the default name of the shell tool the middleware binds
+// (Python's default tool name, langchain/agents/middleware/shell_tool.py).
 const ShellToolName = "shell"
 
+// ShellTempPrefix names auto-created temp workspace directories when no
+// WorkspaceRoot is configured (Python's tempfile prefix).
 const ShellTempPrefix = "langchain-shell-"
 
+// DefaultShellToolDescription is the description bound to the shell tool
+// (Python's default tool description).
 const DefaultShellToolDescription = "Execute a shell command inside a controlled session. Outputs may be truncated when they become very large, and long running commands will be terminated once their configured timeout elapses."
 
+// ShellExecutionPolicy bounds how shell commands run: per-command,
+// startup-session, and termination timeouts plus output truncation limits.
+// The zero value is not usable; construct via DefaultShellExecutionPolicy and
+// adjust fields (Python's ShellExecutionPolicy, shell_tool.py).
 type ShellExecutionPolicy struct {
 	CommandTimeout     time.Duration
 	StartupTimeout     time.Duration
@@ -30,6 +40,9 @@ type ShellExecutionPolicy struct {
 	MaxOutputBytes     int
 }
 
+// DefaultShellExecutionPolicy returns Python's defaults: 30s command and
+// startup timeouts, 10s termination timeout, and 100-line output truncation
+// (no byte cap).
 func DefaultShellExecutionPolicy() ShellExecutionPolicy {
 	return ShellExecutionPolicy{
 		CommandTimeout:     30 * time.Second,
@@ -39,6 +52,8 @@ func DefaultShellExecutionPolicy() ShellExecutionPolicy {
 	}
 }
 
+// Validate rejects negative timeouts, a non-positive line cap, and a negative
+// byte cap; NewShellToolMiddleware runs it on the configured policy.
 func (p ShellExecutionPolicy) Validate() error {
 	if p.CommandTimeout < 0 || p.StartupTimeout < 0 || p.TerminationTimeout < 0 {
 		return fmt.Errorf("shell timeouts must be non-negative")
@@ -52,6 +67,10 @@ func (p ShellExecutionPolicy) Validate() error {
 	return nil
 }
 
+// CommandExecutionResult is one shell command's outcome: combined
+// stdout+stderr output (after redaction and truncation), the process exit
+// code, timeout/truncation flags, and the untruncated totals
+// (Python's CommandResult, shell_tool.py).
 type CommandExecutionResult struct {
 	Output           string
 	ExitCode         int
@@ -62,8 +81,15 @@ type CommandExecutionResult struct {
 	TotalBytes       int
 }
 
+// ShellSessionResourcesKey is the agent-state key holding the
+// *ShellSessionResources lifecycle record between BeforeAgent and AfterAgent
+// (Python's ShellToolState.shell_session_resources, shell_tool.py:107).
 const ShellSessionResourcesKey = "shell_session_resources"
 
+// ShellSessionResources tracks one shell session's lifecycle: its workspace
+// root, whether the middleware created (and therefore removes) that
+// workspace, and whether startup/shutdown commands ran
+// (Python's ShellSessionResources).
 type ShellSessionResources struct {
 	WorkspaceRoot string
 	OwnsWorkspace bool
@@ -72,6 +98,12 @@ type ShellSessionResources struct {
 	Closed        bool
 }
 
+// ShellToolMiddleware gives the agent a sandboxed shell tool, mirroring
+// Python's ShellToolMiddleware (langchain/agents/middleware/shell_tool.py):
+// commands run inside a workspace directory with configurable timeouts,
+// output truncation, redaction rules, and an execution policy (host/docker/
+// codex). One command runs per invocation unless Persistent is set.
+// Construct via NewShellToolMiddleware.
 type ShellToolMiddleware struct {
 	WorkspaceRoot    string
 	StartupCommands  []string
@@ -95,6 +127,11 @@ type ShellToolMiddleware struct {
 	session   *ShellSession
 }
 
+// NewShellToolMiddleware builds the middleware and its shell tool. Defaults
+// mirror Python: DefaultShellExecutionPolicy, /bin/sh -c, the "shell" tool
+// name, and a HostExecutionPolicy; an empty workspaceRoot creates (and later
+// removes) a temp directory under ShellTempPrefix. Startup commands, policy
+// values, and policy validation errors fail construction.
 func NewShellToolMiddleware(workspaceRoot string, opts ...ShellToolOption) (*ShellToolMiddleware, error) {
 	policy := DefaultShellExecutionPolicy()
 	m := &ShellToolMiddleware{
@@ -181,20 +218,27 @@ func (m *ShellToolMiddleware) ProvidedTools() []tools.Tool {
 	return m.Tools
 }
 
+// ShellToolOption customizes the middleware built by NewShellToolMiddleware.
 type ShellToolOption func(*ShellToolMiddleware)
 
+// WithShellExecutionPolicy replaces the timeout/truncation policy (validated
+// at construction).
 func WithShellExecutionPolicy(policy ShellExecutionPolicy) ShellToolOption {
 	return func(m *ShellToolMiddleware) {
 		m.Policy = policy
 	}
 }
 
+// WithShellRedactionRules sets rules applied to every command's output before
+// it is returned to the model.
 func WithShellRedactionRules(rules ...ResolvedRedactionRule) ShellToolOption {
 	return func(m *ShellToolMiddleware) {
 		m.RedactionRules = append([]ResolvedRedactionRule(nil), rules...)
 	}
 }
 
+// WithShellEnv sets extra environment variables for the shell subprocess
+// (copied; combined with the inherited environment).
 func WithShellEnv(env map[string]string) ShellToolOption {
 	return func(m *ShellToolMiddleware) {
 		m.Env = map[string]string{}
@@ -202,18 +246,24 @@ func WithShellEnv(env map[string]string) ShellToolOption {
 	}
 }
 
+// WithShellCommand replaces the shell invocation argv (default
+// /bin/sh -c); the command string is appended as the final argument.
 func WithShellCommand(command ...string) ShellToolOption {
 	return func(m *ShellToolMiddleware) {
 		m.ShellCommand = append([]string(nil), command...)
 	}
 }
 
+// WithShellStartupCommands sets commands run once when the session is
+// created (BeforeAgent or first use); any failure aborts session setup.
 func WithShellStartupCommands(commands ...string) ShellToolOption {
 	return func(m *ShellToolMiddleware) {
 		m.StartupCommands = append([]string(nil), commands...)
 	}
 }
 
+// WithShellShutdownCommands sets commands run once at AfterAgent before the
+// workspace is torn down; failures are ignored.
 func WithShellShutdownCommands(commands ...string) ShellToolOption {
 	return func(m *ShellToolMiddleware) {
 		m.ShutdownCommands = append([]string(nil), commands...)
@@ -235,6 +285,8 @@ func WithShellExecutionPolicyRunner(policy ExecutionPolicy) ShellToolOption {
 	}
 }
 
+// BeforeAgent creates the session (running startup commands) and stores its
+// resources in state at session start.
 func (m *ShellToolMiddleware) BeforeAgent(ctx context.Context, state map[string]any) (map[string]any, error) {
 	resources, err := m.GetOrCreateResources(ctx, state)
 	if err != nil {
@@ -243,6 +295,9 @@ func (m *ShellToolMiddleware) BeforeAgent(ctx context.Context, state map[string]
 	return map[string]any{ShellSessionResourcesKey: resources}, nil
 }
 
+// AfterAgent runs shutdown commands, stops any persistent session, and
+// removes the workspace when the middleware owns it, marking the stored
+// resources closed.
 func (m *ShellToolMiddleware) AfterAgent(ctx context.Context, state map[string]any) error {
 	resources, ok := shellResourcesFromState(state)
 	if !ok || resources.Closed {
@@ -262,6 +317,8 @@ func (m *ShellToolMiddleware) AfterAgent(ctx context.Context, state map[string]a
 	return nil
 }
 
+// GetOrCreateResources returns the open session resources recorded in state,
+// creating them (and running startup commands) when absent or closed.
 func (m *ShellToolMiddleware) GetOrCreateResources(ctx context.Context, state map[string]any) (*ShellSessionResources, error) {
 	if resources, ok := shellResourcesFromState(state); ok && !resources.Closed {
 		return resources, nil
@@ -286,6 +343,9 @@ func (m *ShellToolMiddleware) GetOrCreateResources(ctx context.Context, state ma
 	return resources, nil
 }
 
+// RunWithState executes command within the session tracked by state
+// (re-running startup commands when restart is set), so lifecycle-aware
+// callers share the BeforeAgent/AfterAgent session.
 func (m *ShellToolMiddleware) RunWithState(ctx context.Context, state map[string]any, command string, restart bool) (CommandExecutionResult, error) {
 	resources, err := m.GetOrCreateResources(ctx, state)
 	if err != nil {
@@ -308,6 +368,8 @@ func (m *ShellToolMiddleware) RunWithState(ctx context.Context, state map[string
 	return m.run(ctx, resources.WorkspaceRoot, command, false)
 }
 
+// Run executes one shell command in the middleware's workspace root,
+// bypassing session-state tracking; restart alone re-runs startup commands.
 func (m *ShellToolMiddleware) Run(ctx context.Context, command string, restart bool) (CommandExecutionResult, error) {
 	return m.run(ctx, m.WorkspaceRoot, command, restart)
 }

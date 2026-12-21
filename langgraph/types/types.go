@@ -109,6 +109,7 @@ type GraphInterrupt struct {
 	Interrupt Interrupt
 }
 
+// Error implements the error interface, reporting the interrupt value and ID.
 func (e *GraphInterrupt) Error() string {
 	return fmt.Sprintf("types: interrupted with value %v (id=%s)", e.Interrupt.Value, e.Interrupt.ID)
 }
@@ -157,6 +158,7 @@ type GraphRecursionError struct {
 	Node string
 }
 
+// Error implements the error interface, reporting the tripped limit.
 func (e *GraphRecursionError) Error() string {
 	return fmt.Sprintf("graph: recursion limit (%d) exceeded", e.Limit)
 }
@@ -173,6 +175,7 @@ type GraphDrainedError struct {
 	Reason string
 }
 
+// Error implements the error interface, reporting the drain reason.
 func (e *GraphDrainedError) Error() string {
 	return fmt.Sprintf("graph drained: %s", e.Reason)
 }

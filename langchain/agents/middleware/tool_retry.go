@@ -11,8 +11,16 @@ import (
 	agenttools "github.com/projanvil/langchain-golang/langchain/tools"
 )
 
+// ToolHandler invokes the next WrapToolCall layer (ultimately the tool) for
+// request and returns the ToolMessage result; tool middleware call it to
+// delegate down the chain.
 type ToolHandler func(context.Context, ToolCallRequest) (messages.Message, error)
 
+// ToolRetryMiddleware retries failed tool calls with exponential backoff,
+// mirroring Python's ToolRetryMiddleware (langchain/agents/middleware/tool_retry.py).
+// Errors RetryOn rejects propagate immediately (never masked by OnFailure);
+// exhausted retries either raise or surface as an error ToolMessage. The zero
+// value is not usable; construct via NewToolRetryMiddleware.
 type ToolRetryMiddleware struct {
 	MaxRetries    int
 	ToolFilter    map[string]bool
@@ -26,8 +34,15 @@ type ToolRetryMiddleware struct {
 	Sleep         func(time.Duration)
 }
 
+// ToolRetryOption customizes the middleware built by NewToolRetryMiddleware.
 type ToolRetryOption func(*ToolRetryMiddleware)
 
+// NewToolRetryMiddleware builds the middleware with Python's defaults: 2
+// retries on all tools, DefaultRetryOn classification, on_failure
+// "return_message", 1s initial delay doubling to a 60s cap with jitter.
+// on_failure accepts "return_message"/"continue" (failure becomes an error
+// ToolMessage, rendered by Formatter when set) or "raise"/"error" (the error
+// propagates).
 func NewToolRetryMiddleware(opts ...ToolRetryOption) (*ToolRetryMiddleware, error) {
 	m := &ToolRetryMiddleware{
 		MaxRetries:    2,
@@ -65,12 +80,16 @@ func NewToolRetryMiddleware(opts ...ToolRetryOption) (*ToolRetryMiddleware, erro
 	return m, nil
 }
 
+// WithToolRetryMaxRetries sets how many times a failed tool call is retried
+// after the initial attempt (0 disables retries).
 func WithToolRetryMaxRetries(maxRetries int) ToolRetryOption {
 	return func(m *ToolRetryMiddleware) {
 		m.MaxRetries = maxRetries
 	}
 }
 
+// WithToolRetryTools restricts retries to the named tools; without it every
+// tool is retryable (Python's tools=None).
 func WithToolRetryTools(names ...string) ToolRetryOption {
 	return func(m *ToolRetryMiddleware) {
 		if m.ToolFilter == nil {
@@ -98,24 +117,33 @@ func WithToolRetryToolInstances(instances ...tools.Tool) ToolRetryOption {
 	}
 }
 
+// WithToolRetryOn replaces the error classifier; nil restores DefaultRetryOn.
 func WithToolRetryOn(predicate RetryPredicate) ToolRetryOption {
 	return func(m *ToolRetryMiddleware) {
 		m.RetryOn = predicate
 	}
 }
 
+// WithToolRetryOnFailure sets what happens when retries are exhausted:
+// "return_message"/"continue" returns an error ToolMessage describing the
+// failure, "raise"/"error" returns the error to the caller.
 func WithToolRetryOnFailure(onFailure string) ToolRetryOption {
 	return func(m *ToolRetryMiddleware) {
 		m.OnFailure = onFailure
 	}
 }
 
+// WithToolRetryFailureFormatter overrides the failure message text used by
+// the "continue" on_failure mode.
 func WithToolRetryFailureFormatter(formatter FailureFormatter) ToolRetryOption {
 	return func(m *ToolRetryMiddleware) {
 		m.Formatter = formatter
 	}
 }
 
+// WithToolRetryBackoff tunes the exponential backoff: the first wait, its
+// ceiling, the growth factor (0 keeps every wait at initialDelay), and
+// whether a +/-25% jitter is applied.
 func WithToolRetryBackoff(initialDelay, maxDelay time.Duration, backoffFactor float64, jitter bool) ToolRetryOption {
 	return func(m *ToolRetryMiddleware) {
 		m.InitialDelay = initialDelay
@@ -125,12 +153,16 @@ func WithToolRetryBackoff(initialDelay, maxDelay time.Duration, backoffFactor fl
 	}
 }
 
+// WithToolRetrySleep replaces the delay function, mainly for tests.
 func WithToolRetrySleep(sleep func(time.Duration)) ToolRetryOption {
 	return func(m *ToolRetryMiddleware) {
 		m.Sleep = sleep
 	}
 }
 
+// WrapToolCall invokes the handler for tools the middleware covers, retrying
+// per the middleware's policy until success, a rejected error, or exhausted
+// attempts.
 func (m *ToolRetryMiddleware) WrapToolCall(ctx context.Context, request ToolCallRequest, handler ToolHandler) (messages.Message, error) {
 	toolName := request.ToolCall.Name
 	if request.Tool != nil {

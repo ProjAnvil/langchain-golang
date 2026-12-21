@@ -106,6 +106,8 @@ type UnknownProviderError struct {
 	Provider string
 }
 
+// Error renders the provider as passed in alongside its normalized form,
+// with a hint to register a factory.
 func (e *UnknownProviderError) Error() string {
 	if e == nil {
 		return "chatmodels: unknown provider"

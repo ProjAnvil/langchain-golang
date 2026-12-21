@@ -19,14 +19,25 @@ import (
 	"github.com/projanvil/langchain-golang/core/tools"
 )
 
+// GrepOutputMode selects the grep_search tool's result format
+// (Python's output_mode in file_search.py).
 type GrepOutputMode string
 
 const (
+	// GrepFilesWithMatches lists only the matching file paths (the default).
 	GrepFilesWithMatches GrepOutputMode = "files_with_matches"
-	GrepContent          GrepOutputMode = "content"
-	GrepCount            GrepOutputMode = "count"
+	// GrepContent lists every matching line as path:line:content.
+	GrepContent GrepOutputMode = "content"
+	// GrepCount lists per-file match counts as path:count.
+	GrepCount GrepOutputMode = "count"
 )
 
+// FilesystemFileSearchMiddleware exposes glob_search/grep_search tools over a
+// root-confined virtual filesystem, mirroring Python's
+// FilesystemFileSearchMiddleware (langchain/agents/middleware/file_search.py).
+// Search paths are absolute virtual paths ("/"-prefixed) mapped under
+// RootPath, with traversal and symlink escapes rejected. Construct via
+// NewFilesystemFileSearchMiddleware.
 type FilesystemFileSearchMiddleware struct {
 	RootPath         string
 	MaxFileSizeBytes int64
@@ -47,6 +58,10 @@ func (m *FilesystemFileSearchMiddleware) ProvidedTools() []tools.Tool {
 	return m.Tools
 }
 
+// NewFilesystemFileSearchMiddleware builds the middleware rooted at
+// rootPath (resolved to an absolute, symlink-evaluated path) with files
+// larger than maxFileSizeMB skipped by grep; a non-positive size defaults to
+// 10MB, and ripgrep is enabled by default.
 func NewFilesystemFileSearchMiddleware(rootPath string, maxFileSizeMB int) (*FilesystemFileSearchMiddleware, error) {
 	if maxFileSizeMB <= 0 {
 		maxFileSizeMB = 10
@@ -113,6 +128,9 @@ func NewFilesystemFileSearchMiddleware(rootPath string, maxFileSizeMB int) (*Fil
 	return m, nil
 }
 
+// GlobSearch returns newline-separated virtual paths of files under path
+// matching the glob pattern, newest-modified first; "No files found" covers
+// every error/empty case.
 func (m *FilesystemFileSearchMiddleware) GlobSearch(pattern string, path string) string {
 	base, err := m.validateAndResolvePath(path)
 	if err != nil {
@@ -181,6 +199,9 @@ func (m *FilesystemFileSearchMiddleware) GlobSearch(pattern string, path string)
 	return strings.Join(out, "\n")
 }
 
+// GrepSearch regex-searches file contents under path (optionally filtered by
+// the include glob) and renders results per outputMode; errors surface as
+// descriptive text ("Invalid regex pattern: ...", "No matches found").
 func (m *FilesystemFileSearchMiddleware) GrepSearch(pattern string, path string, include string, outputMode GrepOutputMode) string {
 	regex, err := regexp.Compile(pattern)
 	if err != nil {

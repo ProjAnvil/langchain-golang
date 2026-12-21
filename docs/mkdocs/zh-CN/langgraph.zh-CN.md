@@ -711,3 +711,24 @@ langgraph v1.0 起已在上游被 `langchain.agents.create_agent` 取代，因�
 `*agents.Agent`。新代码请直接使用 [`agents.CreateAgent`](../agents.md)；只在
 需要 `CreateAgent` 未暴露的图级控制时，才用 `prebuilt.ToolNode` 手工搭建
 循环。
+
+## 类型化 StateGraph（`graph.TypedNode` / `graph.CompileTyped`）
+
+Python 的 `StateGraph` 是泛型（`Generic[StateT, ContextT, InputT, OutputT]`），类型参数是动态 dict/channel 运行时之上的静态层，pydantic 的 `_coerce_state` 在节点边界做可选转换。Go 侧为同一设计的对应物：动态内核之上的泛型门面。
+
+- `graph.TypedNode[S]`：节点收发 S；返回值写入**全部**声明字段（对应 Python `_state_items` 的模型返回语义，零值覆盖——reducer 下应返回增量，与 Python `operator.add` 的双重追加行为一致）
+- `graph.TypedNodeWith[S, U]`：per-node `input_schema` 语义，节点只见/只更新 U 的字段
+- `graph.CompileTyped[S, In, Out]`：类型化 invoke 边界；`InvokeDetailed` 同时返回类型化解码与动态 `Result`（interrupt 载荷、`Command.update`、checkpoint 值保持动态，与 Python 一致）
+- 可观测性：`cg.State` / `cg.StateHistory` 把快照解码为 S；`cg.StreamValues` 逐 values chunk 解码
+- 编解码基于反射（json tag 对应 channel 键；未知键忽略、缺失键零值——pydantic 默认宽容姿态），转换失败会点名 state 键；可用自定义 `graph.Codec` 收紧校验
+- 可测试性：类型化节点是普通 struct 函数，可脱离图直接单测；`graph.DecodeState[S]` 可在测试里解码任意动态快照
+
+
+### 更新语义与 partial update
+
+`TypedNode` 返回值写入**全部**声明字段（Python 模型返回行为）：新构造的字面量会把未设字段写零值（清空 LastValue channel）；返回解码后改过的 state 则重写全部现值（reducer 下双重追加——应返回增量）。Python 主流的"只返回改动键的 dict"有两种类型化拼法：
+
+- `TypedUpdate[S, U]`：nil 指针字段跳过写入，非 nil 解引用写入（含写零值）——partial-dict 对应物
+- `TypedNodeWith[S, U]`：per-node 子集 schema，节点只见/只写 U 的字段（全量，含零值）
+
+两者都做 U ⊆ S 校验——json tag 拼错会在节点上点名报错（Go 内核对未知键自动建 channel，Python 是警告后丢弃，校验拦住会静默持久化的孤儿键）。动态的每调用键集没有类型化拼法，用动态 `NodeFunc` 层。

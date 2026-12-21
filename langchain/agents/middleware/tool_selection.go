@@ -15,8 +15,16 @@ import (
 	"github.com/projanvil/langchain-golang/core/tools"
 )
 
+// DefaultToolSelectionSystemPrompt is the instruction sent to the selection
+// model when WithToolSelectorSystemPrompt is not used (Python's default
+// system prompt in tool_selection.py).
 const DefaultToolSelectionSystemPrompt = "Your goal is to select the most relevant tools for answering the user's query."
 
+// ToolSelectionRequest is the input handed to the tool selection step: the
+// tools eligible for selection (AlwaysInclude entries already removed), the
+// system instruction, the latest user message to select against, the model to
+// resolve, and the names a selection may legally return
+// (Python's ToolSelectionRequest, tool_selection.py).
 type ToolSelectionRequest struct {
 	AvailableTools  []tools.Tool
 	SystemMessage   string
@@ -53,8 +61,13 @@ type LLMToolSelectorMiddleware struct {
 	Select        ToolSelectionFunc
 }
 
+// LLMToolSelectorOption customizes the middleware built by
+// NewLLMToolSelectorMiddleware.
 type LLMToolSelectorOption func(*LLMToolSelectorMiddleware)
 
+// NewLLMToolSelectorMiddleware builds the middleware with the default system
+// prompt; without further options it selects using the request's model and
+// errors when none resolves to a language.ChatModel.
 func NewLLMToolSelectorMiddleware(opts ...LLMToolSelectorOption) *LLMToolSelectorMiddleware {
 	m := &LLMToolSelectorMiddleware{
 		SystemPrompt: DefaultToolSelectionSystemPrompt,
@@ -65,36 +78,51 @@ func NewLLMToolSelectorMiddleware(opts ...LLMToolSelectorOption) *LLMToolSelecto
 	return m
 }
 
+// WithToolSelectorModel sets the model used for selection, overriding the
+// agent's request model when it satisfies language.ChatModel (Python's model
+// option; a "provider:model" string must be resolved by the caller).
 func WithToolSelectorModel(model any) LLMToolSelectorOption {
 	return func(m *LLMToolSelectorMiddleware) {
 		m.Model = model
 	}
 }
 
+// WithToolSelectorSystemPrompt replaces the instruction sent to the
+// selection model.
 func WithToolSelectorSystemPrompt(prompt string) LLMToolSelectorOption {
 	return func(m *LLMToolSelectorMiddleware) {
 		m.SystemPrompt = prompt
 	}
 }
 
+// WithToolSelectorMaxTools caps how many tools survive selection; the cap is
+// announced in the selection prompt and enforced on the response.
 func WithToolSelectorMaxTools(maxTools int) LLMToolSelectorOption {
 	return func(m *LLMToolSelectorMiddleware) {
 		m.MaxTools = &maxTools
 	}
 }
 
+// WithToolSelectorAlwaysInclude names tools that skip selection and stay
+// bound every turn; each name must exist in the request's tools.
 func WithToolSelectorAlwaysInclude(names ...string) LLMToolSelectorOption {
 	return func(m *LLMToolSelectorMiddleware) {
 		m.AlwaysInclude = append([]string(nil), names...)
 	}
 }
 
+// WithToolSelectorFunc installs the ToolSelectionFunc callback used as the
+// fallback when the resolved model does not satisfy language.ChatModel
+// (Python's select_tools callable).
 func WithToolSelectorFunc(selectFunc ToolSelectionFunc) LLMToolSelectorOption {
 	return func(m *LLMToolSelectorMiddleware) {
 		m.Select = selectFunc
 	}
 }
 
+// WrapModelCall narrows the request's tools to the selected set (plus
+// AlwaysInclude and non-tool entries) before delegating; requests without
+// eligible tools pass through unmodified.
 func (m *LLMToolSelectorMiddleware) WrapModelCall(ctx context.Context, request ModelRequest, handler ModelHandler) (ModelResponse, error) {
 	selectionRequest, err := m.prepareSelectionRequest(request)
 	if err != nil {

@@ -13,6 +13,9 @@ import (
 	"github.com/projanvil/langchain-golang/modelprofiles"
 )
 
+// DefaultSummaryPrompt is the prompt template used when SummarizationMiddleware.SummaryPrompt
+// is unset; "{messages}" is replaced with the buffer being summarized
+// (Python's default summary_prompt, langchain/agents/middleware/summarization.py).
 const DefaultSummaryPrompt = `<role>
 Context Extraction Assistant
 </role>
@@ -78,6 +81,11 @@ type ModelProfileProvider interface {
 // the call with a context token instead of a nostream tag).
 type SummarizerFunc func(ctx context.Context, prompt string, messagesToSummarize []messages.Message) (string, error)
 
+// SummarizationMiddleware compacts the conversation when a size trigger
+// fires: older messages are replaced by a summary HumanMessage and the
+// configured trailing context is kept, mirroring Python's
+// SummarizationMiddleware (langchain/agents/middleware/summarization.py).
+// Construct via NewSummarizationMiddleware.
 type SummarizationMiddleware struct {
 	Trigger       []TriggerClause
 	Keep          KeepPolicy
@@ -98,6 +106,9 @@ type SummarizationMiddleware struct {
 	TrimTokensToSummarize int
 }
 
+// NewSummarizationMiddleware builds the middleware around a required
+// SummarizerFunc with Python's defaults: trigger at 50 messages, keep 20, the
+// default summary prompt, and a 4000-token pre-trim budget.
 func NewSummarizationMiddleware(summarize SummarizerFunc) *SummarizationMiddleware {
 	return &SummarizationMiddleware{
 		Trigger:               []TriggerClause{{Messages: 50}},
@@ -108,6 +119,9 @@ func NewSummarizationMiddleware(summarize SummarizerFunc) *SummarizationMiddlewa
 	}
 }
 
+// BeforeModel summarizes the conversation when a trigger clause matches,
+// replacing the pre-keep prefix with a summary HumanMessage; a summary call
+// that overflows the model's context retries once with a truncated history.
 func (m *SummarizationMiddleware) BeforeModel(ctx context.Context, state map[string]any) (map[string]any, error) {
 	msgs, ok := messagesFromState(state)
 	if !ok || len(msgs) == 0 {

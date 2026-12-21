@@ -226,10 +226,14 @@ func NewTextContentTemplate(name string, templateText string) (TextContentTempla
 	return TextContentTemplate{Prompt: prompt}, nil
 }
 
+// InputVariables returns the prompt's input variables.
 func (t TextContentTemplate) InputVariables() []string {
 	return t.Prompt.InputVariables()
 }
 
+// FormatContentBlock renders the template into a text content block. An empty
+// rendered text yields no block (ok=false), so blank parts are dropped from
+// the finished message.
 func (t TextContentTemplate) FormatContentBlock(values map[string]any) (messages.ContentBlock, bool, error) {
 	text, err := t.Prompt.Format(values)
 	if err != nil {
@@ -268,6 +272,9 @@ func NewImagePromptTemplate(template map[string]any) (ImagePromptTemplate, error
 	return ImagePromptTemplate{Template: cloneMapAny(template)}, nil
 }
 
+// InputVariables returns the sorted, de-duplicated variables referenced by
+// the template's string values (Python derives ImagePromptTemplate
+// input_variables from the template the same way).
 func (t ImagePromptTemplate) InputVariables() []string {
 	seen := map[string]bool{}
 	for _, value := range t.Template {
@@ -305,6 +312,9 @@ func (t ImagePromptTemplate) Format(values map[string]any) (map[string]any, erro
 	return out, nil
 }
 
+// FormatContentBlock renders the template into an "image_url" content block
+// shaped as {"image_url": payload}, mirroring Python's ImagePromptTemplate
+// format output.
 func (t ImagePromptTemplate) FormatContentBlock(values map[string]any) (messages.ContentBlock, bool, error) {
 	payload, err := t.Format(values)
 	if err != nil {
@@ -323,12 +333,16 @@ func NewDictContentTemplate(template map[string]any) DictContentTemplate {
 	return DictContentTemplate{Prompt: NewDictPromptTemplate(template)}
 }
 
+// InputVariables returns the sorted variables referenced anywhere in the
+// nested template dictionary.
 func (t DictContentTemplate) InputVariables() []string {
 	seen := map[string]bool{}
 	collectTemplateVariables(t.Prompt.Template, seen)
 	return slices.Sorted(maps.Keys(seen))
 }
 
+// FormatContentBlock renders the template dictionary and parses the result
+// into a typed content block.
 func (t DictContentTemplate) FormatContentBlock(values map[string]any) (messages.ContentBlock, bool, error) {
 	rendered, err := t.Prompt.Format(values)
 	if err != nil {
@@ -352,6 +366,9 @@ func NewRichChatMessageTemplate(role messages.Role, parts ...MessageContentPartT
 	}
 }
 
+// Format renders every part into content blocks and assembles them into one
+// message with the template's role. Parts that render no block (ok=false,
+// e.g. empty text) are skipped.
 func (t RichChatMessageTemplate) Format(values map[string]any) (messages.Message, error) {
 	blocks := make([]messages.ContentBlock, 0, len(t.Parts))
 	for _, part := range t.Parts {
@@ -366,6 +383,8 @@ func (t RichChatMessageTemplate) Format(values map[string]any) (messages.Message
 	return messages.Message{Role: t.Role, ContentBlocks: blocks}, nil
 }
 
+// FormatMessages renders the message and returns it as a single-message
+// slice, satisfying ChatPromptPart.
 func (t RichChatMessageTemplate) FormatMessages(values map[string]any) ([]messages.Message, error) {
 	message, err := t.Format(values)
 	if err != nil {

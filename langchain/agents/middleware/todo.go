@@ -10,31 +10,49 @@ import (
 	"github.com/projanvil/langchain-golang/langgraph/types"
 )
 
+// TodoStatus is the lifecycle state of one todo item
+// (Python's TodoStatus, langchain/agents/middleware/todo.py).
 type TodoStatus string
 
 const (
-	TodoPending    TodoStatus = "pending"
+	// TodoPending marks work not yet started.
+	TodoPending TodoStatus = "pending"
+	// TodoInProgress marks the item currently being worked on.
 	TodoInProgress TodoStatus = "in_progress"
-	TodoCompleted  TodoStatus = "completed"
+	// TodoCompleted marks finished work.
+	TodoCompleted TodoStatus = "completed"
 )
 
+// Todo is one planning-state entry: what to do and where it stands
+// (Python's Todo, todo.py).
 type Todo struct {
 	Content string     `json:"content"`
 	Status  TodoStatus `json:"status"`
 }
 
+// WriteTodosToolName is the planning tool's name (Python's WRITE_TODOS_TOOL_NAME).
 const WriteTodosToolName = "write_todos"
 
+// WriteTodosSystemPrompt is appended to the agent's system prompt by
+// TodoListMiddleware (Python's WRITE_TODOS_SYSTEM_PROMPT, todo.py).
 const WriteTodosSystemPrompt = "## `write_todos`\n\nYou have access to the `write_todos` tool to help you manage and plan complex objectives.\nUse this tool for complex objectives to ensure that you are tracking each necessary step."
 
+// WriteTodosToolDescription is the write_todos tool's model-facing description
+// (Python's WRITE_TODOS_TOOL_DESCRIPTION).
 const WriteTodosToolDescription = "Use this tool to create and manage a structured task list for your current work session. This helps you track progress and organize complex tasks."
 
+// TodoListMiddleware gives the agent a write_todos planning tool backed by a
+// "todos" state key, mirroring Python's TodoListMiddleware (todo.py). The
+// zero value is not usable; construct via NewTodoListMiddleware and adjust
+// SystemPrompt/ToolDescription if needed.
 type TodoListMiddleware struct {
 	SystemPrompt    string
 	ToolDescription string
 	Tools           []tools.Tool
 }
 
+// NewTodoListMiddleware builds the middleware with Python's default system
+// prompt and tool description, plus its write_todos tool.
 func NewTodoListMiddleware() (*TodoListMiddleware, error) {
 	m := &TodoListMiddleware{
 		SystemPrompt:    WriteTodosSystemPrompt,
@@ -118,6 +136,8 @@ func todosFromInput(raw any) []Todo {
 	return out
 }
 
+// WrapModelCall appends the middleware's system prompt (defaulting to
+// WriteTodosSystemPrompt) to the request's system message.
 func (m *TodoListMiddleware) WrapModelCall(ctx context.Context, request ModelRequest, handler ModelHandler) (ModelResponse, error) {
 	systemPrompt := m.SystemPrompt
 	if systemPrompt == "" {
@@ -139,6 +159,9 @@ func (m *TodoListMiddleware) WrapModelCall(ctx context.Context, request ModelReq
 	return handler(ctx, next)
 }
 
+// AfterModel blocks parallel write_todos calls: when the latest AI message
+// contains more than one, every call is answered with an error ToolMessage
+// telling the model to call the tool once per invocation.
 func (m *TodoListMiddleware) AfterModel(ctx context.Context, state map[string]any) (map[string]any, error) {
 	msgs, ok := messagesFromState(state)
 	if !ok || len(msgs) == 0 {

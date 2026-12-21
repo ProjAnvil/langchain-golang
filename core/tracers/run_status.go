@@ -12,6 +12,8 @@ type ExpectedCancellation struct {
 	Reason string
 }
 
+// Error returns "expected cancellation", suffixed with ": <reason>" when a
+// reason is set.
 func (e *ExpectedCancellation) Error() string {
 	if e.Reason == "" {
 		return "expected cancellation"

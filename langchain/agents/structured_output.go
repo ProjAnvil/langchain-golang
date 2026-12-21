@@ -13,17 +13,28 @@ import (
 	"github.com/projanvil/langchain-golang/core/tools"
 )
 
+// SchemaKind classifies how a structured-output schema is enforced. The Go
+// port only produces JSON-schema specs, so SchemaKindJSONSchema is the sole
+// value (Python langchain/agents/structured_output.py also has pydantic,
+// dataclass, and typeddict kinds).
 type SchemaKind string
 
 const (
+	// SchemaKindJSONSchema marks a SchemaSpec backed by a raw JSON schema.
+	// Tool-call arguments are returned as-is without validation against it.
 	SchemaKindJSONSchema SchemaKind = "json_schema"
 )
 
+// MultipleStructuredOutputsError is raised when the model returns multiple
+// structured-output tool calls when only one is expected
+// (Python langchain/agents/structured_output.py, MultipleStructuredOutputsError).
 type MultipleStructuredOutputsError struct {
 	ToolNames []string
 	AIMessage messages.Message
 }
 
+// NewMultipleStructuredOutputsError builds the error for the structured-output
+// tool calls the model emitted in aiMessage. ToolNames is copied.
 func NewMultipleStructuredOutputsError(toolNames []string, aiMessage messages.Message) *MultipleStructuredOutputsError {
 	return &MultipleStructuredOutputsError{
 		ToolNames: append([]string(nil), toolNames...),
@@ -31,6 +42,7 @@ func NewMultipleStructuredOutputsError(toolNames []string, aiMessage messages.Me
 	}
 }
 
+// Error implements the error interface with Python's message text.
 func (e *MultipleStructuredOutputsError) Error() string {
 	return fmt.Sprintf(
 		"Model incorrectly returned multiple structured responses (%s) when only one is expected.",
@@ -38,12 +50,18 @@ func (e *MultipleStructuredOutputsError) Error() string {
 	)
 }
 
+// StructuredOutputValidationError is raised when structured-output tool call
+// arguments fail to parse against the schema
+// (Python langchain/agents/structured_output.py, StructuredOutputValidationError).
 type StructuredOutputValidationError struct {
 	ToolName  string
 	Source    error
 	AIMessage messages.Message
 }
 
+// NewStructuredOutputValidationError wraps the parse failure source for the
+// failed tool, keeping the AI message so callers can inspect what the model
+// produced.
 func NewStructuredOutputValidationError(toolName string, source error, aiMessage messages.Message) *StructuredOutputValidationError {
 	return &StructuredOutputValidationError{
 		ToolName:  toolName,
@@ -52,10 +70,12 @@ func NewStructuredOutputValidationError(toolName string, source error, aiMessage
 	}
 }
 
+// Error implements the error interface with Python's message text.
 func (e *StructuredOutputValidationError) Error() string {
 	return fmt.Sprintf("Failed to parse structured output for tool '%s': %s.", e.ToolName, e.Source)
 }
 
+// Unwrap exposes the underlying parse error for errors.Is/errors.As.
 func (e *StructuredOutputValidationError) Unwrap() error {
 	return e.Source
 }
@@ -68,6 +88,11 @@ func (e *StructuredOutputValidationError) RefusalMessage() messages.Message {
 	return e.AIMessage
 }
 
+// SchemaSpec describes one structured-output schema: the JSON schema plus the
+// name, description, and strictness used when binding it (as a tool for
+// ToolStrategy or as response_format for ProviderStrategy). The zero value is
+// not usable; construct via NewSchemaSpec
+// (Python langchain/agents/structured_output.py, _SchemaSpec).
 type SchemaSpec struct {
 	Schema      schema.Schema
 	Name        string
@@ -77,6 +102,10 @@ type SchemaSpec struct {
 	Strict      *bool
 }
 
+// NewSchemaSpec builds a spec for jsonSchema with defaults matching Python:
+// Name falls back to the schema's "title" (or "response_format" when absent),
+// Description to the schema's "description", and SchemaKind/JSONSchema mirror
+// the input.
 func NewSchemaSpec(jsonSchema schema.Schema, opts ...SchemaSpecOption) SchemaSpec {
 	spec := SchemaSpec{
 		Schema:     jsonSchema,
@@ -93,20 +122,29 @@ func NewSchemaSpec(jsonSchema schema.Schema, opts ...SchemaSpecOption) SchemaSpe
 	return spec
 }
 
+// SchemaSpecOption customizes a SchemaSpec built by NewSchemaSpec.
 type SchemaSpecOption func(*SchemaSpec)
 
+// WithSchemaName overrides the spec name used for tool calling.
 func WithSchemaName(name string) SchemaSpecOption {
 	return func(spec *SchemaSpec) {
 		spec.Name = name
 	}
 }
 
+// WithSchemaDescription overrides the spec description shown to the model.
 func WithSchemaDescription(description string) SchemaSpecOption {
 	return func(spec *SchemaSpec) {
 		spec.Description = description
 	}
 }
 
+// ToolStrategy implements structured output via tool calling: the schema is
+// bound as an artificial tool, and the model "calls" it to emit the response
+// (Python langchain/agents/structured_output.py, ToolStrategy). When the
+// schema declares "oneOf" variants, each becomes its own spec so any one
+// variant may be called; multiple simultaneous calls raise
+// MultipleStructuredOutputsError.
 type ToolStrategy struct {
 	Schema             schema.Schema
 	SchemaSpecs        []SchemaSpec
@@ -114,6 +152,7 @@ type ToolStrategy struct {
 	HandleErrors       any
 }
 
+// ToolStrategyOption customizes a ToolStrategy built by NewToolStrategy.
 type ToolStrategyOption func(*ToolStrategy)
 
 // structuredOutputErrorTemplate mirrors Python's STRUCTURED_OUTPUT_ERROR_TEMPLATE
@@ -183,18 +222,26 @@ func errorChainHasTypeName(exc error, typeName string) bool {
 	return false
 }
 
+// WithToolMessageContent sets the content of the ToolMessage returned when the
+// model calls the structured-output tool (Python's tool_message_content).
 func WithToolMessageContent(content string) ToolStrategyOption {
 	return func(strategy *ToolStrategy) {
 		strategy.ToolMessageContent = content
 	}
 }
 
+// WithHandleErrors sets the retry strategy for structured-output parse
+// failures; accepted forms are documented on handleStructuredOutputError
+// (Python's handle_errors).
 func WithHandleErrors(handleErrors any) ToolStrategyOption {
 	return func(strategy *ToolStrategy) {
 		strategy.HandleErrors = handleErrors
 	}
 }
 
+// NewToolStrategy builds a strategy for jsonSchema with HandleErrors enabled
+// (Python's default handle_errors=True); the schema's "oneOf" variants, if
+// any, each get their own SchemaSpec.
 func NewToolStrategy(jsonSchema schema.Schema, opts ...ToolStrategyOption) ToolStrategy {
 	strategy := ToolStrategy{
 		Schema:       jsonSchema,
@@ -207,19 +254,28 @@ func NewToolStrategy(jsonSchema schema.Schema, opts ...ToolStrategyOption) ToolS
 	return strategy
 }
 
+// ProviderStrategy implements structured output via the model provider's
+// native response_format (Python langchain/agents/structured_output.py,
+// ProviderStrategy); ToModelKwargs renders it as OpenAI-style json_schema
+// kwargs.
 type ProviderStrategy struct {
 	Schema     schema.Schema
 	SchemaSpec SchemaSpec
 }
 
+// ProviderStrategyOption customizes a ProviderStrategy built by
+// NewProviderStrategy.
 type ProviderStrategyOption func(*ProviderStrategy)
 
+// WithStrict requests strict provider-side schema enforcement.
 func WithStrict(strict bool) ProviderStrategyOption {
 	return func(strategy *ProviderStrategy) {
 		strategy.SchemaSpec.Strict = &strict
 	}
 }
 
+// NewProviderStrategy builds a native structured-output strategy for
+// jsonSchema; strict defaults to unset (nil).
 func NewProviderStrategy(jsonSchema schema.Schema, opts ...ProviderStrategyOption) ProviderStrategy {
 	strategy := ProviderStrategy{
 		Schema:     jsonSchema,
@@ -231,6 +287,8 @@ func NewProviderStrategy(jsonSchema schema.Schema, opts ...ProviderStrategyOptio
 	return strategy
 }
 
+// ToModelKwargs renders the strategy as model kwargs that bind the schema as
+// a native "json_schema" response_format (mirroring Python's to_model_kwargs).
 func (s ProviderStrategy) ToModelKwargs() map[string]any {
 	jsonSchema := map[string]any{
 		"name":   s.SchemaSpec.Name,
@@ -247,12 +305,18 @@ func (s ProviderStrategy) ToModelKwargs() map[string]any {
 	}
 }
 
+// OutputToolBinding tracks the artificial structured-output tool of a
+// ToolStrategy: the original schema, its kind, and the placeholder tool bound
+// to the model (Python langchain/agents/structured_output.py,
+// OutputToolBinding).
 type OutputToolBinding struct {
 	Schema     schema.Schema
 	SchemaKind SchemaKind
 	Tool       tools.Func
 }
 
+// OutputToolBindingFromSchemaSpec builds the binding's no-op tool from spec's
+// name, description, and JSON schema.
 func OutputToolBindingFromSchemaSpec(spec SchemaSpec) (OutputToolBinding, error) {
 	tool, err := tools.NewFunc(
 		spec.Name,
@@ -272,16 +336,24 @@ func OutputToolBindingFromSchemaSpec(spec SchemaSpec) (OutputToolBinding, error)
 	}, nil
 }
 
+// Parse returns the tool-call arguments as the structured output unchanged:
+// raw JSON schemas are not validated (matching Python's json_schema path in
+// _parse_with_schema).
 func (b OutputToolBinding) Parse(toolArgs map[string]any) (map[string]any, error) {
 	return toolArgs, nil
 }
 
+// ProviderStrategyBinding tracks a native (ProviderStrategy) structured output
+// binding so the agent can recognize and parse the model's JSON response
+// without a tool call (Python langchain/agents/structured_output.py,
+// ProviderStrategyBinding).
 type ProviderStrategyBinding struct {
 	Schema     schema.Schema
 	SchemaKind SchemaKind
 	Name       string
 }
 
+// ProviderStrategyBindingFromSchemaSpec copies the binding identity from spec.
 func ProviderStrategyBindingFromSchemaSpec(spec SchemaSpec) ProviderStrategyBinding {
 	return ProviderStrategyBinding{
 		Schema:     spec.Schema,
@@ -290,6 +362,8 @@ func ProviderStrategyBindingFromSchemaSpec(spec SchemaSpec) ProviderStrategyBind
 	}
 }
 
+// Parse decodes the response's text content as JSON into the structured
+// output, failing when the model produced invalid JSON.
 func (b ProviderStrategyBinding) Parse(response messages.Message) (map[string]any, error) {
 	rawText := extractTextContent(response)
 	var data map[string]any
@@ -314,6 +388,7 @@ func NewStructuredOutputUnsupportedError(model language.ChatModel) *StructuredOu
 	return &StructuredOutputUnsupportedError{Model: model}
 }
 
+// Error reports that the model supports neither structured-output mechanism.
 func (e *StructuredOutputUnsupportedError) Error() string {
 	if e == nil || e.Model == nil {
 		return "agents: model supports neither tool calling nor structured output; cannot resolve AutoStrategy"
@@ -321,10 +396,14 @@ func (e *StructuredOutputUnsupportedError) Error() string {
 	return fmt.Sprintf("agents: model %T supports neither tool calling nor structured output; cannot resolve AutoStrategy", e.Model)
 }
 
+// AutoStrategy lets the agent pick a structured-output strategy from the
+// model's declared capabilities at build time; see Resolve
+// (Python langchain/agents/structured_output.py, AutoStrategy).
 type AutoStrategy struct {
 	Schema schema.Schema
 }
 
+// NewAutoStrategy builds an auto strategy for jsonSchema.
 func NewAutoStrategy(jsonSchema schema.Schema) AutoStrategy {
 	return AutoStrategy{Schema: jsonSchema}
 }

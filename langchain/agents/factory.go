@@ -27,6 +27,11 @@ var fallbackModelsWithStructuredOutput = []*regexp.Regexp{
 	regexp.MustCompile(`(^|[/:.])grok-build($|[-/:])`),
 }
 
+// ModelInfo carries the model identity/profile metadata CreateAgent needs to
+// decide structured-output handling when the model itself is not a
+// language.ChatModel (whose Capabilities already answer the question). Any of
+// ModelName/Model/ModelID may hold the model name; Profile is the model
+// profile map with the optional "structured_output" flag.
 type ModelInfo struct {
 	ModelName string
 	Model     string
@@ -34,6 +39,9 @@ type ModelInfo struct {
 	Profile   map[string]any
 }
 
+// FetchLastAIAndToolMessages returns the last AI message in batch and the
+// tool messages that follow it, mirroring Python's _fetch_last_ai_and_tool_messages
+// (factory.py). It returns (nil, nil) when batch contains no AI message.
 func FetchLastAIAndToolMessages(batch []messages.Message) (*messages.Message, []messages.Message) {
 	for i, aiMessage := range slices.Backward(batch) {
 		if aiMessage.Role != messages.RoleAI {
@@ -53,6 +61,12 @@ func FetchLastAIAndToolMessages(batch []messages.Message) (*messages.Message, []
 	return nil, nil
 }
 
+// SupportsProviderStrategy reports whether model supports provider-native
+// structured output, mirroring Python's _supports_provider_strategy
+// (factory.py). model may be a model-name string or a ModelInfo/*ModelInfo:
+// with a profile the decision uses the "structured_output" profile flag
+// (disallowed for pre-3-series Gemini when tools are bound); with a bare
+// string it falls back to a curated allowlist of known model families.
 func SupportsProviderStrategy(model any, tools []any) bool {
 	modelName := ""
 

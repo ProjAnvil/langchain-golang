@@ -32,6 +32,8 @@ type ParentCommandError struct {
 	Command *types.Command
 }
 
+// Error implements the error interface. The message is a fixed string: the
+// command itself is carried in the Command field, not the text.
 func (e *ParentCommandError) Error() string {
 	return "graph: node returned a Command targeting the parent graph"
 }

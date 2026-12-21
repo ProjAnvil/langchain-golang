@@ -39,6 +39,9 @@ func NewCodexChatModel(accountID string, provider *TokenProvider, opts ...modelc
 	}
 }
 
+// Invoke runs one completion against the Codex backend, refreshing the OAuth
+// access token first and sending the ChatGPT-Account-Id header, mirroring
+// Python's _ChatOpenAICodex (chat_models/codex.py).
 func (m CodexChatModel) Invoke(ctx context.Context, input []messages.Message, opts ...runnables.Option) (messages.Message, error) {
 	accessToken := ""
 	if m.provider != nil {
@@ -74,18 +77,26 @@ func (m CodexChatModel) Invoke(ctx context.Context, input []messages.Message, op
 	return resp.toResponsesPayload().toMessage(), nil
 }
 
+// Batch invokes the model for each input while preserving order.
 func (m CodexChatModel) Batch(ctx context.Context, inputs [][]messages.Message, opts ...runnables.Option) ([]messages.Message, error) {
 	runnable := runnables.NewFunc(m.Invoke, m.InputSchema(), m.OutputSchema())
 	return runnable.Batch(ctx, inputs, opts...)
 }
 
+// Stream is not implemented for the Codex backend: it always returns an
+// already-closed empty stream without contacting the server.
 func (m CodexChatModel) Stream(ctx context.Context, input []messages.Message, opts ...runnables.Option) (runnables.Stream[messages.Message], error) {
 	return runnables.NewSliceStream([]messages.Message{}), nil
 }
 
-func (m CodexChatModel) InputSchema() schema.Schema  { return m.chat.InputSchema() }
+// InputSchema returns the chat input schema of the embedded ChatModel.
+func (m CodexChatModel) InputSchema() schema.Schema { return m.chat.InputSchema() }
+
+// OutputSchema returns the chat output schema of the embedded ChatModel.
 func (m CodexChatModel) OutputSchema() schema.Schema { return m.chat.OutputSchema() }
 
+// BindTools returns a copy of the model with function tools bound,
+// delegating to the embedded ChatModel.
 func (m CodexChatModel) BindTools(bound []tools.Tool) (language.ChatModel, error) {
 	next := m
 	boundChat, err := m.chat.BindTools(bound)
@@ -96,8 +107,11 @@ func (m CodexChatModel) BindTools(bound []tools.Tool) (language.ChatModel, error
 	return next, nil
 }
 
+// Capabilities reports the embedded ChatModel's capabilities.
 func (m CodexChatModel) Capabilities() language.ChatModelCapabilities {
 	return m.chat.Capabilities()
 }
 
+// LLMType returns "openai-codex" (Python's _ChatOpenAICodex._llm_type is
+// "openai-codex-chat"; the Go value intentionally differs).
 func (m CodexChatModel) LLMType() string { return "openai-codex" }

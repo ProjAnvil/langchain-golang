@@ -93,6 +93,17 @@ agent, _ := agents.CreateAgent(model, toolList, agents.WithAgentMiddleware(mw))
 Now every destructive MCP tool pauses for human approval before executing —
 the same interrupt/resume round trip as any other HITL middleware.
 
+## Timeouts and failure classification
+
+Adapter-built clients carry a 300s default request timeout covering every
+call including `list_tools` (#42249); a stalled call is cut off and reaches
+the model as a classified, sanitized failure ToolMessage — `timed out`,
+`refused access (HTTP 401/403)`, `failed with JSON-RPC error <code>`, or
+`failed with <Type>` — that never embeds raw error text (URLs and tokens may
+leak through it), and the client stays usable for the next call. URL
+elicitation and configuration errors still raise. Override the limit by
+passing a pre-built client group.
+
 ## Switching points
 
 - **Transport**: `InProcessServer` (embedded mcp-go server, offline tests) →

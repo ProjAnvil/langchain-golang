@@ -62,6 +62,9 @@ func (p HostExecutionPolicy) Validate() error {
 	return nil
 }
 
+// BuildCommand returns the command unchanged when no limits are set;
+// otherwise it wraps it in a /bin/sh ulimit preamble so the limits apply
+// across the exec (see the type's DIVERGENCE note).
 func (p HostExecutionPolicy) BuildCommand(command []string, _ string) []string {
 	if p.CPUTimeSeconds <= 0 && p.MemoryBytes <= 0 {
 		return append([]string(nil), command...)

@@ -147,3 +147,7 @@ pd.AddDocuments(ctx, docs) // 父文档进 docstore，块进向量存储
   `embeddings.NewFake(dim)`）；维度自动推断。
 - **重排开关**：仅在配置了 API key 时才用
   `NewContextualCompressionRetriever` 包裹基础检索器。
+
+## Retriever 生命周期事件
+
+所有经 `retrievers.Invoke` 的检索都发射 `retriever_start` + `retriever_end`（docs 为 output）或 `retriever_error`（随后 re-raise）——Python `BaseRetriever.invoke` 回调契约的移植（retrievers.py:179-300）。组合检索器（ensemble/merger/multiquery/parentdocument 等）的成员调用作为带 tag 的子 run（`retriever_1`…），`retrievers.AsRunnable` 作为根 run 驱动链与 StreamEvents，`create_retriever_tool` 把检索嵌套在 tool run 下。v2 的 `on_retriever_error` 投影因此有了 producer：流中失败的 retriever 产出 `[retriever_start, retriever_error]`，带 `data.error` 与 `data.input`。

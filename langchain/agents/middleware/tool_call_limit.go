@@ -10,12 +10,19 @@ import (
 	"github.com/projanvil/langchain-golang/core/messages"
 )
 
+// State keys holding per-tool call-count maps: across the whole thread
+// (persisted in checkpoints) and within the current run, updated by AfterModel
+// (Python's thread_tool_call_count / run_tool_call_count,
+// langchain/agents/middleware/tool_call_limit.py).
 const (
 	ThreadToolCallCountKey = "thread_tool_call_count"
 	RunToolCallCountKey    = "run_tool_call_count"
 	allToolsCountKey       = "__all__"
 )
 
+// ToolCallLimitExceededError is returned when ExitBehavior is "error" and the
+// limit for ToolName is reached; its fields snapshot the counts and limits
+// that tripped.
 type ToolCallLimitExceededError struct {
 	ThreadCount int
 	RunCount    int
@@ -24,10 +31,17 @@ type ToolCallLimitExceededError struct {
 	ToolName    string
 }
 
+// Error renders the counts against the exceeded limits.
 func (e ToolCallLimitExceededError) Error() string {
 	return buildFinalToolLimitMessage(e.ThreadCount, e.RunCount, e.ThreadLimit, e.RunLimit, e.ToolName)
 }
 
+// ToolCallLimitMiddleware caps how often one tool (or, with an empty
+// ToolName, all tools) may be called per thread or per run, mirroring
+// Python's ToolCallLimitMiddleware
+// (langchain/agents/middleware/tool_call_limit.py). Excess calls are blocked
+// with error ToolMessages. The zero value is not usable; construct via
+// NewToolCallLimitMiddleware.
 type ToolCallLimitMiddleware struct {
 	ToolName     string
 	ThreadLimit  *int
@@ -35,6 +49,12 @@ type ToolCallLimitMiddleware struct {
 	ExitBehavior string
 }
 
+// NewToolCallLimitMiddleware requires at least one non-nil limit and
+// runLimit <= threadLimit when both are set. When empty, exitBehavior
+// defaults to "continue" (blocked calls get error ToolMessages and the run
+// keeps going); "error" raises ToolCallLimitExceededError; "end" jumps to the
+// graph end with a summary message (rejected when other tools' calls are
+// still pending).
 func NewToolCallLimitMiddleware(toolName string, threadLimit, runLimit *int, exitBehavior string) (*ToolCallLimitMiddleware, error) {
 	if threadLimit == nil && runLimit == nil {
 		return nil, fmt.Errorf("at least one limit must be specified (thread_limit or run_limit)")
@@ -56,6 +76,8 @@ func NewToolCallLimitMiddleware(toolName string, threadLimit, runLimit *int, exi
 	}, nil
 }
 
+// Name identifies the middleware instance, including the limited tool when
+// one is set.
 func (m *ToolCallLimitMiddleware) Name() string {
 	if m.ToolName == "" {
 		return "ToolCallLimitMiddleware"
@@ -63,6 +85,10 @@ func (m *ToolCallLimitMiddleware) Name() string {
 	return "ToolCallLimitMiddleware[" + m.ToolName + "]"
 }
 
+// AfterModel inspects the latest AI message's tool calls: it counts allowed
+// calls, converts calls that would exceed the limit into error ToolMessages
+// (dropping them from execution), and per ExitBehavior may raise or jump to
+// the graph end.
 func (m *ToolCallLimitMiddleware) AfterModel(ctx context.Context, state map[string]any) (map[string]any, error) {
 	lastAI := lastAIMessage(state)
 	if lastAI == nil || len(lastAI.ToolCalls) == 0 {

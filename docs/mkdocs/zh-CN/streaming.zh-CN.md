@@ -192,3 +192,7 @@ defer tracer.Close() // flushes the remainder; idempotent
   `WithModelSettings` 覆盖，以及 `ProviderStrategy` 的 model kwargs（在模型
   实现 `ModelSettingsBinder` 时）同样作用于 `Stream` 调用，而不仅限非流式
   路径；不具备该能力的模型保持对组装后消息的事后 JSON 解析。
+
+## Finish signal
+
+流在没有 finish signal 时结束会被视为截断：`partners/openai` 与 `partners/anthropic` **仅对自有 API 端点**默认要求（自定义 base URL、自定义 client 或 Azure 自动退出），抛出携带 partial 回复的 `lcerrors.IncompleteStreamError`（langchain-core `require_finish_signal` 的移植，#42321/#42351/#42365）。Chat Completions 的 `finish_reason` chunk、Anthropic 的 `message_delta` stop reason、Responses 的 `response.completed`/`response.incomplete` 事件都算信号。OpenAI 兼容服务器可用 `WithRequireFinishSignal(false)` 按模型退出。

@@ -4,6 +4,18 @@ All notable changes to this project. Format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [0.18.2] - 2026-12-21
+
+Typed partial updates (issue #7) plus the API-documentation wave.
+
+### Added
+
+- langgraph/graph: `TypedUpdate[S, U]` — the typed spelling of Python's mainstream partial-update pattern (a node returning a dict of only the changed keys): nil pointer fields on U skip the write, non-nil pointers write through dereferenced (including to a zero value). `TypedNodeWith` and `TypedUpdate` validate U ⊆ S at construction and fail loudly on a mistyped json tag — the Go core auto-creates channels for unknown keys where Python warns and drops the write, so an orphan key would otherwise persist silently in state (issue #7). `TypedNode`'s doc comment now states the full boundary contract (all-fields overwrite, zero-value wipes, the delta discipline under reducers). A follow-up self-audit hardened both adapters: non-struct state/update schemas fail with a clear error instead of panicking at construction, and the partial encoder never mutates the returned struct through nil pointer embeddings.
+
+### Changed
+
+- Documentation: every exported symbol across all 33 shipped packages now carries a godoc comment (436 gaps closed — Python counterparts, determinism contracts on fakes, option defaults); the live usage site gains the typed StateGraph and update-semantics sections (previously only in the browsable copies), finish-signal semantics, MCP timeout/failure classification, retriever lifecycle events, and the prompt-caching middleware row (EN + zh-CN).
+
 ## [0.18.1] - 2026-12-21
 
 Typed codec performance (issue #6).
@@ -519,7 +531,8 @@ Initial public parity line: agents, graphs, checkpoint savers, partners (openai/
 ## [0.5.x] - 2026-08
 Early development line preceding the parity baseline.
 
-[Unreleased]: https://github.com/ProjAnvil/langchain-golang/compare/v0.18.1...HEAD
+[Unreleased]: https://github.com/ProjAnvil/langchain-golang/compare/v0.18.2...HEAD
+[0.18.2]: https://github.com/ProjAnvil/langchain-golang/compare/v0.18.1...v0.18.2
 [0.18.1]: https://github.com/ProjAnvil/langchain-golang/compare/v0.18.0...v0.18.1
 [0.18.0]: https://github.com/ProjAnvil/langchain-golang/compare/v0.17.1...v0.18.0
 [0.17.1]: https://github.com/ProjAnvil/langchain-golang/compare/v0.17.0...v0.17.1

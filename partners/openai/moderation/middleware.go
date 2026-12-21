@@ -15,6 +15,7 @@ import (
 // Python's `exit_behavior` ("error", "end", "replace").
 type ExitBehavior string
 
+// Exit behaviors accepted by Middleware.ExitBehavior.
 const (
 	ExitError   ExitBehavior = "error"
 	ExitEnd     ExitBehavior = "end"
@@ -32,6 +33,8 @@ type ViolationError struct {
 	Result     Result
 }
 
+// Error renders the violation as "openai moderation flagged <stage>:
+// <categories>", defaulting the stage to "content" when unset.
 func (e *ViolationError) Error() string {
 	stage := cmp.Or(e.Stage, "content")
 	return fmt.Sprintf("openai moderation flagged %s: %s", stage, strings.Join(e.Categories, ", "))

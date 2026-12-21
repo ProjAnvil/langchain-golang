@@ -18,22 +18,55 @@ import (
 type EventKind string
 
 const (
-	EventChatModelStart    EventKind = "chat_model_start"
-	EventChatModelStream   EventKind = "chat_model_stream"
+	// EventChatModelStart marks the start of a chat model invocation
+	// (Python's on_chat_model_start).
+	EventChatModelStart EventKind = "chat_model_start"
+	// EventChatModelStream carries one streamed chat model message chunk
+	// (Python's on_chat_model_stream).
+	EventChatModelStream EventKind = "chat_model_stream"
+	// EventChatModelProtocol carries one v3 streaming-protocol event (a
+	// streamevents.Event) from a chat model, the typed content-block stream
+	// projected by language.StreamEvents in place of legacy message chunks.
 	EventChatModelProtocol EventKind = "chat_model_protocol"
-	EventChatModelEnd      EventKind = "chat_model_end"
-	EventChatModelError    EventKind = "chat_model_error"
-	EventLLMStart          EventKind = "llm_start"
-	EventLLMStream         EventKind = "llm_stream"
-	EventLLMEnd            EventKind = "llm_end"
-	EventLLMError          EventKind = "llm_error"
-	EventToolStart         EventKind = "tool_start"
-	EventToolDelta         EventKind = "tool_delta"
-	EventToolEnd           EventKind = "tool_end"
-	EventToolError         EventKind = "tool_error"
-	EventRetrieverStart    EventKind = "retriever_start"
-	EventRetrieverEnd      EventKind = "retriever_end"
-	EventRetrieverError    EventKind = "retriever_error"
+	// EventChatModelEnd marks the successful completion of a chat model run
+	// and carries the final message(s) (Python's on_chat_model_end).
+	EventChatModelEnd EventKind = "chat_model_end"
+	// EventChatModelError marks a failed chat model run and carries the
+	// error (Python's on_chat_model_error).
+	EventChatModelError EventKind = "chat_model_error"
+	// EventLLMStart marks the start of a legacy text-completion LLM
+	// invocation (Python's on_llm_start).
+	EventLLMStart EventKind = "llm_start"
+	// EventLLMStream carries one streamed text-completion chunk
+	// (Python's on_llm_stream).
+	EventLLMStream EventKind = "llm_stream"
+	// EventLLMEnd marks the successful completion of an LLM run and carries
+	// the final text(s) (Python's on_llm_end).
+	EventLLMEnd EventKind = "llm_end"
+	// EventLLMError marks a failed LLM run and carries the error
+	// (Python's on_llm_error).
+	EventLLMError EventKind = "llm_error"
+	// EventToolStart marks the start of a tool invocation
+	// (Python's on_tool_start).
+	EventToolStart EventKind = "tool_start"
+	// EventToolDelta carries one incremental chunk of a streamed tool call.
+	// It is currently reserved: no core emitter produces it yet.
+	EventToolDelta EventKind = "tool_delta"
+	// EventToolEnd marks the successful completion of a tool run and
+	// carries its output (Python's on_tool_end).
+	EventToolEnd EventKind = "tool_end"
+	// EventToolError marks a failed tool run and carries the error
+	// (Python's on_tool_error).
+	EventToolError EventKind = "tool_error"
+	// EventRetrieverStart marks the start of a retriever call
+	// (Python's on_retriever_start).
+	EventRetrieverStart EventKind = "retriever_start"
+	// EventRetrieverEnd marks the completion of a retriever call and
+	// carries the retrieved documents (Python's on_retriever_end).
+	EventRetrieverEnd EventKind = "retriever_end"
+	// EventRetrieverError marks a failed retriever call and carries the
+	// error (Python's on_retriever_error).
+	EventRetrieverError EventKind = "retriever_error"
 )
 
 // Chain lifecycle events mark the start, per-chunk streaming, completion, and
@@ -45,10 +78,16 @@ const (
 // pass-through and emits nothing. Consumers can reconstruct nesting by
 // resolving each event's ParentID against earlier EventChainStart RunIDs.
 const (
-	EventChainStart  EventKind = "chain_start"
+	// EventChainStart marks the start of a runnable-level (chain) run.
+	EventChainStart EventKind = "chain_start"
+	// EventChainStream carries one intermediate output chunk from a chain
+	// run.
 	EventChainStream EventKind = "chain_stream"
-	EventChainEnd    EventKind = "chain_end"
-	EventChainError  EventKind = "chain_error"
+	// EventChainEnd marks the successful completion of a chain run and
+	// carries its final output.
+	EventChainEnd EventKind = "chain_end"
+	// EventChainError marks a failed chain run and carries the error.
+	EventChainError EventKind = "chain_error"
 )
 
 // Event is the normalized tracing payload emitted by runnables, models, tools,
@@ -225,6 +264,8 @@ type StreamingStdOutHandler struct {
 	Writer io.Writer
 }
 
+// NewStreamingStdOutHandler creates a streaming handler writing to writer; a
+// nil writer falls back to os.Stdout (Python's StreamingStdOutCallbackHandler).
 func NewStreamingStdOutHandler(writer io.Writer) StreamingStdOutHandler {
 	if writer == nil {
 		writer = os.Stdout
@@ -232,6 +273,8 @@ func NewStreamingStdOutHandler(writer io.Writer) StreamingStdOutHandler {
 	return StreamingStdOutHandler{Writer: writer}
 }
 
+// HandleEvent writes the text of chat-model and LLM stream chunks to the
+// writer; every other event kind is ignored.
 func (h StreamingStdOutHandler) HandleEvent(_ context.Context, event Event) error {
 	if event.Kind != EventChatModelStream && event.Kind != EventLLMStream {
 		return nil
@@ -264,6 +307,8 @@ func NewFileHandler(filename string, appendMode bool) (*FileHandler, error) {
 	return &FileHandler{file: file}, nil
 }
 
+// HandleEvent writes the event with the same format as StdOutHandler to the
+// handler's file. It returns an error when the file is not open.
 func (h *FileHandler) HandleEvent(ctx context.Context, event Event) error {
 	if h == nil || h.file == nil {
 		return fmt.Errorf("callback file is not open")
@@ -271,6 +316,9 @@ func (h *FileHandler) HandleEvent(ctx context.Context, event Event) error {
 	return NewStdOutHandler(h.file).HandleEvent(ctx, event)
 }
 
+// Close closes the underlying file. It is a no-op when the handler is nil or
+// the file is already closed (Python's FileCallbackHandler relies on the
+// caller closing the file; Go tracks it here).
 func (h *FileHandler) Close() error {
 	if h == nil || h.file == nil {
 		return nil
@@ -286,6 +334,7 @@ type UsageMetadataHandler struct {
 	usage map[string]messages.UsageMetadata
 }
 
+// NewUsageMetadataHandler creates an empty usage aggregator.
 func NewUsageMetadataHandler() *UsageMetadataHandler {
 	return &UsageMetadataHandler{usage: map[string]messages.UsageMetadata{}}
 }
@@ -296,6 +345,10 @@ func NewUsageMetadataHandler() *UsageMetadataHandler {
 // every non-tracer handler on the real payloads).
 func (h *UsageMetadataHandler) RawPayloads() bool { return true }
 
+// HandleEvent extracts usage metadata from AI messages in chat-model end
+// events (model name taken from the message's response metadata, falling
+// back to event metadata) and adds it to the per-model totals. Every other
+// event kind is ignored.
 func (h *UsageMetadataHandler) HandleEvent(_ context.Context, event Event) error {
 	if event.Kind != EventChatModelEnd {
 		return nil

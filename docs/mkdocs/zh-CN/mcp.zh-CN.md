@@ -97,3 +97,7 @@ agent, _ := agents.CreateAgent(model, toolList, agents.WithAgentMiddleware(mw))
   为不应暂停的客户端关闭该能力。
 - **缓存**：`LoadTools(ctx, mcp.WithCacheMode(mcp.CacheModeRefresh))`——
   默认 `CacheModeUse` 会在有缓存时直接使用缓存的工具清单。
+
+## 超时与失败分类
+
+适配器构建的 client 带 300s 默认请求超时（覆盖包括 `list_tools` 的所有调用，#42249）；卡死的调用被切断并以分类脱敏的失败 ToolMessage 呈给模型——`timed out`、`refused access (HTTP 401/403)`、`failed with JSON-RPC error <code>`、`failed with <Type>`——绝不内嵌原始错误文本（可能携带 URL/token），且 client 对下一次调用仍可用。URL elicitation 与配置错误照常抛出。传预构建 client 组可覆盖时限。

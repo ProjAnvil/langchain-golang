@@ -1120,3 +1120,174 @@ func TestSharedCodecSkipsBoundaryCopy(t *testing.T) {
 		t.Error("default codec must keep detaching")
 	}
 }
+
+// TestTypedNodeLiteralWipesLastValue locks the footgun the TypedNode doc
+// now states (issue #7): returning a fresh struct literal writes the zero
+// value of every unset field — a LastValue channel is wiped — exactly as
+// Python's full-model return does.
+func TestTypedNodeLiteralWipesLastValue(t *testing.T) {
+	g := NewStateGraph()
+	g.AddNode("set", TypedNode(func(_ runtime.Runtime, s typedOrderState) (typedOrderState, error) {
+		return typedOrderState{Items: []string{"only-items"}}, nil
+	}))
+	g.SetEntryPoint("set")
+	g.SetFinishPoint("set")
+	cg, err := CompileTyped[typedOrderState, typedOrderState, typedOrderState](g)
+	if err != nil {
+		t.Fatalf("CompileTyped: %v", err)
+	}
+	out, err := cg.Invoke(t.Context(), typedOrderState{Note: "precious"})
+	if err != nil {
+		t.Fatalf("Invoke: %v", err)
+	}
+	if out.Note != "" {
+		t.Errorf("note = %q, want the zero wipe (Python _state_items model-return semantics)", out.Note)
+	}
+}
+
+// TestTypedNodeWithRejectsOrphanKeys locks the U ⊆ S validation (issue #7):
+// a mistyped json tag on the update schema fails the node loudly instead
+// of persisting as an orphan state key (the Go core auto-creates channels
+// where Python warns and drops).
+func TestTypedNodeWithRejectsOrphanKeys(t *testing.T) {
+	type typoView struct {
+		Items []string `json:"itemz"` // typo: not a State key
+	}
+	g := NewStateGraph()
+	g.AddNode("bad", TypedNodeWith[typedOrderState](func(_ runtime.Runtime, v typoView) (typoView, error) {
+		return v, nil
+	}))
+	g.SetEntryPoint("bad")
+	g.SetFinishPoint("bad")
+	cg, err := g.Compile()
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	if _, err := cg.Invoke(t.Context(), map[string]any{}); err == nil ||
+		!strings.Contains(err.Error(), "itemz") {
+		t.Errorf("err = %v, want the orphan-key validation naming itemz", err)
+	}
+}
+
+// TestTypedUpdateSkipsNilPointers locks the partial-update adapter (issue
+// #7): nil pointer fields skip the write (Python's partial-dict return),
+// non-nil pointers write through — including to a zero value.
+func TestTypedUpdateSkipsNilPointers(t *testing.T) {
+	type delta struct {
+		Note  *string  `json:"note"`
+		Total *int     `json:"total"`
+		Items []string `json:"items"`
+	}
+	g := NewStateGraph()
+	g.AddNode("patch", TypedUpdate(func(_ runtime.Runtime, s typedOrderState) (delta, error) {
+		zero := 0
+		return delta{Total: &zero, Items: []string{"x"}}, nil // Note stays nil → untouched
+	}))
+	g.SetEntryPoint("patch")
+	g.SetFinishPoint("patch")
+	cg, err := CompileTyped[typedOrderState, typedOrderState, typedOrderState](g)
+	if err != nil {
+		t.Fatalf("CompileTyped: %v", err)
+	}
+	out, err := cg.Invoke(t.Context(), typedOrderState{Note: "kept", Total: 9})
+	if err != nil {
+		t.Fatalf("Invoke: %v", err)
+	}
+	if out.Note != "kept" {
+		t.Errorf("note = %q, want untouched (nil pointer skipped the write)", out.Note)
+	}
+	if out.Total != 0 {
+		t.Errorf("total = %d, want the explicit zero write-through", out.Total)
+	}
+	if strings.Join(out.Items, ",") != "x" {
+		t.Errorf("items = %v, want the non-pointer field written", out.Items)
+	}
+}
+
+// TestTypedUpdateRejectsOrphanKeys applies the same validation to the
+// partial adapter.
+func TestTypedUpdateRejectsOrphanKeys(t *testing.T) {
+	type delta struct {
+		Wrong *int `json:"totals"`
+	}
+	g := NewStateGraph()
+	g.AddNode("bad", TypedUpdate(func(_ runtime.Runtime, s typedOrderState) (delta, error) {
+		return delta{}, nil
+	}))
+	g.SetEntryPoint("bad")
+	g.SetFinishPoint("bad")
+	cg, err := g.Compile()
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	if _, err := cg.Invoke(t.Context(), map[string]any{}); err == nil ||
+		!strings.Contains(err.Error(), "totals") {
+		t.Errorf("err = %v, want the orphan-key validation naming totals", err)
+	}
+}
+
+// TestTypedAdaptersRejectNonStructSchemas locks the audit fix: constructing
+// a typed adapter over a non-struct state or update schema fails the node
+// with a clear error instead of panicking in reflect.
+func TestTypedAdaptersRejectNonStructSchemas(t *testing.T) {
+	type delta struct {
+		A *int `json:"a"`
+	}
+	g := NewStateGraph()
+	g.AddNode("mapstate", TypedUpdate[map[string]any](func(_ runtime.Runtime, s map[string]any) (delta, error) {
+		return delta{}, nil
+	}))
+	g.SetEntryPoint("mapstate")
+	g.SetFinishPoint("mapstate")
+	cg, err := g.Compile()
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	if _, err := cg.Invoke(t.Context(), map[string]any{}); err == nil ||
+		!strings.Contains(err.Error(), "not a struct") {
+		t.Errorf("err = %v, want the non-struct state rejection", err)
+	}
+
+	g2 := NewStateGraph()
+	g2.AddNode("intupdate", TypedNodeWith[typedOrderState, int](func(_ runtime.Runtime, _ int) (int, error) {
+		return 0, nil
+	}))
+	g2.SetEntryPoint("intupdate")
+	g2.SetFinishPoint("intupdate")
+	cg2, err := g2.Compile()
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	if _, err := cg2.Invoke(t.Context(), map[string]any{}); err == nil ||
+		!strings.Contains(err.Error(), "not a struct") {
+		t.Errorf("err = %v, want the non-struct update rejection", err)
+	}
+}
+
+// TestTypedPartialEncodeSkipsNilEmbeddedChain locks the audit fix: a nil
+// pointer embedding in a partial update skips its promoted fields without
+// mutating the returned struct (encode must never materialize values).
+func TestTypedPartialEncodeSkipsNilEmbeddedChain(t *testing.T) {
+	type embBase struct {
+		Note *string `json:"note"`
+	}
+	type embDelta struct {
+		*embBase
+		Total *int `json:"total"`
+	}
+	total := 7
+	src := embDelta{Total: &total}
+	out, err := encodePartialUpdate(src)
+	if err != nil {
+		t.Fatalf("encodePartialUpdate: %v", err)
+	}
+	if _, ok := out["note"]; ok {
+		t.Errorf("nil embedded pointer must skip promoted fields, got note=%v", out["note"])
+	}
+	if v, _ := out["total"].(int); v != 7 {
+		t.Errorf("total = %v, want the dereferenced write", out["total"])
+	}
+	if src.embBase != nil {
+		t.Error("encode must not materialize the nil embedded pointer on the source struct")
+	}
+}

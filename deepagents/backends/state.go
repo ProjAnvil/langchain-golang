@@ -33,6 +33,8 @@ type MapMergeError struct {
 	Got string
 }
 
+// Error implements the error interface, naming the offending parameter and
+// the Go type it carried.
 func (e *MapMergeError) Error() string {
 	return fmt.Sprintf(
 		"backends.MapMergeReducer: %s must be nil, map[string]backends.FileMeta, or map[string]*backends.FileMeta; got %s",

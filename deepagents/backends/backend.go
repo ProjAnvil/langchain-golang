@@ -29,6 +29,7 @@ type Error struct {
 	Message string
 }
 
+// Error implements the error interface, rendering "code: message".
 func (e *Error) Error() string { return e.Code + ": " + e.Message }
 
 // FileMeta is a file's stored content plus metadata. It mirrors the FileData

@@ -31,6 +31,7 @@ import (
 	"context"
 	"fmt"
 	"iter"
+	"reflect"
 
 	"github.com/projanvil/langchain-golang/langgraph/checkpoint"
 	"github.com/projanvil/langchain-golang/langgraph/runtime"
@@ -42,6 +43,18 @@ import (
 // S flattens into updates over ALL its fields — Python's `_state_items`
 // model-return semantics, where a typed return overwrites every declared
 // key (zero values included).
+//
+// Boundary contract (Python's model-return footgun, inherited verbatim):
+// returning a freshly constructed struct literal writes the zero value of
+// every unset field — a LastValue channel is wiped, and under a reducer the
+// decoded-and-appended value folds onto the channel AGAIN (double-append;
+// the delta discipline applies). Returning the decoded-and-mutated state
+// re-writes every current value, which is safe for idempotent reducers but
+// can clobber under concurrent supersteps. Python's mainstream escape —
+// returning a partial dict of only the changed keys — has no typed Go
+// spelling on this adapter; use TypedUpdate (nil pointer fields skip the
+// write) or TypedNodeWith (a per-node subset schema) for partial updates,
+// or the dynamic NodeFunc layer directly.
 func TypedNode[S any](fn func(rt runtime.Runtime, state S) (S, error)) NodeFunc {
 	return func(rt runtime.Runtime, state map[string]any) (any, error) {
 		typed, err := DecodeState[S](state)
@@ -58,10 +71,16 @@ func TypedNode[S any](fn func(rt runtime.Runtime, state S) (S, error)) NodeFunc 
 
 // TypedNodeWith is TypedNode with a per-node schema U (Python's
 // add_node(input_schema=...)): the node receives U decoded from the state's
-// U-fields and its return updates exactly U's fields. U = S degenerates to
-// TypedNode. S is unused at runtime (it names the graph's state type for
-// call-site readability) and exists to keep both spellings on one adapter.
+// U-fields and its return updates exactly U's fields (all of them — zero
+// values included; U is a subset of S statically, not per call). The
+// constructor validates U ⊆ S — every json key of U must be a declared key
+// of S — because the Go core auto-creates a channel for unknown keys where
+// Python warns and drops the write (pregel/_algo.py), so a mistyped U tag
+// would otherwise persist as a silent orphan state key.
 func TypedNodeWith[S, U any](fn func(rt runtime.Runtime, state U) (U, error)) NodeFunc {
+	if err := validateSubset[S, U](); err != nil {
+		return failingNode(err)
+	}
 	return func(rt runtime.Runtime, state map[string]any) (any, error) {
 		var typed U
 		if err := (ReflectCodec{}).DecodeState(state, &typed); err != nil {
@@ -72,6 +91,79 @@ func TypedNodeWith[S, U any](fn func(rt runtime.Runtime, state U) (U, error)) No
 			return nil, err
 		}
 		return (ReflectCodec{}).EncodeUpdate(out)
+	}
+}
+
+// TypedUpdate is the typed spelling of Python's mainstream partial-update
+// pattern (a node returning a plain dict of only the changed keys): the node
+// receives the full S and returns a U whose NIL POINTER fields are skipped —
+// only the fields the node actually set become channel writes. A non-nil
+// pointer writes through, including to a zero value, so "write zero" stays
+// expressible (*x = 0). U ⊆ S is validated like TypedNodeWith. The write
+// granularity is static per node (U's field set); a dynamic per-call key set
+// has no typed Go spelling — use the dynamic NodeFunc layer for that.
+func TypedUpdate[S, U any](fn func(rt runtime.Runtime, state S) (U, error)) NodeFunc {
+	if err := validateSubset[S, U](); err != nil {
+		return failingNode(err)
+	}
+	return func(rt runtime.Runtime, state map[string]any) (any, error) {
+		typed, err := DecodeState[S](state)
+		if err != nil {
+			return nil, err
+		}
+		out, err := fn(rt, typed)
+		if err != nil {
+			return nil, err
+		}
+		return encodePartialUpdate(out)
+	}
+}
+
+// validateSubset fails fast when U declares a state key S does not (issue
+// #7): the orphan key would silently persist in the Go core's auto-created
+// channel instead of Python's warn-and-drop.
+func validateSubset[S, U any]() error {
+	var s S
+	var u U
+	stateType := structTypeOf[S]()
+	if stateType == nil {
+		return fmt.Errorf("graph: typed node state schema %T is not a struct — the typed façade needs a struct state (json tags key the channels)", s)
+	}
+	updateType := structTypeOf[U]()
+	if updateType == nil {
+		return fmt.Errorf("graph: typed node update schema %T is not a struct — partial updates need a struct schema (pointer fields skip the write)", u)
+	}
+	stateKeys := map[string]bool{}
+	for _, f := range layoutOf(stateType).fields {
+		stateKeys[f.key] = true
+	}
+	for _, f := range layoutOf(updateType).fields {
+		if !stateKeys[f.key] {
+			return fmt.Errorf("graph: typed node update schema %T declares key %q which the state schema %T does not — fix the json tag or extend the state", u, f.key, s)
+		}
+	}
+	return nil
+}
+
+// structTypeOf peels pointers and interfaces down to T's struct type,
+// reporting nil when T is not (transitively) a struct.
+func structTypeOf[T any]() reflect.Type {
+	t := reflect.TypeOf((*T)(nil)).Elem()
+	for t.Kind() == reflect.Pointer || t.Kind() == reflect.Interface {
+		t = t.Elem()
+	}
+	if t.Kind() != reflect.Struct {
+		return nil
+	}
+	return t
+}
+
+// failingNode wraps a construction-time validation error into a NodeFunc
+// that fails on first (and every) invocation, keeping the error at the
+// boundary that caused it.
+func failingNode(err error) NodeFunc {
+	return func(runtime.Runtime, map[string]any) (any, error) {
+		return nil, err
 	}
 }
 
