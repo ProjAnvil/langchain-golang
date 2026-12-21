@@ -6,6 +6,7 @@ package graph
 // pydantic's _coerce_state at every node boundary.
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/projanvil/langchain-golang/langgraph/runtime"
@@ -100,4 +101,44 @@ func BenchmarkTypedNode(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+// BenchmarkIssue6DecodeEncode reproduces issue #6's matrix: the boundary
+// round trip against a state carrying a growing messages slice, in both
+// postures — the default (boundary copies, pydantic parity) and Shared
+// (read-only aliasing, the TypedDict posture).
+func BenchmarkIssue6DecodeEncode(b *testing.B) {
+	for _, n := range []int{10, 100, 1000} {
+		msgs := make([]string, n)
+		for i := range msgs {
+			msgs[i] = "placeholder message body"
+		}
+		st := map[string]any{"messages": msgs, "step": 7, "mode": "run", "done": true, "weight": 1.5}
+		for _, shared := range []bool{false, true} {
+			codec := ReflectCodec{Shared: shared}
+			label := fmt.Sprintf("n=%d/shared=%v", n, shared)
+			b.Run(label, func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					var s bigState
+					if err := codec.DecodeState(st, &s); err != nil {
+						b.Fatal(err)
+					}
+					if _, err := codec.EncodeUpdate(s); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
+
+// bigState is the issue-#6 agent-shaped state: a growing messages slice
+// plus four scalar fields.
+type bigState struct {
+	Messages []string `json:"messages"`
+	Step     int      `json:"step"`
+	Mode     string   `json:"mode"`
+	Done     bool     `json:"done"`
+	Weight   float64  `json:"weight"`
 }

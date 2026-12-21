@@ -4,6 +4,10 @@ All notable changes to this project. Format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+### Added
+
+- langgraph/graph: `ReflectCodec{Shared: true}` opts the typed façade's boundary out of the defensive slice/map copy (issue #6) — the TypedDict read-only posture, where the decoded state aliases the channel-owned values and the node must not mutate them. The zero-value codec keeps the pydantic-parity copy (the default is unchanged). Field paths are now precomputed at layout time instead of chained in the decode/encode hot path. Measured on the issue's agent-shaped state (1,000-message history): the shared posture holds a flat ~220ns / 464B / 4 allocs per node boundary regardless of history size, against ~1.5µs / 16.9KB scaling with the copy.
+
 ## [0.18.0] - 2026-12-21
 
 Typed StateGraph façade plus the upstream rider wave (langchain 1.7.0→master, openai 1.8.11, langgraph 1.3.4-1.3.5).
