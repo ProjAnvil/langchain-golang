@@ -4,6 +4,10 @@ All notable changes to this project. Format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-21
+
+The mainstream-pattern wave: every audited tier-one and tier-two gap closed.
+
 ### Added
 
 - core/modelconfig, partners/openai, partners/anthropic: rate limiting wired to real models — `modelconfig.WithRateLimiter` acquires blocking after the cache lookup and before every request on invoke and stream-open (both OpenAI APIs and Anthropic Messages), with ctx cancellation aborting the wait; cache hits skip the acquire, matching langchain-core's placement (chat_models.py:2153-2157).
@@ -545,7 +549,8 @@ Initial public parity line: agents, graphs, checkpoint savers, partners (openai/
 ## [0.5.x] - 2026-08
 Early development line preceding the parity baseline.
 
-[Unreleased]: https://github.com/ProjAnvil/langchain-golang/compare/v0.18.2...HEAD
+[Unreleased]: https://github.com/ProjAnvil/langchain-golang/compare/v0.19.0...HEAD
+[0.19.0]: https://github.com/ProjAnvil/langchain-golang/compare/v0.18.2...v0.19.0
 [0.18.2]: https://github.com/ProjAnvil/langchain-golang/compare/v0.18.1...v0.18.2
 [0.18.1]: https://github.com/ProjAnvil/langchain-golang/compare/v0.18.0...v0.18.1
 [0.18.0]: https://github.com/ProjAnvil/langchain-golang/compare/v0.17.1...v0.18.0
