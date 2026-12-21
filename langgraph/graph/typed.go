@@ -125,8 +125,19 @@ func TypedUpdate[S, U any](fn func(rt runtime.Runtime, state S) (U, error)) Node
 func validateSubset[S, U any]() error {
 	var s S
 	var u U
-	stateKeys := layoutKeys(reflect.TypeOf(&s))
-	for _, f := range layoutOf(derefStructType(reflect.TypeOf(&u))).fields {
+	stateType := structTypeOf[S]()
+	if stateType == nil {
+		return fmt.Errorf("graph: typed node state schema %T is not a struct — the typed façade needs a struct state (json tags key the channels)", s)
+	}
+	updateType := structTypeOf[U]()
+	if updateType == nil {
+		return fmt.Errorf("graph: typed node update schema %T is not a struct — partial updates need a struct schema (pointer fields skip the write)", u)
+	}
+	stateKeys := map[string]bool{}
+	for _, f := range layoutOf(stateType).fields {
+		stateKeys[f.key] = true
+	}
+	for _, f := range layoutOf(updateType).fields {
 		if !stateKeys[f.key] {
 			return fmt.Errorf("graph: typed node update schema %T declares key %q which the state schema %T does not — fix the json tag or extend the state", u, f.key, s)
 		}
@@ -134,19 +145,15 @@ func validateSubset[S, U any]() error {
 	return nil
 }
 
-// layoutKeys is the declared-key set of a struct type's layout.
-func layoutKeys(t reflect.Type) map[string]bool {
-	keys := map[string]bool{}
-	for _, f := range layoutOf(derefStructType(t)).fields {
-		keys[f.key] = true
-	}
-	return keys
-}
-
-// derefStructType peels pointers down to the struct type.
-func derefStructType(t reflect.Type) reflect.Type {
-	for t != nil && (t.Kind() == reflect.Pointer || t.Kind() == reflect.Interface) {
+// structTypeOf peels pointers and interfaces down to T's struct type,
+// reporting nil when T is not (transitively) a struct.
+func structTypeOf[T any]() reflect.Type {
+	t := reflect.TypeOf((*T)(nil)).Elem()
+	for t.Kind() == reflect.Pointer || t.Kind() == reflect.Interface {
 		t = t.Elem()
+	}
+	if t.Kind() != reflect.Struct {
+		return nil
 	}
 	return t
 }

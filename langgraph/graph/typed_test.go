@@ -1225,3 +1225,69 @@ func TestTypedUpdateRejectsOrphanKeys(t *testing.T) {
 		t.Errorf("err = %v, want the orphan-key validation naming totals", err)
 	}
 }
+
+// TestTypedAdaptersRejectNonStructSchemas locks the audit fix: constructing
+// a typed adapter over a non-struct state or update schema fails the node
+// with a clear error instead of panicking in reflect.
+func TestTypedAdaptersRejectNonStructSchemas(t *testing.T) {
+	type delta struct {
+		A *int `json:"a"`
+	}
+	g := NewStateGraph()
+	g.AddNode("mapstate", TypedUpdate[map[string]any](func(_ runtime.Runtime, s map[string]any) (delta, error) {
+		return delta{}, nil
+	}))
+	g.SetEntryPoint("mapstate")
+	g.SetFinishPoint("mapstate")
+	cg, err := g.Compile()
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	if _, err := cg.Invoke(t.Context(), map[string]any{}); err == nil ||
+		!strings.Contains(err.Error(), "not a struct") {
+		t.Errorf("err = %v, want the non-struct state rejection", err)
+	}
+
+	g2 := NewStateGraph()
+	g2.AddNode("intupdate", TypedNodeWith[typedOrderState, int](func(_ runtime.Runtime, _ int) (int, error) {
+		return 0, nil
+	}))
+	g2.SetEntryPoint("intupdate")
+	g2.SetFinishPoint("intupdate")
+	cg2, err := g2.Compile()
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	if _, err := cg2.Invoke(t.Context(), map[string]any{}); err == nil ||
+		!strings.Contains(err.Error(), "not a struct") {
+		t.Errorf("err = %v, want the non-struct update rejection", err)
+	}
+}
+
+// TestTypedPartialEncodeSkipsNilEmbeddedChain locks the audit fix: a nil
+// pointer embedding in a partial update skips its promoted fields without
+// mutating the returned struct (encode must never materialize values).
+func TestTypedPartialEncodeSkipsNilEmbeddedChain(t *testing.T) {
+	type embBase struct {
+		Note *string `json:"note"`
+	}
+	type embDelta struct {
+		*embBase
+		Total *int `json:"total"`
+	}
+	total := 7
+	src := embDelta{Total: &total}
+	out, err := encodePartialUpdate(src)
+	if err != nil {
+		t.Fatalf("encodePartialUpdate: %v", err)
+	}
+	if _, ok := out["note"]; ok {
+		t.Errorf("nil embedded pointer must skip promoted fields, got note=%v", out["note"])
+	}
+	if v, _ := out["total"].(int); v != 7 {
+		t.Errorf("total = %v, want the dereferenced write", out["total"])
+	}
+	if src.embBase != nil {
+		t.Error("encode must not materialize the nil embedded pointer on the source struct")
+	}
+}

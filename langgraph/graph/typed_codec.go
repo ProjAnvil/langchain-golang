@@ -525,7 +525,23 @@ func encodePartialUpdate(v any) (map[string]any, error) {
 	}
 	out := map[string]any{}
 	for _, f := range layoutOf(rv.Type()).fields {
-		field := fieldByIndexChainAlloc(rv, f.path)
+		// Non-allocating walk: a nil pointer inside an embedded chain skips
+		// the promoted fields instead of materializing them (encode must
+		// never mutate the caller's struct).
+		field := rv.Field(f.path[0])
+		for _, i := range f.path[1:] {
+			for field.Kind() == reflect.Pointer {
+				if field.IsNil() {
+					field = reflect.Value{}
+					break
+				}
+				field = field.Elem()
+			}
+			if !field.IsValid() {
+				break
+			}
+			field = field.Field(i)
+		}
 		if !field.IsValid() {
 			continue
 		}
