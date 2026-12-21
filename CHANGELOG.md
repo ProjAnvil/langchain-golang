@@ -4,6 +4,10 @@ All notable changes to this project. Format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [0.18.1] - 2026-12-21
+
+Typed codec performance (issue #6).
+
 ### Added
 
 - langgraph/graph: `ReflectCodec{Shared: true}` opts the typed façade's boundary out of the defensive slice/map copy (issue #6) — the TypedDict read-only posture, where the decoded state aliases the channel-owned values and the node must not mutate them. The zero-value codec keeps the pydantic-parity copy (the default is unchanged). Field paths are now precomputed at layout time instead of chained in the decode/encode hot path. Measured on the issue's agent-shaped state (1,000-message history): the shared posture holds a flat ~220ns / 464B / 4 allocs per node boundary regardless of history size, against ~1.5µs / 16.9KB scaling with the copy.
@@ -515,7 +519,8 @@ Initial public parity line: agents, graphs, checkpoint savers, partners (openai/
 ## [0.5.x] - 2026-08
 Early development line preceding the parity baseline.
 
-[Unreleased]: https://github.com/ProjAnvil/langchain-golang/compare/v0.18.0...HEAD
+[Unreleased]: https://github.com/ProjAnvil/langchain-golang/compare/v0.18.1...HEAD
+[0.18.1]: https://github.com/ProjAnvil/langchain-golang/compare/v0.18.0...v0.18.1
 [0.18.0]: https://github.com/ProjAnvil/langchain-golang/compare/v0.17.1...v0.18.0
 [0.17.1]: https://github.com/ProjAnvil/langchain-golang/compare/v0.17.0...v0.17.1
 [0.17.0]: https://github.com/ProjAnvil/langchain-golang/compare/v0.16.2...v0.17.0
