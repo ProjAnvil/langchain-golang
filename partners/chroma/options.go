@@ -21,6 +21,11 @@ var _ vectorstores.OptionSearcher = (*Store)(nil)
 //     operators.
 //   - $between [low, high] decomposes into "$gte low AND $lte high" (both
 //     bounds inclusive, matching the langchain-postgres translation).
+//   - $and/$or nest natively: chroma's where grammar takes them with a list
+//     of where expressions, exactly like the shared DSL (langchain-chroma
+//     passes the filter dict through to chroma verbatim).
+//   - $not has NO chroma mapping: the chroma where grammar validates only
+//     $and/$or as logical operators, so a nested $not fails loudly.
 //   - $exists has NO chroma mapping: the chroma where grammar has no
 //     key-existence operator. Chroma's $contains is a where_document operator
 //     that matches document text, not metadata, so it cannot express $exists.
@@ -28,7 +33,7 @@ var _ vectorstores.OptionSearcher = (*Store)(nil)
 //     LIKE/wildcard operator ($contains again applies to document text only).
 //
 // Unsupported operators fail loudly instead of being dropped silently.
-const chromaUnsupportedFilterOperators = "$exists, $like"
+const chromaUnsupportedFilterOperators = "$exists, $like, $not"
 
 // SimilaritySearchWithOptions implements vectorstores.OptionSearcher: the
 // declarative filter is translated to a chroma where clause and executed
@@ -84,14 +89,29 @@ func (s *Store) MMRSearchWithOptions(
 }
 
 // translateFilter converts the shared declarative filter DSL into a chroma
-// where clause. Multiple conditions are joined with chroma's $and (the where
-// grammar allows at most one key per dict unless it is $and/$or).
+// where clause. Multiple flat conditions are joined with chroma's $and (the
+// where grammar allows at most one key per dict unless it is $and/$or), and
+// nested $and/$or keys pass through natively as chroma where lists — the
+// langchain-chroma Python client forwards the filter dict to chroma verbatim.
 func translateFilter(filter map[string]any) (map[string]any, error) {
 	if err := vectorstores.ValidateFilter(filter); err != nil {
 		return nil, err
 	}
 	if len(filter) == 0 {
 		return nil, nil
+	}
+	return translateFilterGroup(filter)
+}
+
+// translateFilterGroup renders one filter dictionary: a nested $and/$or key
+// recurses over its elements (chroma requires at least two expressions per
+// list, so a single element collapses to the element itself), and flat field
+// dictionaries render their per-field expressions.
+func translateFilterGroup(filter map[string]any) (map[string]any, error) {
+	if len(filter) == 1 {
+		if op, ok := singleLogicalKey(filter); ok {
+			return translateLogical(op, filter[op])
+		}
 	}
 
 	conditions := make([]map[string]any, 0, len(filter))
@@ -122,6 +142,56 @@ func translateFilter(filter map[string]any) (map[string]any, error) {
 		return conditions[0], nil
 	}
 	return map[string]any{"$and": conditions}, nil
+}
+
+// translateLogical renders a nested $and/$or operand. Chroma's where grammar
+// accepts only $and and $or as logical operators, each holding a list of at
+// least two where expressions, so a single-element list collapses to that
+// element and $not fails loudly.
+func translateLogical(op string, operand any) (map[string]any, error) {
+	switch op {
+	case vectorstores.FilterAnd, vectorstores.FilterOr:
+		conditions, err := vectorstores.LogicalFilterOperands(op, operand)
+		if err != nil {
+			return nil, err
+		}
+		expressions := make([]any, 0, len(conditions))
+		for _, condition := range conditions {
+			where, err := translateFilterGroup(condition)
+			if err != nil {
+				return nil, err
+			}
+			expressions = append(expressions, where)
+		}
+		if len(expressions) == 1 {
+			if only, isMap := expressions[0].(map[string]any); isMap {
+				return only, nil
+			}
+			// Unreachable: translateFilterGroup always returns a map.
+			return nil, fmt.Errorf("invalid %s element", op)
+		}
+		return map[string]any{op: expressions}, nil
+	case vectorstores.FilterNot:
+		return nil, fmt.Errorf(
+			"chroma where clauses do not support the %s operator (unsupported: %s)",
+			vectorstores.FilterNot,
+			chromaUnsupportedFilterOperators,
+		)
+	}
+	// Unreachable for filters that passed ValidateFilter.
+	return nil, fmt.Errorf("unsupported logical filter operator: %s", op)
+}
+
+// singleLogicalKey reports whether the dictionary's only key is a nested
+// boolean operator.
+func singleLogicalKey(filter map[string]any) (string, bool) {
+	for key := range filter {
+		if vectorstores.IsLogicalFilterOperator(key) {
+			return key, true
+		}
+		return "", false
+	}
+	return "", false
 }
 
 // splitCondition normalizes an already-validated condition into its operator

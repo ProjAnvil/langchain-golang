@@ -4,6 +4,18 @@ All notable changes to this project. Format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+### Added
+
+- core/modelconfig, partners/openai, partners/anthropic: rate limiting wired to real models — `modelconfig.WithRateLimiter` acquires blocking after the cache lookup and before every request on invoke and stream-open (both OpenAI APIs and Anthropic Messages), with ctx cancellation aborting the wait; cache hits skip the acquire, matching langchain-core's placement (chat_models.py:2153-2157).
+- core/caches, partners/openai, partners/anthropic: the global LLM cache is live — `caches.SetLLMCache` is consulted before and updated after every invoke (streams are never cached, pinned by Python's xfail); the key is Python's exact shape (messages dumped with ids stripped, plus the model repr and sorted stop params), including tools, structured output, response format, tool choice, and the API selector.
+- langchain/embeddings: provider resolution mirrors chatmodels — `RegisterEmbeddingsProvider` + `ResolveEmbeddings` with self-registration for openai, ollama, and nomic (gemini/jina have no Go embeddings constructor; documented).
+- langchain/chatmodels: `init_chat_model` kwargs passthrough — `WithKwargs` maps temperature/max_tokens/timeout/max_retries/base_url/api_key/rate_limiter onto modelconfig options and fails fast with a typed `UnsupportedKwargError` on anything else (provider-specific kwargs stay typed-constructor territory); `WithAgentModel` strings inherit via Resolve.
+- langgraph/graph: `defer=True` deferred nodes — `NodePolicies.Defer` / `AddNodeWithDefer` hold the node until the superstep's writes trigger no regular node, then run all armed deferred nodes together next superstep (branch-arm `LastValueAfterFinish` channels, at-most-one execution, arms checkpointed through pauses and resumes; `Command.Goto` arms, `Send` bypasses — the port of langgraph's scheduling, state.py/_algo.py).
+- langgraph/graph: `Options.Tags/Metadata` and `NodePolicies.Metadata` — run tags/metadata propagate onto every task's callback events and tracer runs, node metadata overlaying the run's (Python's merge order run < langgraph_* < node), inherited into subgraphs.
+- core/vectorstores, partners/{pgvector,chroma,redisvector}: nested boolean filters — `$and`/`$or`/`$not` recurse in the shared DSL (depth-guarded) with tri-state `$not` matching SQL NULL propagation; pgvector renders parenthesized SQL, chroma passes native where-lists (and rejects `$not` its grammar lacks, loudly), redis composes `(...)|(...)`/`-(...)`. Flat filters render byte-identically.
+- core/structuredoutput: `MethodJSONMode` — the unified structured-output switch gains Python's json_mode contract (response_format `json_object`, schema carried for parsing only when provided: Pydantic-style validation with a schema, JSON-decode without); models without the JSON-mode capability are rejected loudly (Anthropic's silent fallback documented as a divergence).
+
+
 ## [0.18.2] - 2026-12-21
 
 Typed partial updates (issue #7) plus the API-documentation wave.

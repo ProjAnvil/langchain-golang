@@ -201,6 +201,30 @@ type NodePolicies struct {
 	// (see TracePolicy): transforms apply on the emit side, before any
 	// tracer observes them.
 	Trace *TracePolicy
+	// Defer defers the node's execution until the run is about to end
+	// (Python's `add_node(..., defer=True)`): routing into the node (a
+	// static/conditional edge, Command.Goto, or a full waiting-edge barrier)
+	// arms it instead of dispatching it, and the executor runs every armed
+	// deferred node in the first superstep that would otherwise run nothing
+	// (all concurrent non-deferred work of the run has completed). Armed
+	// writes coalesce (last write wins) so the node runs at most once per
+	// arm regardless of how many predecessors targeted it. types.Send
+	// dispatches to the node BYPASS the deferral, mirroring Python's push
+	// tasks (which do not consult defer). The arm state survives pauses: it
+	// is channel state carried in the checkpoint, and a paused armed node is
+	// planned in the pause checkpoint's Next, so a resume dispatches it.
+	Defer bool
+	// Metadata is node-level tracing metadata, merged into the metadata of
+	// every callback event emitted within this node (Python's
+	// `add_node(..., metadata=...)`, which stores it on the PregelNode and
+	// overlays it onto the task's RunnableConfig metadata). Merge order
+	// (Python parity): the run's Options.Metadata first, the executor's
+	// langgraph_* task keys next, this map last — so a node key overrides the
+	// same-named run key. Visible on chain/model/tool events the node emits
+	// through its callback manager (runnables.WithCallbacks fan-out) and on
+	// tracer (LangSmith) runs; inert when no manager is installed. Nil/empty
+	// means no node metadata.
+	Metadata map[string]any
 }
 
 // TimeoutPolicy configures per-node attempt timeouts, mirroring Python's

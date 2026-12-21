@@ -338,3 +338,136 @@ func TestStoreMMRSearchWithOptions(t *testing.T) {
 		t.Fatalf("where clause: got %#v want %#v", payload.Where, want)
 	}
 }
+
+// Nested boolean filters pass through to chroma's native $and/$or where
+// lists, mirroring langchain-chroma which forwards the filter dict verbatim.
+// Chroma requires at least two expressions per list, so single elements
+// collapse; $not has no chroma mapping and fails loudly.
+func TestTranslateFilterNestedBooleans(t *testing.T) {
+	tests := []struct {
+		name    string
+		filter  map[string]any
+		want    map[string]any
+		wantErr bool
+	}{
+		{
+			name: "and of two fields",
+			filter: map[string]any{vectorstores.FilterAnd: []any{
+				map[string]any{"color": "red"},
+				map[string]any{"price": map[string]any{vectorstores.FilterGt: 4.2}},
+			}},
+			want: map[string]any{"$and": []any{
+				map[string]any{"color": map[string]any{"$eq": "red"}},
+				map[string]any{"price": map[string]any{"$gt": 4.2}},
+			}},
+		},
+		{
+			name: "or of two fields",
+			filter: map[string]any{vectorstores.FilterOr: []any{
+				map[string]any{"color": "red"},
+				map[string]any{"color": "blue"},
+			}},
+			want: map[string]any{"$or": []any{
+				map[string]any{"color": map[string]any{"$eq": "red"}},
+				map[string]any{"color": map[string]any{"$eq": "blue"}},
+			}},
+		},
+		{
+			name: "and with a nested or",
+			filter: map[string]any{vectorstores.FilterAnd: []any{
+				map[string]any{"color": "red"},
+				map[string]any{vectorstores.FilterOr: []any{
+					map[string]any{"page": 1},
+					map[string]any{"tag": "x"},
+				}},
+			}},
+			want: map[string]any{"$and": []any{
+				map[string]any{"color": map[string]any{"$eq": "red"}},
+				map[string]any{"$or": []any{
+					map[string]any{"page": map[string]any{"$eq": 1}},
+					map[string]any{"tag": map[string]any{"$eq": "x"}},
+				}},
+			}},
+		},
+		{
+			name: "single element collapses for the chroma list arity",
+			filter: map[string]any{vectorstores.FilterAnd: []any{
+				map[string]any{"color": "red"},
+			}},
+			want: map[string]any{"color": map[string]any{"$eq": "red"}},
+		},
+		{
+			name: "nested multi-field element joins with and",
+			filter: map[string]any{vectorstores.FilterOr: []any{
+				map[string]any{"color": "red", "price": 4.2},
+				map[string]any{"tag": "x"},
+			}},
+			want: map[string]any{"$or": []any{
+				map[string]any{"$and": []any{
+					map[string]any{"color": map[string]any{"$eq": "red"}},
+					map[string]any{"price": map[string]any{"$eq": 4.2}},
+				}},
+				map[string]any{"tag": map[string]any{"$eq": "x"}},
+			}},
+		},
+		{
+			name: "between decomposes inside a nested element",
+			filter: map[string]any{vectorstores.FilterOr: []any{
+				map[string]any{"page": map[string]any{vectorstores.FilterBetween: []any{1, 5}}},
+				map[string]any{"tag": "x"},
+			}},
+			want: map[string]any{"$or": []any{
+				map[string]any{"$and": []any{
+					map[string]any{"page": map[string]any{"$gte": 1}},
+					map[string]any{"page": map[string]any{"$lte": 5}},
+				}},
+				map[string]any{"tag": map[string]any{"$eq": "x"}},
+			}},
+		},
+		{
+			name: "not is unsupported by the chroma where grammar",
+			filter: map[string]any{vectorstores.FilterNot: map[string]any{
+				"color": "red",
+			}},
+			wantErr: true,
+		},
+		{
+			name: "exists inside a nested element is unsupported",
+			filter: map[string]any{vectorstores.FilterAnd: []any{
+				map[string]any{"color": map[string]any{vectorstores.FilterExists: true}},
+				map[string]any{"tag": "x"},
+			}},
+			wantErr: true,
+		},
+		{
+			name: "like inside a nested element is unsupported",
+			filter: map[string]any{vectorstores.FilterOr: []any{
+				map[string]any{"color": map[string]any{vectorstores.FilterLike: "%red%"}},
+				map[string]any{"tag": "x"},
+			}},
+			wantErr: true,
+		},
+		{
+			name:    "invalid nested operand rejected by shared validation",
+			filter:  map[string]any{vectorstores.FilterAnd: "x"},
+			wantErr: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := translateFilter(tt.filter)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("translateFilter(%#v): expected error", tt.filter)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("translateFilter(%#v): %v", tt.filter, err)
+			}
+			if !equalJSONMaps(got, tt.want) {
+				t.Fatalf("translateFilter: got %#v want %#v", got, tt.want)
+			}
+		})
+	}
+}

@@ -464,8 +464,14 @@ func TestCompiledGraph_InterruptAfter(t *testing.T) {
 }
 
 // TestCompiledGraph_InterruptBeforeAndAfter verifies both options can be set
-// simultaneously and pause at each configured boundary, with each resume
-// advancing exactly one boundary.
+// simultaneously: interrupt_after("a") pauses the first run before b is
+// scheduled, and the resume runs b to completion — a resumed run's FIRST
+// superstep passes every interrupt_before breakpoint (Python parity, verified
+// against langgraph 1.3.5: invoke(None) after an interrupt_after("a") pause
+// runs b despite interrupt_before=["b"], because the resume stamps
+// versions_seen[INTERRUPT] with all current channel versions,
+// _loop.py:1110-1114). Breakpoints re-arm from the SECOND superstep of the
+// resumed run (TestResumeFirstSuperstepPassesBreakpoints).
 func TestCompiledGraph_InterruptBeforeAndAfter(t *testing.T) {
 	g := NewStateGraph()
 	g.AddNode("a", func(_ runtime.Runtime, _ map[string]any) (any, error) {
@@ -498,28 +504,18 @@ func TestCompiledGraph_InterruptBeforeAndAfter(t *testing.T) {
 		t.Fatalf("a should have run")
 	}
 
-	// Resume: advances past interrupt_after("a"), then interrupt_before("b") fires.
+	// Resume: the first resumed superstep passes interrupt_before("b"), so b
+	// runs to completion in one go (Python parity — the previous Go behavior
+	// of pausing again before b diverged from Python's resume mark).
 	res2, err := compiled.InvokeWithOptions(t.Context(), map[string]any{}, Options{ThreadID: "t1", Resume: nil})
 	if err != nil {
 		t.Fatalf("Resume 1: %v", err)
 	}
-	if len(res2.Interrupts) == 0 {
-		t.Fatalf("expected pause before b after first resume")
+	if len(res2.Interrupts) != 0 {
+		t.Fatalf("resume should pass the first superstep's breakpoints, got %+v", res2.Interrupts)
 	}
-	if _, ran := res2.Values["b_ran"]; ran {
-		t.Fatalf("b should NOT have run yet (interrupt_before)")
-	}
-
-	// Resume again: b runs to completion.
-	res3, err := compiled.InvokeWithOptions(t.Context(), map[string]any{}, Options{ThreadID: "t1", Resume: nil})
-	if err != nil {
-		t.Fatalf("Resume 2: %v", err)
-	}
-	if !res3.Values["b_ran"].(bool) {
-		t.Fatalf("b should run after second resume")
-	}
-	if len(res3.Interrupts) != 0 {
-		t.Fatalf("expected no interrupts after final resume, got %+v", res3.Interrupts)
+	if !res2.Values["b_ran"].(bool) {
+		t.Fatalf("b should run after resume")
 	}
 }
 

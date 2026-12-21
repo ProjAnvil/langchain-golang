@@ -507,12 +507,16 @@ func (e *streamEmitter) debugTask(step int, t task, state map[string]any) {
 	if t.arg != nil {
 		input = t.arg
 	}
+	triggers := []string{t.node}
+	if t.trigger != "" {
+		triggers = []string{t.trigger}
+	}
 	if e.modes[StreamDebug] {
 		e.emitDebug(step, "task", map[string]any{
 			"id":       t.id,
 			"name":     t.node,
 			"input":    input,
-			"triggers": []string{t.node},
+			"triggers": triggers,
 		})
 	}
 	if e.modes[StreamTasks] {
@@ -520,7 +524,7 @@ func (e *streamEmitter) debugTask(step int, t task, state map[string]any) {
 			ID:       t.id,
 			Name:     t.node,
 			Input:    input,
-			Triggers: []string{t.node},
+			Triggers: triggers,
 		})
 	}
 }

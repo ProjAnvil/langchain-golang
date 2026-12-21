@@ -806,57 +806,70 @@ func TestResumeMapByNSAddressesRootInterrupt(t *testing.T) {
 	}
 }
 
-// TestInterruptOwnedBy covers the namespace-ownership predicate used by
-// resumeSkipNode: only boundary interrupts owned by the resuming run's own
-// namespace may drive the first-superstep skip.
-func TestInterruptOwnedBy(t *testing.T) {
-	cases := []struct {
-		ownNS, interruptNS string
-		want               bool
-	}{
-		{"", "ask:abc", true},                     // root run, root in-node interrupt
-		{"", "b", true},                           // root run, root boundary interrupt
-		{"", "sub:t1/ask:t2", false},              // root run, subgraph-internal interrupt
-		{"", "sub:t1/b", false},                   // root run, subgraph boundary interrupt
-		{"sub:t1", "sub:t1/ask:t2", true},         // sub run, own in-node interrupt
-		{"sub:t1", "sub:t1/b", true},              // sub run, own boundary interrupt
-		{"sub:t1", "sub:t1/mid:t2/ask:t3", false}, // sub run, grandchild interrupt
-		{"sub:t1", "other:9/ask:t1", false},       // different branch
-		{"sub:t1", "", true},                      // legacy persisted interrupt
-	}
-	for _, c := range cases {
-		if got := interruptOwnedBy(c.ownNS, c.interruptNS); got != c.want {
-			t.Fatalf("interruptOwnedBy(%q, %q) = %v, want %v", c.ownNS, c.interruptNS, got, c.want)
+// TestResumeFirstSuperstepPassesBreakpoints pins the resume mechanism that
+// superseded the old per-node skipNode: EVERY interrupt_before breakpoint is
+// passed on a resumed run's FIRST superstep (Python's versions_seen[INTERRUPT]
+// resume mark, _loop.py:1110-1114) — and the skip applies ONLY to that
+// superstep, so a LATER arrival at the breakpoint node (a loop) pauses
+// normally again.
+func TestResumeFirstSuperstepPassesBreakpoints(t *testing.T) {
+	saver := checkpoint.NewMemorySaver()
+	var aCalls, bCalls int
+	g := NewStateGraph()
+	g.AddReducer("round", func(existing, update any) (any, error) {
+		e, _ := existing.(int)
+		u, _ := update.(int)
+		return e + u, nil
+	})
+	g.AddNode("a", func(_ runtime.Runtime, _ map[string]any) (any, error) {
+		aCalls++
+		return nil, nil
+	})
+	g.AddNode("b", func(_ runtime.Runtime, _ map[string]any) (any, error) {
+		bCalls++
+		return map[string]any{"round": 1}, nil
+	})
+	g.AddEdge(types.START, "a")
+	g.AddEdge("a", "b")
+	g.AddConditionalEdges("b", func(_ runtime.Runtime, state map[string]any) ([]any, error) {
+		if round, _ := state["round"].(int); round >= 2 {
+			return To(types.END), nil
 		}
+		return To("b"), nil
+	})
+	cg, err := g.Compile(WithCheckpointer(saver), WithInterruptBefore("b"))
+	if err != nil {
+		t.Fatalf("Compile() error = %v", err)
 	}
-}
-
-// TestResumeSkipNodeOwnership pins that a subgraph's internal
-// interrupt-before-<node> does not make the parent run skip its own
-// same-named node, while owned and legacy boundary interrupts still do.
-func TestResumeSkipNodeOwnership(t *testing.T) {
-	rootPending := []types.Interrupt{
-		{Value: "v", ID: "interrupt-before-b", NS: "sub:t1/b"}, // child's boundary interrupt
+	ctx := t.Context()
+	paused, err := cg.InvokeWithOptions(ctx, nil, Options{ThreadID: "t"})
+	if err != nil {
+		t.Fatalf("run1 error = %v", err)
 	}
-	if got := resumeSkipNode(rootPending, ""); got != "" {
-		t.Fatalf("resumeSkipNode(child boundary, ownNS root) = %q, want \"\"", got)
+	if len(paused.Interrupts) != 1 || bCalls != 0 {
+		t.Fatalf("run1 = (%v interrupts, b=%d calls), want pause before b", paused.Interrupts, bCalls)
 	}
-	childPending := []types.Interrupt{
-		{Value: "v", ID: "interrupt-before-b", NS: "sub:t1/b"},
+	// The resume passes the paused-at breakpoint: b runs, loops back to b
+	// (round 2) and pauses there — the skip was first-superstep-only.
+	resumed, err := cg.InvokeWithOptions(ctx, nil, Options{ThreadID: "t"})
+	if err != nil {
+		t.Fatalf("resume error = %v", err)
 	}
-	if got := resumeSkipNode(childPending, "sub:t1"); got != "b" {
-		t.Fatalf("resumeSkipNode(own boundary, ownNS sub:t1) = %q, want %q", got, "b")
+	if bCalls != 1 {
+		t.Fatalf("bCalls = %d, want 1 (resume passed the breakpoint)", bCalls)
 	}
-	legacy := []types.Interrupt{
-		{Value: "v", ID: "interrupt-before-b", NS: ""}, // pre-NS persisted data
+	if len(resumed.Interrupts) != 1 {
+		t.Fatalf("resume Interrupts = %v, want the second-arrival pause at b", resumed.Interrupts)
 	}
-	if got := resumeSkipNode(legacy, ""); got != "b" {
-		t.Fatalf("resumeSkipNode(legacy boundary, ownNS root) = %q, want %q", got, "b")
+	// Final resume: the second b runs, loop exits.
+	done, err := cg.InvokeWithOptions(ctx, nil, Options{ThreadID: "t"})
+	if err != nil {
+		t.Fatalf("final resume error = %v", err)
 	}
-	nonBoundary := []types.Interrupt{
-		{Value: "v", ID: "ask-1", NS: "ask:t1"},
+	if bCalls != 2 || aCalls != 1 {
+		t.Fatalf("final: a=%d b=%d, want 1/2", aCalls, bCalls)
 	}
-	if got := resumeSkipNode(nonBoundary, ""); got != "" {
-		t.Fatalf("resumeSkipNode(in-node interrupt) = %q, want \"\"", got)
+	if done.Values["round"].(int) != 2 {
+		t.Fatalf("round = %v, want 2", done.Values["round"])
 	}
 }

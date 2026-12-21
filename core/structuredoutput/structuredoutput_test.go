@@ -199,10 +199,11 @@ type person struct {
 }
 
 type testStructuredModel struct {
-	response     messages.Message
-	err          error
-	capabilities language.ChatModelCapabilities
-	recorded     *structuredCall
+	response        messages.Message
+	err             error
+	capabilities    language.ChatModelCapabilities
+	recorded        *structuredCall
+	jsonModeEnabled *bool
 }
 
 type structuredCall struct {
@@ -277,4 +278,27 @@ func (m testStructuredModel) WithStructuredOutput(
 		*m.recorded = structuredCall{name: name, schema: outputSchema, strict: strict}
 	}
 	return m
+}
+
+func (m testStructuredModel) WithJSONMode() testStructuredModel {
+	if m.jsonModeEnabled != nil {
+		*m.jsonModeEnabled = true
+	}
+	return m
+}
+
+// testNoJSONModeModel satisfies JSONSchemaModel but deliberately lacks
+// WithJSONMode so MethodJSONMode must fail the JSONModeModel assertion.
+type testNoJSONModeModel struct {
+	testStructuredModel
+}
+
+func (m testNoJSONModeModel) WithStructuredOutput(
+	name string,
+	outputSchema schema.Schema,
+	strict bool,
+) testNoJSONModeModel {
+	return testNoJSONModeModel{
+		m.testStructuredModel.WithStructuredOutput(name, outputSchema, strict),
+	}
 }

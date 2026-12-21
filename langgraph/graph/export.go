@@ -122,12 +122,19 @@ func (g *StateGraph) GetGraph(opts ...GetGraphOption) runnables.Graph {
 	for _, je := range g.joinEdges {
 		joins = append(joins, joinMeta{parents: je.parents, child: je.child})
 	}
+	builderDeferred := map[string]bool{}
+	for name, policies := range g.policies {
+		if policies.Defer {
+			builderDeferred[name] = true
+		}
+	}
 	out := exportGraph(exportParams{
 		nodes:        g.nodes,
 		edges:        g.edges,
 		conditional:  g.conditional,
 		pathMaps:     g.pathMaps,
 		joins:        joins,
+		deferred:     builderDeferred,
 		entry:        g.entry,
 		entryRouter:  g.entryRouter,
 		entryPathMap: g.entryPathMap,
@@ -154,6 +161,7 @@ func (g *CompiledGraph) GetGraph(opts ...GetGraphOption) runnables.Graph {
 		conditional:     g.conditional,
 		pathMaps:        g.pathMaps,
 		joins:           g.joins,
+		deferred:        g.deferred,
 		entry:           g.entry,
 		entryRouter:     g.entryRouter,
 		entryPathMap:    g.entryPathMap,
@@ -185,11 +193,15 @@ func (g *CompiledGraph) DrawMermaid(opts ...runnables.MermaidOption) string {
 // exportParams carries the builder/compiled metadata exportGraph assembles
 // into a runnables.Graph.
 type exportParams struct {
-	nodes        map[string]NodeFunc
-	edges        map[string][]string
-	conditional  map[string]ConditionalEdge
-	pathMaps     map[string]map[string]string
-	joins        []joinMeta
+	nodes       map[string]NodeFunc
+	edges       map[string][]string
+	conditional map[string]ConditionalEdge
+	pathMaps    map[string]map[string]string
+	joins       []joinMeta
+	// deferred names the deferred (NodePolicies.Defer) nodes: they export
+	// with `defer: true` metadata (Python's draw_graph,
+	// pregel/_draw.py:192-224).
+	deferred     map[string]bool
 	entry        string
 	entryRouter  ConditionalEdge
 	entryPathMap map[string]string
@@ -220,7 +232,7 @@ func exportGraph(p exportParams) runnables.Graph {
 			ID:       name,
 			Name:     name,
 			Type:     "node",
-			Metadata: nodeMetadata(name, p.bounds[name], p.interruptBefore, p.interruptAfter),
+			Metadata: nodeMetadata(name, p.bounds[name], p.interruptBefore, p.interruptAfter, p.deferred[name]),
 		})
 	}
 	addEdge := func(source, target, label string, conditional bool) {
@@ -281,12 +293,19 @@ func interruptMetadata(name string, before, after map[string]bool) map[string]an
 }
 
 // nodeMetadata returns the exported metadata for a node: the `__interrupt`
-// boundary stamp plus the `__tools` stamp when the node's bound object lists
-// tool names. Python assembles one metadata dict per node in draw_graph
-// (pregel/_draw.py:225-236), stamping __interrupt first and __tools second;
-// the keys are distinct so both can coexist. Nil when neither applies.
-func nodeMetadata(name string, bound any, before, after map[string]bool) map[string]any {
+// boundary stamp, the `defer: true` stamp for deferred nodes, and the
+// `__tools` stamp when the node's bound object lists tool names. Python
+// assembles one metadata dict per node in draw_graph (pregel/_draw.py:192-236),
+// stamping `defer`, __interrupt, and __tools; the keys are distinct so all
+// can coexist. Nil when none applies.
+func nodeMetadata(name string, bound any, before, after map[string]bool, isDeferred bool) map[string]any {
 	metadata := interruptMetadata(name, before, after)
+	if isDeferred {
+		if metadata == nil {
+			metadata = map[string]any{}
+		}
+		metadata["defer"] = true
+	}
 	if names, ok := boundToolNames(bound); ok {
 		if metadata == nil {
 			metadata = map[string]any{}

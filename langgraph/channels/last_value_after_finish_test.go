@@ -1,6 +1,7 @@
 package channels
 
 import (
+	"encoding/json"
 	"errors"
 	"testing"
 )
@@ -174,5 +175,44 @@ func TestLastValueAfterFinishCheckpointRoundTrip(t *testing.T) {
 	// FromCheckpoint(nil) is the omitted-channel restore: a fresh channel.
 	if fresh := NewLastValueAfterFinish().FromCheckpoint(nil); fresh.IsAvailable() {
 		t.Fatal("FromCheckpoint(nil) must produce an empty channel")
+	}
+	// The typed state (the pre-map Checkpoint payload) is still accepted, so
+	// in-memory callers predating the JSON-native shape keep working.
+	if typed := NewLastValueAfterFinish().FromCheckpoint(LastValueAfterFinishState{Value: "t", Finished: true}); !typed.IsAvailable() {
+		t.Fatal("FromCheckpoint(LastValueAfterFinishState) lost availability")
+	}
+	// A foreign payload starts empty (Python's `is not MISSING` guard keeps
+	// only known shapes usable).
+	if foreign := NewLastValueAfterFinish().FromCheckpoint(42); foreign.IsAvailable() {
+		t.Fatal("FromCheckpoint(foreign) must produce an empty channel")
+	}
+}
+
+// The Checkpoint payload is JSON-native: it round-trips through encoding/json
+// (what the sqlite/postgres savers do) and the decoded map restores
+// identically — the shape that lets a held deferred-node arm survive a
+// checkpoint round trip through a persistent saver.
+func TestLastValueAfterFinishCheckpointJSONRoundTrip(t *testing.T) {
+	c := NewLastValueAfterFinish()
+	_, _ = c.Update([]any{"held"})
+	v, ok := c.Checkpoint()
+	if !ok {
+		t.Fatal("Checkpoint: ok = false, want true")
+	}
+	data, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	var decoded any
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	restored := NewLastValueAfterFinish().FromCheckpoint(decoded)
+	if restored.IsAvailable() {
+		t.Fatal("restored unfinished channel available, want buffered-only")
+	}
+	restored.(interface{ Finish() bool }).Finish()
+	if got, err := restored.Get(); err != nil || got != "held" {
+		t.Fatalf("restored Get = (%v, %v), want (held, nil)", got, err)
 	}
 }

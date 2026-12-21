@@ -25,10 +25,13 @@ type LastValueAfterFinishState struct {
 // same way the executor reaches Barrier.Consume — via an
 // `interface{ Finish() bool }` / `interface{ Consume() bool }` assertion.
 //
-// Known divergence (shared with EphemeralValue, see ephemeral.go:17-23): the
-// Go executor's edge-driven loop has no finish broadcast, so nothing calls
-// Finish automatically at run end; the channel is a building block for
-// consumers that drive Finish/Consume explicitly.
+// The graph executor uses this channel for `defer=True` nodes: each deferred
+// node gets a `branch:to:<node>` LastValueAfterFinish prototype registered at
+// Compile time (Python's attach_node, graph/state.py:1530-1535), routing
+// writes into the node arm it, and the executor broadcasts Finish at the
+// quiet points of the run (Python's apply_writes tail, pregel/_algo.py:336-343),
+// which dispatches the held node once every other superstep task has
+// completed.
 func NewLastValueAfterFinish() Channel {
 	return &lastValueAfterFinish{}
 }
@@ -54,21 +57,45 @@ func (c *lastValueAfterFinish) IsAvailable() bool {
 	return c.set && c.finished
 }
 
+// Checkpoint persists the buffered value plus the finish flag as a JSON-native
+// map ("value"/"finished"), mirroring Python's `(value, finished)` tuple. The
+// map shape (not a struct) keeps the payload encodable by every saver,
+// including the JSON serde registry (which only serializes JSON-native values
+// and registered envelope types); the value itself must likewise be
+// serde-encodable, which holds for executor-produced arms (the types.START
+// string). An empty channel is omitted from the checkpoint, matching the
+// other channels' empty-omit contract.
 func (c *lastValueAfterFinish) Checkpoint() (any, bool) {
 	if !c.set {
 		return nil, false
 	}
-	return LastValueAfterFinishState{Value: c.value, Finished: c.finished}, true
+	return map[string]any{"value": c.value, "finished": c.finished}, true
 }
 
+// FromCheckpoint restores a channel from a Checkpoint payload. Accepted
+// shapes: nil (the omitted-channel restore: a fresh channel), the JSON-native
+// map {"value", "finished"} this type's Checkpoint returns (as stored, and as
+// JSON-decoded by the savers), and the typed LastValueAfterFinishState
+// (in-memory callers predating the map shape). Anything else starts empty,
+// mirroring Python's `if checkpoint is not MISSING` guard.
 func (c *lastValueAfterFinish) FromCheckpoint(value any) Channel {
-	st, ok := value.(LastValueAfterFinishState)
-	if !ok {
-		// nil (omitted channel) or a foreign payload: start empty, mirroring
-		// Python's `if checkpoint is not MISSING` guard.
+	switch st := value.(type) {
+	case LastValueAfterFinishState:
+		return &lastValueAfterFinish{value: st.Value, set: true, finished: st.Finished}
+	case map[string]any:
+		out := &lastValueAfterFinish{}
+		if v, ok := st["value"]; ok {
+			out.value = v
+			out.set = true
+		}
+		if f, ok := st["finished"].(bool); ok {
+			out.finished = f
+		}
+		return out
+	default:
+		// nil (omitted channel) or a foreign payload: start empty.
 		return &lastValueAfterFinish{}
 	}
-	return &lastValueAfterFinish{value: st.Value, set: true, finished: st.Finished}
 }
 
 // Finish marks the buffered value available, mirroring Python's finish():

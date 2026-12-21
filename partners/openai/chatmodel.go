@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/projanvil/langchain-golang/core/caches"
 	"github.com/projanvil/langchain-golang/core/callbacks"
 	"github.com/projanvil/langchain-golang/core/language"
 	"github.com/projanvil/langchain-golang/core/messages"
@@ -149,6 +150,32 @@ func (m ChatModel) Invoke(
 		return messages.Message{}, err
 	}
 
+	// Global LLM cache consult-before-request (Python _generate_with_cache,
+	// chat_models.py:2121-2146): the Go adapter carries no per-model cache,
+	// so the resolved cache is the global one (llm_cache = get_llm_cache(),
+	// the `self.cache is None` branch). A hit replays the cached message
+	// through chat_model_end and never reaches the provider — and therefore
+	// never acquires the rate limiter, which is applied only after the cache
+	// check (chat_models.py:2153-2157: "we usually don't want to rate limit
+	// cache lookups, but we do want to rate limit API requests").
+	if message, hit, err := m.lookupGlobalCache(ctx, input); err != nil {
+		_ = emit(ctx, cfg, callbacks.EventChatModelError, input, nil, err)
+		return messages.Message{}, err
+	} else if hit {
+		if err := emit(ctx, cfg, callbacks.EventChatModelEnd, nil, message, nil); err != nil {
+			return messages.Message{}, err
+		}
+		return message, nil
+	}
+
+	// Rate limiter acquire (Python chat_models.py:2156-2157): blocking until
+	// a token is available, before the request; ctx cancellation aborts the
+	// wait (the Go analog of Python's blocking acquire).
+	if err := m.acquireRateLimit(ctx); err != nil {
+		_ = emit(ctx, cfg, callbacks.EventChatModelError, input, nil, err)
+		return messages.Message{}, err
+	}
+
 	response, err := m.createResponse(ctx, input)
 	if err != nil {
 		// chat_model_error carries the model input (#41820, Python
@@ -159,6 +186,13 @@ func (m ChatModel) Invoke(
 	}
 
 	message := response.toMessage()
+	// Global LLM cache update-after (Python chat_models.py:2281-2282): the
+	// generation is stored only after a successful request, so a failed call
+	// never poisons the cache.
+	if err := m.storeGlobalCache(ctx, input, message); err != nil {
+		_ = emit(ctx, cfg, callbacks.EventChatModelError, input, nil, err)
+		return messages.Message{}, err
+	}
 	if err := emit(ctx, cfg, callbacks.EventChatModelEnd, nil, message, nil); err != nil {
 		return messages.Message{}, err
 	}
@@ -183,6 +217,18 @@ func (m ChatModel) Stream(
 ) (runnables.Stream[messages.Message], error) {
 	cfg := runnables.NewConfig(opts...)
 	if err := emit(ctx, cfg, callbacks.EventChatModelStart, input, nil, nil); err != nil {
+		return nil, err
+	}
+	// Rate limiter acquire before the stream request is opened, on both the
+	// Responses and Chat Completions APIs (Python stream(), chat_models.py:
+	// 918-919: acquire blocking right after on_chat_model_start, before the
+	// first event is pumped). Streaming skips the global cache entirely: the
+	// Python stream path drives self._stream directly, without the
+	// consult-before/update-after of _generate_with_cache — the caching
+	// abstraction does not support streaming (the xfailed
+	// test_global_cache_stream, test_cache.py:256-272).
+	if err := m.acquireRateLimit(ctx); err != nil {
+		_ = emit(ctx, cfg, callbacks.EventChatModelError, input, nil, err)
 		return nil, err
 	}
 	var stream runnables.Stream[messages.Message]
@@ -696,6 +742,189 @@ func (m ChatModel) Capabilities() language.ChatModelCapabilities {
 // middleware (e.g. SummarizationMiddleware) to tune provider-specific
 // behavior. Mirrors Python's `BaseChatModel._llm_type` attribute.
 func (m ChatModel) LLMType() string { return "openai-chat" }
+
+// acquireRateLimit blocks until the configured limiter (modelconfig
+// WithRateLimiter) admits the request, mirroring Python BaseChatModel's
+// rate_limiter.acquire(blocking=True) call sites: after the cache lookup and
+// before the provider request in _generate_with_cache (chat_models.py:
+// 2153-2157), and before the stream request is opened in stream()
+// (chat_models.py:918-919). Python's blocking loop polls until tokens are
+// available and cannot be interrupted; the Go port threads ctx so a cancelled
+// call aborts the wait with the context error instead of waiting out the
+// token window.
+func (m ChatModel) acquireRateLimit(ctx context.Context) error {
+	if m.config.RateLimiter == nil {
+		return nil
+	}
+	if _, err := m.config.RateLimiter.Acquire(ctx, true); err != nil {
+		return fmt.Errorf("openai %s: rate limiter acquire: %w", m.config.Model, err)
+	}
+	return nil
+}
+
+// lookupGlobalCache consults the global LLM cache (core/caches.SetLLMCache /
+// GetLLMCache) before a request, mirroring the global-cache branch of
+// _generate_with_cache (chat_models.py:2121-2146): the model carries no
+// per-model cache, so the resolved cache is the global one and caching is
+// always on (Python's check_cache = self.cache is not False with no explicit
+// False). The key is (prompt, llmString); a hit converts the stored
+// generations back into the message Python's _convert_cached_generations
+// would replay (chat_models.py:1560-1599): the stored chat generation's
+// message, or a plain AI text message built from Text with generation_info
+// as response metadata for text-only entries.
+func (m ChatModel) lookupGlobalCache(
+	ctx context.Context,
+	input []messages.Message,
+) (messages.Message, bool, error) {
+	cache := caches.GetLLMCache()
+	if cache == nil {
+		return messages.Message{}, false, nil
+	}
+	prompt, err := cachePromptKey(input)
+	if err != nil {
+		return messages.Message{}, false, err
+	}
+	generations, ok, err := cache.Lookup(ctx, prompt, m.llmCacheKey())
+	if err != nil || !ok || len(generations) == 0 {
+		return messages.Message{}, false, err
+	}
+	generation := generations[0]
+	if generation.Message != nil {
+		return *generation.Message, true, nil
+	}
+	msg := messages.AI(generation.Text)
+	if generation.GenerationInfo != nil {
+		msg.ResponseMetadata = maps.Clone(generation.GenerationInfo)
+	}
+	return msg, true, nil
+}
+
+// storeGlobalCache updates the global LLM cache after a successful invoke,
+// mirroring Python's update-after (chat_models.py:2281-2282). The assistant
+// message rides Generation.Message (Python's ChatGeneration.message) so hits
+// reconstruct tool calls and metadata; Text keeps the plain content for
+// text-only consumers.
+func (m ChatModel) storeGlobalCache(
+	ctx context.Context,
+	input []messages.Message,
+	message messages.Message,
+) error {
+	cache := caches.GetLLMCache()
+	if cache == nil {
+		return nil
+	}
+	prompt, err := cachePromptKey(input)
+	if err != nil {
+		return err
+	}
+	msg := message
+	return cache.Update(ctx, prompt, m.llmCacheKey(), []caches.Generation{{
+		Text:    msg.Content,
+		Message: &msg,
+	}})
+}
+
+// cachePromptKey serializes the input messages for the cache prompt, mirroring
+// Python's prompt normalization (chat_models.py:2129-2137): each message id is
+// stripped before encoding — dumps(normalized_messages) over
+// msg.model_copy(update={"id": None}) — so functionally identical messages
+// with different ids share one cache entry (test_cache.py:484-510). Go's
+// analog of Python's dumps is the message JSON codec.
+func cachePromptKey(input []messages.Message) (string, error) {
+	normalized := make([]messages.Message, len(input))
+	for i, msg := range input {
+		if msg.ID != "" {
+			msg.ID = ""
+		}
+		normalized[i] = msg
+	}
+	encoded, err := json.Marshal(normalized)
+	if err != nil {
+		return "", fmt.Errorf("openai: cache prompt serialization: %w", err)
+	}
+	return string(encoded), nil
+}
+
+// llmCacheKey builds the llm_string half of the global-cache key, mirroring
+// BaseChatModel._get_llm_string (chat_models.py:1733-1745): the serialized
+// model representation, then "---", then the sorted invocation params (stop —
+// the only per-call param Python threads through; the Go adapter carries none
+// per call). The representation covers the configuration that shapes a
+// request — model identity, sampling knobs, tools, tool choice, response
+// format, reasoning knobs, and the Extra passthrough (the model_kwargs
+// analog) — encoded as canonical JSON (encoding/json sorts map keys, the
+// sort_keys=True analog). Credentials, endpoints, HTTP clients, and the rate
+// limiter are excluded: Python serializes neither secrets nor client objects,
+// rate_limiter rides exclude=True (chat_models.py:402), and
+// test_rate_limiting.py:212-224 pins that limiter information is not part of
+// the cache key.
+func (m ChatModel) llmCacheKey() string {
+	repr := map[string]any{
+		"llm_type":          m.LLMType(),
+		"model":             m.config.Model,
+		"extra":             m.config.Extra,
+		"temperature":       m.config.Temperature,
+		"max_tokens":        m.config.MaxTokens,
+		"top_p":             m.topP,
+		"seed":              m.seed,
+		"presence_penalty":  m.presencePenalty,
+		"frequency_penalty": m.frequencyPenalty,
+		"logit_bias":        m.logitBias,
+		"n":                 m.n,
+		"logprobs":          m.logprobs,
+		"top_logprobs":      m.topLogprobs,
+		"reasoning_effort":  m.reasoningEffort,
+		"verbosity":         m.verbosity,
+		"store":             m.store,
+	}
+	if m.chatCompletions {
+		repr["api"] = "chat-completions"
+	} else {
+		repr["api"] = "responses"
+	}
+	toolNames := make([]string, 0, len(m.boundTools))
+	for _, tool := range m.boundTools {
+		toolNames = append(toolNames, tool.Name())
+	}
+	if len(toolNames) > 0 {
+		repr["tools"] = toolNames
+	}
+	if m.structuredOutput != nil {
+		repr["structured_output"] = map[string]any{
+			"name":   m.structuredOutput.Name,
+			"schema": m.structuredOutput.Schema,
+			"strict": m.structuredOutput.Strict,
+		}
+	}
+	if m.responseFormat != nil {
+		repr["response_format"] = m.responseFormat
+	}
+	if m.toolChoice != nil {
+		repr["tool_choice"] = m.toolChoice.value
+	}
+	if m.parallelToolCalls != nil {
+		repr["parallel_tool_calls"] = *m.parallelToolCalls
+	}
+	if key, ok := m.PromptCacheKey(); ok {
+		repr["prompt_cache_key"] = key
+	}
+	encoded, err := json.Marshal(repr)
+	if err != nil {
+		// Unreachable for JSON-shaped configuration; degrade to the model
+		// identity rather than failing the call over a cache key.
+		return m.LLMType() + "---" + m.config.Model
+	}
+	// The params section mirrors str(sorted({**kwargs, "stop": stop}.items()))
+	// — canonical JSON of the stop-shaped param map (Python's
+	// {**kwargs, "stop": stop} with sorted items; the adapter carries stop as
+	// model state, WithStop).
+	var stopParam []string
+	if len(m.stop) > 0 {
+		stopParam = m.stop
+	}
+	params, _ := json.Marshal(map[string]any{"stop": stopParam})
+	return string(encoded) + "---" + string(params)
+}
 
 func (m ChatModel) createResponse(
 	ctx context.Context,

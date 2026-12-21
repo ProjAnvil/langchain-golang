@@ -7,6 +7,7 @@ import (
 
 	"github.com/projanvil/langchain-golang/langgraph/channels"
 	"github.com/projanvil/langchain-golang/langgraph/checkpoint"
+	"github.com/projanvil/langchain-golang/langgraph/types"
 )
 
 // inputNodeName attributes the initial/new-turn input write batch in the
@@ -84,13 +85,14 @@ func (rs *runState) restore(cp checkpoint.Checkpoint) {
 }
 
 // snapshot returns the externally visible graph state: the current value of
-// every available channel, minus join barrier channels (control plane; Python
-// likewise excludes them from output_keys). Keys whose channel is empty
+// every available channel, minus control-plane channels (join barriers and
+// deferred-node arm channels; Python likewise excludes join keys and
+// branch:to:* channels from output_keys). Keys whose channel is empty
 // (never written, or expired) are absent.
 func (rs *runState) snapshot() map[string]any {
 	out := make(map[string]any, len(rs.channels))
 	for key, ch := range rs.channels {
-		if isJoinKey(rs.protos, key) {
+		if isControlKey(rs.protos, key) {
 			continue
 		}
 		if v, err := ch.Get(); err == nil {
@@ -240,7 +242,7 @@ func (rs *runState) applyWrites(writes []taskWrites) (bool, error) {
 		if changed {
 			rs.versions[key] = nextVersion
 			rs.updatedChannels[key] = true
-			if !isJoinKey(rs.protos, key) {
+			if !isControlKey(rs.protos, key) {
 				anyChanged = true
 			}
 		}
@@ -261,7 +263,7 @@ func (rs *runState) applyWrites(writes []taskWrites) (bool, error) {
 		if changed {
 			rs.versions[key] = nextVersion
 			rs.updatedChannels[key] = true
-			if !isJoinKey(rs.protos, key) {
+			if !isControlKey(rs.protos, key) {
 				anyChanged = true
 			}
 		}
@@ -286,13 +288,74 @@ func (rs *runState) applyWrites(writes []taskWrites) (bool, error) {
 	return anyChanged, nil
 }
 
-// isJoinKey reports whether key's registered channel prototype is a join
-// *channels.Barrier — control-plane state hidden from every user-visible
-// state view (snapshots, node inputs, stream chunks). Checkpoint persistence
-// (channelValues) deliberately does NOT consult it.
-func isJoinKey(protos map[string]channels.Channel, key string) bool {
-	_, ok := protos[key].(*channels.Barrier)
+// isControlKey reports whether key is executor-owned control-plane state: a
+// join barrier (channels.Barrier, Python's NamedBarrierValue) or a deferred
+// node's finish-gated arm channel (branch:to:<node>, a LastValueAfterFinish
+// — recognized structurally by its Finish hook, the same assertion the
+// executor uses to broadcast finish). Like join keys, arm channels are
+// hidden from every user-visible state view (snapshots, node inputs, stream
+// chunks, GetState values) while their state still persists in checkpoints
+// (channelValues does not filter).
+func isControlKey(protos map[string]channels.Channel, key string) bool {
+	proto := protos[key]
+	if proto == nil {
+		return false
+	}
+	if _, ok := proto.(*channels.Barrier); ok {
+		return true
+	}
+	_, ok := proto.(interface{ Finish() bool })
 	return ok
+}
+
+// armDeferred writes one deferred destination's arm (its branch:to:<node>
+// channel, Python's branch:to: write from the predecessor's writers,
+// graph/state.py:1558-1564): the value is stored but NOT available — Python's
+// LastValueAfterFinish keeps finished=False until the run's finish broadcast.
+// Repeat arms coalesce (last write wins) and the version bumps so a resume's
+// trigger bookkeeping (versions vs versions-seen) stays consistent.
+func (rs *runState) armDeferred(key string) error {
+	ch := rs.channelFor(key)
+	changed, err := ch.Update([]any{types.START})
+	if err != nil {
+		return fmt.Errorf("graph: arming deferred node channel %q: %w", key, err)
+	}
+	if !changed {
+		return nil
+	}
+	var nextVersion int64 = 1
+	for _, v := range rs.versions {
+		if v >= nextVersion {
+			nextVersion = v + 1
+		}
+	}
+	rs.versions[key] = nextVersion
+	return nil
+}
+
+// finishChannels broadcasts the end-of-run finish to every finish-gated
+// channel (Python's apply_writes tail, pregel/_algo.py:336-343: "If this is
+// (tentatively) the last superstep, notify all channels of finish"). A
+// LastValueAfterFinish arm channel holding a value flips to available, which
+// is what dispatches the armed deferred node in the next superstep. Version
+// bumps follow Python (each finished channel advances to next_version so
+// versions-seen bookkeeping sees the trigger as fresh).
+func (rs *runState) finishChannels() {
+	var nextVersion int64 = 1
+	for _, v := range rs.versions {
+		if v >= nextVersion {
+			nextVersion = v + 1
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(rs.channels)) {
+		fin, ok := rs.channels[key].(interface{ Finish() bool })
+		if !ok {
+			continue
+		}
+		if fin.Finish() {
+			rs.versions[key] = nextVersion
+		}
+	}
 }
 
 func cloneSeen(seen map[string]map[string]int64) map[string]map[string]int64 {
