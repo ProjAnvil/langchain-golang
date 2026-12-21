@@ -840,3 +840,39 @@ Semantics locked to Python:
 Testability: typed nodes are plain functions over structs — unit-test them
 without touching the graph, and decode any dynamic snapshot in tests via
 `graph.DecodeState[S]`.
+
+### Update semantics and partial updates
+
+A `TypedNode` return writes **every** declared field — Python's model-return
+behavior. Returning a fresh struct literal writes the zero value of each
+unset field, wiping LastValue channels; returning the decoded-and-mutated
+state re-writes every current value (and double-appends under reducers —
+return deltas there). Python's mainstream escape, returning a partial dict
+of only the changed keys, has two typed spellings:
+
+```go
+// TypedUpdate: nil pointer fields skip the write; non-nil write through
+// (including to a zero value). The Python partial-dict analog.
+type delta struct {
+    Note  *string  `json:"note"`  // nil → untouched
+    Total *int     `json:"total"` // *zero → writes 0
+}
+g.AddNode("patch", graph.TypedUpdate(func(rt runtime.Runtime, s State) (delta, error) {
+    return delta{Total: ptr(0)}, nil
+}))
+
+// TypedNodeWith: a per-node subset schema; the node sees and writes
+// exactly U's fields (all of them, zero values included).
+type view struct {
+    Items []string `json:"items"`
+}
+g.AddNode("append", graph.TypedNodeWith[State](func(rt runtime.Runtime, v view) (view, error) {
+    return view{Items: []string{"x"}}, nil
+}))
+```
+
+Both constructors validate U ⊆ S — a mistyped json tag fails the node with
+an error naming the orphan key (the Go core auto-creates channels for
+unknown keys where Python warns and drops the write, so the validation
+catches what would silently persist). A dynamic per-call key set has no
+typed spelling; use the dynamic `NodeFunc` layer for that.

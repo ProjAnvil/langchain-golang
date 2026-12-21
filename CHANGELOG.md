@@ -4,6 +4,10 @@ All notable changes to this project. Format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+### Added
+
+- langgraph/graph: `TypedUpdate[S, U]` — the typed spelling of Python's mainstream partial-update pattern (a node returning a dict of only the changed keys): nil pointer fields on U skip the write, non-nil pointers write through dereferenced (including to a zero value). `TypedNodeWith` and `TypedUpdate` validate U ⊆ S at construction and fail loudly on a mistyped json tag — the Go core auto-creates channels for unknown keys where Python warns and drops the write, so an orphan key would otherwise persist silently in state (issue #7). `TypedNode`'s doc comment now states the full boundary contract (all-fields overwrite, zero-value wipes, the delta discipline under reducers).
+
 ## [0.18.1] - 2026-12-21
 
 Typed codec performance (issue #6).

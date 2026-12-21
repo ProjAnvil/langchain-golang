@@ -502,3 +502,43 @@ func encodeStruct(src reflect.Value) (map[string]any, error) {
 }
 
 var mapStringAnyType = reflect.TypeOf(map[string]any{})
+
+// encodePartialUpdate flattens a typed partial update: nil POINTER fields
+// are skipped (the field was not written this call); every other declared
+// field writes through, non-nil pointers included. This is the encode side
+// of TypedUpdate — the Go spelling of Python's partial-dict node return
+// (issue #7), where the dict's key set is dynamic per call and the struct's
+// pointer-nil-ness carries the same "not written" information statically.
+func encodePartialUpdate(v any) (map[string]any, error) {
+	if v == nil {
+		return map[string]any{}, nil
+	}
+	rv := reflect.ValueOf(v)
+	for rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return map[string]any{}, nil
+		}
+		rv = rv.Elem()
+	}
+	if rv.Kind() != reflect.Struct {
+		return nil, fmt.Errorf("graph: encodePartialUpdate needs a struct update, got %T", v)
+	}
+	out := map[string]any{}
+	for _, f := range layoutOf(rv.Type()).fields {
+		field := fieldByIndexChainAlloc(rv, f.path)
+		if !field.IsValid() {
+			continue
+		}
+		if field.Kind() == reflect.Pointer {
+			if field.IsNil() {
+				continue
+			}
+			// Write the pointed-to value, not the pointer: channels hold
+			// values (a *int in an int channel breaks the next decode).
+			out[f.key] = field.Elem().Interface()
+			continue
+		}
+		out[f.key] = field.Interface()
+	}
+	return out, nil
+}

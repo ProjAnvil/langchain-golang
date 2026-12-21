@@ -723,3 +723,13 @@ Python 的 `StateGraph` 是泛型（`Generic[StateT, ContextT, InputT, OutputT]`
 - 可观测性：`cg.State` / `cg.StateHistory` 把快照解码为 S；`cg.StreamValues` 逐 values chunk 解码
 - 编解码基于反射（json tag 对应 channel 键；未知键忽略、缺失键零值——pydantic 默认宽容姿态），转换失败会点名 state 键；可用自定义 `graph.Codec` 收紧校验
 - 可测试性：类型化节点是普通 struct 函数，可脱离图直接单测；`graph.DecodeState[S]` 可在测试里解码任意动态快照
+
+
+### 更新语义与 partial update
+
+`TypedNode` 返回值写入**全部**声明字段（Python 模型返回行为）：新构造的字面量会把未设字段写零值（清空 LastValue channel）；返回解码后改过的 state 则重写全部现值（reducer 下双重追加——应返回增量）。Python 主流的"只返回改动键的 dict"有两种类型化拼法：
+
+- `TypedUpdate[S, U]`：nil 指针字段跳过写入，非 nil 解引用写入（含写零值）——partial-dict 对应物
+- `TypedNodeWith[S, U]`：per-node 子集 schema，节点只见/只写 U 的字段（全量，含零值）
+
+两者都做 U ⊆ S 校验——json tag 拼错会在节点上点名报错（Go 内核对未知键自动建 channel，Python 是警告后丢弃，校验拦住会静默持久化的孤儿键）。动态的每调用键集没有类型化拼法，用动态 `NodeFunc` 层。
