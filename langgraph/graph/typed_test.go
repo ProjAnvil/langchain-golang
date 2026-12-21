@@ -1063,3 +1063,60 @@ func TestTypedContextDecodesBag(t *testing.T) {
 		t.Error("ContextOf must miss without a configured context")
 	}
 }
+
+// TestCodecPointerEmbeddedStructDecode pins the embedded-chain allocation:
+// a pointer-embedded struct decodes its promoted fields by allocating the
+// nil embedding.
+func TestCodecPointerEmbeddedStructDecode(t *testing.T) {
+	type PtrBase struct {
+		Messages []string `json:"messages"`
+	}
+	type PtrState struct {
+		*PtrBase
+		Total int `json:"total"`
+	}
+	got, err := DecodeState[PtrState](map[string]any{
+		"messages": []any{"hello"},
+		"total":    float64(2),
+	})
+	if err != nil {
+		t.Fatalf("DecodeState: %v", err)
+	}
+	if got.PtrBase == nil || strings.Join(got.Messages, ",") != "hello" {
+		t.Errorf("pointer-embedded decode = %+v", got.PtrBase)
+	}
+	if got.Total != 2 {
+		t.Errorf("total = %d", got.Total)
+	}
+	m, err := EncodeUpdate(got)
+	if err != nil {
+		t.Fatalf("EncodeUpdate: %v", err)
+	}
+	if strings.Join(m["messages"].([]string), ",") != "hello" {
+		t.Errorf("encoded messages = %v", m["messages"])
+	}
+}
+
+// TestSharedCodecSkipsBoundaryCopy pins the Shared posture (issue #6): a
+// ReflectCodec with Shared decodes aliasing values (the TypedDict read-only
+// contract) while the zero-value codec keeps detaching (pydantic parity).
+func TestSharedCodecSkipsBoundaryCopy(t *testing.T) {
+	shared := []string{"a"}
+	var got typedOrderState
+	if err := (ReflectCodec{Shared: true}).DecodeState(map[string]any{"items": shared}, &got); err != nil {
+		t.Fatalf("DecodeState: %v", err)
+	}
+	got.Items[0] = "mutated"
+	if shared[0] != "mutated" {
+		t.Error("Shared decode must alias the channel-owned value (read-only contract)")
+	}
+
+	copied, err := DecodeState[typedOrderState](map[string]any{"items": shared})
+	if err != nil {
+		t.Fatalf("DecodeState: %v", err)
+	}
+	copied.Items[0] = "again"
+	if shared[0] != "mutated" {
+		t.Error("default codec must keep detaching")
+	}
+}

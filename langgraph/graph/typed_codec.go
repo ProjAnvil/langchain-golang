@@ -41,11 +41,20 @@ type Codec interface {
 	EncodeUpdate(v any) (map[string]any, error)
 }
 
-// ReflectCodec is the default Codec: struct states keyed by json tags.
-type ReflectCodec struct{}
+// ReflectCodec is the default Codec: struct states keyed by json tags. The
+// zero value copies slices and maps at the decode boundary (the pydantic
+// model-construction posture). Set Shared to skip the copies — the
+// TypedDict posture, where the decoded state aliases the channel-owned
+// values and the node MUST treat it as read-only; mutation then corrupts
+// the state other consumers (checkpoints, streams, sibling nodes) see.
+// Read-heavy agent states with large message histories pay the copy per
+// node boundary otherwise (issue #6).
+type ReflectCodec struct {
+	Shared bool
+}
 
 // DecodeState implements Codec.
-func (ReflectCodec) DecodeState(state map[string]any, out any) error {
+func (c ReflectCodec) DecodeState(state map[string]any, out any) error {
 	rv := reflect.ValueOf(out)
 	if rv.Kind() != reflect.Pointer || rv.IsNil() {
 		return fmt.Errorf("graph: DecodeState needs a non-nil pointer, got %T", out)
@@ -65,7 +74,7 @@ func (ReflectCodec) DecodeState(state map[string]any, out any) error {
 	if target.Kind() != reflect.Struct {
 		return fmt.Errorf("graph: DecodeState needs a struct target, got %T", out)
 	}
-	if err := decodeStruct(target, state, ""); err != nil {
+	if err := c.decodeStruct(target, state, ""); err != nil {
 		return err
 	}
 	return nil
@@ -91,10 +100,9 @@ func (ReflectCodec) EncodeUpdate(v any) (map[string]any, error) {
 
 // layoutField is one participating field of a cached struct layout.
 type layoutField struct {
-	index int          // struct field index
-	key   string       // state key
-	typ   reflect.Type // field type
-	embed []int        // field path for promoted (embedded) fields; empty otherwise
+	key  string       // state key
+	typ  reflect.Type // field type
+	path []int        // full field path from the struct root (issue #6: precomputed at layout time, never allocated in the decode/encode hot path)
 }
 
 // structLayout is a struct type's field plan, computed once and cached per
@@ -139,7 +147,7 @@ func layoutOf(t reflect.Type) *structLayout {
 			continue
 		}
 		ownKeys[key] = true
-		fields = append(fields, layoutField{index: i, key: key, typ: f.Type})
+		fields = append(fields, layoutField{key: key, typ: f.Type, path: []int{i}})
 	}
 	for i := range t.NumField() {
 		f := t.Field(i)
@@ -157,10 +165,9 @@ func layoutOf(t reflect.Type) *structLayout {
 			ownKeys[inner.key] = true
 			// Chain the promoted field's path behind the embedding index.
 			fields = append(fields, layoutField{
-				index: i,
-				key:   inner.key,
-				typ:   inner.typ,
-				embed: append([]int{i}, inner.embed...),
+				key:  inner.key,
+				typ:  inner.typ,
+				path: append([]int{i}, inner.path...),
 			})
 		}
 	}
@@ -176,13 +183,14 @@ func hasJSONTag(f reflect.StructField) bool {
 	return ok
 }
 
-// fieldByIndexChain resolves a (possibly embedded) field path. Nil pointers
-// inside an embedded chain yield an invalid Value (encode skips them).
-func fieldByIndexChain(v reflect.Value, chain []int) reflect.Value {
+// fieldByIndexChainAlloc resolves a (possibly embedded) field path on the
+// decode side, allocating nil embedded pointers so a promoted field's value
+// has somewhere to land. Nil pointers yield an invalid Value.
+func fieldByIndexChainAlloc(v reflect.Value, chain []int) reflect.Value {
 	for _, i := range chain {
 		for v.Kind() == reflect.Pointer {
 			if v.IsNil() {
-				return reflect.Value{}
+				v.Set(reflect.New(v.Type().Elem()))
 			}
 			v = v.Elem()
 		}
@@ -208,7 +216,7 @@ func fieldKey(f reflect.StructField) (string, bool) {
 	return f.Name, true
 }
 
-func decodeStruct(dst reflect.Value, src map[string]any, path string) error {
+func (c ReflectCodec) decodeStruct(dst reflect.Value, src map[string]any, path string) error {
 	for _, f := range layoutOf(dst.Type()).fields {
 		value, present := src[f.key]
 		if !present {
@@ -218,11 +226,15 @@ func decodeStruct(dst reflect.Value, src map[string]any, path string) error {
 		if path != "" {
 			fieldPath = path + "." + f.key
 		}
-		converted, err := convertValue(reflect.ValueOf(value), f.typ, fieldPath)
+		converted, err := c.convertValue(reflect.ValueOf(value), f.typ, fieldPath)
 		if err != nil {
 			return err
 		}
-		fieldByIndexChain(dst, append([]int{f.index}, f.embed...)).Set(converted)
+		if len(f.path) == 1 { // hot path: a plain field, no embedding chain
+			dst.Field(f.path[0]).Set(converted)
+		} else {
+			fieldByIndexChainAlloc(dst, f.path).Set(converted)
+		}
 	}
 	return nil
 }
@@ -232,7 +244,7 @@ func decodeStruct(dst reflect.Value, src map[string]any, path string) error {
 // []messages.Message channel assigns straight through), JSON-decoded shapes
 // (nested map[string]any, []any, float64 numbers), and nil into nilable
 // targets.
-func convertValue(src reflect.Value, target reflect.Type, path string) (reflect.Value, error) {
+func (c ReflectCodec) convertValue(src reflect.Value, target reflect.Type, path string) (reflect.Value, error) {
 	if !src.IsValid() || (src.Kind() == reflect.Interface && src.IsNil()) {
 		// nil only converts into nilable targets (pydantic rejects None on
 		// scalar fields); anything else fails loudly.
@@ -244,6 +256,9 @@ func convertValue(src reflect.Value, target reflect.Type, path string) (reflect.
 
 	switch {
 	case src.Type() == target:
+		if c.Shared {
+			return src, nil
+		}
 		return detach(src), nil
 	case target.Kind() == reflect.Interface && target.NumMethod() == 0:
 		// An empty-interface field keeps whatever the state carries.
@@ -252,7 +267,7 @@ func convertValue(src reflect.Value, target reflect.Type, path string) (reflect.
 		// A concrete value satisfying a non-empty interface field.
 		return src, nil
 	case target.Kind() == reflect.Pointer:
-		elem, err := convertValue(src, target.Elem(), path)
+		elem, err := c.convertValue(src, target.Elem(), path)
 		if err != nil {
 			return reflect.Value{}, err
 		}
@@ -260,7 +275,7 @@ func convertValue(src reflect.Value, target reflect.Type, path string) (reflect.
 		out.Elem().Set(elem)
 		return out, nil
 	case src.Kind() == reflect.Interface:
-		return convertValue(src.Elem(), target, path)
+		return c.convertValue(src.Elem(), target, path)
 	case src.Kind() == reflect.Map:
 		switch {
 		case target.Kind() == reflect.Struct:
@@ -272,7 +287,7 @@ func convertValue(src reflect.Value, target reflect.Type, path string) (reflect.
 			for _, k := range src.MapKeys() {
 				dynamic[k.String()] = src.MapIndex(k).Interface()
 			}
-			if err := decodeStruct(out, dynamic, path); err != nil {
+			if err := c.decodeStruct(out, dynamic, path); err != nil {
 				return reflect.Value{}, err
 			}
 			return out, nil
@@ -284,7 +299,7 @@ func convertValue(src reflect.Value, target reflect.Type, path string) (reflect.
 			}
 			out := reflect.MakeMapWithSize(target, src.Len())
 			for _, k := range src.MapKeys() {
-				elem, err := convertValue(src.MapIndex(k), target.Elem(), fmt.Sprintf("%s[%s]", path, k))
+				elem, err := c.convertValue(src.MapIndex(k), target.Elem(), fmt.Sprintf("%s[%s]", path, k))
 				if err != nil {
 					return reflect.Value{}, err
 				}
@@ -292,6 +307,9 @@ func convertValue(src reflect.Value, target reflect.Type, path string) (reflect.
 			}
 			return out, nil
 		case target == mapStringAnyType:
+			if c.Shared {
+				return src, nil
+			}
 			return detach(src), nil
 		}
 		return reflect.Value{}, fmt.Errorf("graph: state key %s: cannot convert map to %s", path, target)
@@ -301,7 +319,7 @@ func convertValue(src reflect.Value, target reflect.Type, path string) (reflect.
 		}
 		out := reflect.MakeSlice(target, src.Len(), src.Len())
 		for i := range src.Len() {
-			elem, err := convertValue(src.Index(i), target.Elem(), fmt.Sprintf("%s[%d]", path, i))
+			elem, err := c.convertValue(src.Index(i), target.Elem(), fmt.Sprintf("%s[%d]", path, i))
 			if err != nil {
 				return reflect.Value{}, err
 			}
@@ -461,7 +479,20 @@ func encodeStruct(src reflect.Value) (map[string]any, error) {
 	layout := layoutOf(src.Type())
 	out := make(map[string]any, len(layout.fields))
 	for _, f := range layout.fields {
-		field := fieldByIndexChain(src, append([]int{f.index}, f.embed...))
+		field := src.Field(f.path[0]) // hot path
+		for _, i := range f.path[1:] {
+			for field.Kind() == reflect.Pointer {
+				if field.IsNil() {
+					field = reflect.Value{}
+					break
+				}
+				field = field.Elem()
+			}
+			if !field.IsValid() {
+				break
+			}
+			field = field.Field(i)
+		}
 		if !field.IsValid() {
 			continue // nil pointer inside an embedded chain
 		}
