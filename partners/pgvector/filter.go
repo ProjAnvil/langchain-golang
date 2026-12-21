@@ -13,9 +13,11 @@ import (
 
 // buildFilterClause translates the shared declarative filter DSL
 // (core/vectorstores/filter.go, langchain-postgres SearchArgs.filter baseline)
-// into a parameterized jsonb SQL predicate joined by AND, appending every
-// operand to args so callers can bind them as query parameters. It returns an
-// empty clause for an empty filter.
+// into a parameterized jsonb SQL predicate: top-level field clauses are joined
+// by AND, and nested $and/$or/$not keys render the corresponding SQL boolean
+// with parenthesized operands. Every operand is appended to args so callers
+// can bind them as query parameters. It returns an empty clause for an empty
+// filter.
 //
 // Every operand is bound as a parameter ($n placeholders); the only values
 // interpolated into the SQL text are metadata field names, which are embedded
@@ -29,6 +31,14 @@ func buildFilterClause(filter map[string]any, args *[]any) (string, error) {
 	if len(filter) == 0 {
 		return "", nil
 	}
+	// A nested boolean at the top level renders without an outer wrapper,
+	// exactly as the flat multi-field path does (both already parenthesize
+	// their operands).
+	if len(filter) == 1 {
+		if op, ok := singleLogicalKey(filter); ok {
+			return buildLogicalClause(op, filter[op], args)
+		}
+	}
 
 	clauses := make([]string, 0, len(filter))
 	for _, field := range slices.Sorted(maps.Keys(filter)) {
@@ -39,6 +49,98 @@ func buildFilterClause(filter map[string]any, args *[]any) (string, error) {
 		clauses = append(clauses, "("+clause+")")
 	}
 	return strings.Join(clauses, " AND "), nil
+}
+
+// buildLogicalClause renders a nested $and/$or/$not operand, mirroring the
+// langchain-postgres SQLAlchemy translation: and_/or_ combine the recursively
+// rendered sub-filters, and a list under $not is the conjunction of the
+// negated sub-filters. Every operand arrives pre-parenthesized from
+// buildFilterGroup, so the join precedence stays correct at any depth. An
+// $and of leaf fields renders byte-identically to the flat multi-field path.
+func buildLogicalClause(op string, operand any, args *[]any) (string, error) {
+	switch op {
+	case vectorstores.FilterAnd, vectorstores.FilterOr:
+		conditions, err := vectorstores.LogicalFilterOperands(op, operand)
+		if err != nil {
+			return "", err
+		}
+		separator := " AND "
+		if op == vectorstores.FilterOr {
+			separator = " OR "
+		}
+		rendered := make([]string, 0, len(conditions))
+		for _, condition := range conditions {
+			clause, err := buildFilterGroup(condition, args)
+			if err != nil {
+				return "", err
+			}
+			rendered = append(rendered, clause)
+		}
+		return strings.Join(rendered, separator), nil
+	case vectorstores.FilterNot:
+		if sub, isMap := operand.(map[string]any); isMap {
+			clause, err := buildFilterGroup(sub, args)
+			if err != nil {
+				return "", err
+			}
+			return "NOT " + clause, nil
+		}
+		conditions, err := vectorstores.LogicalFilterOperands(op, operand)
+		if err != nil {
+			return "", err
+		}
+		rendered := make([]string, 0, len(conditions))
+		for _, condition := range conditions {
+			clause, err := buildFilterGroup(condition, args)
+			if err != nil {
+				return "", err
+			}
+			rendered = append(rendered, "NOT "+clause)
+		}
+		return strings.Join(rendered, " AND "), nil
+	}
+	// Unreachable for filters that passed ValidateFilter.
+	return "", fmt.Errorf("unsupported logical filter operator: %s", op)
+}
+
+// buildFilterGroup renders one filter dictionary so it can stand alone at an
+// operand position of $and/$or/$not: a compound dictionary (nested boolean or
+// multiple fields) is wrapped in parentheses, a single field clause keeps the
+// per-clause parentheses of the flat path.
+func buildFilterGroup(filter map[string]any, args *[]any) (string, error) {
+	if len(filter) == 1 {
+		if op, ok := singleLogicalKey(filter); ok {
+			clause, err := buildLogicalClause(op, filter[op], args)
+			if err != nil {
+				return "", err
+			}
+			return "(" + clause + ")", nil
+		}
+	}
+	clauses := make([]string, 0, len(filter))
+	for _, field := range slices.Sorted(maps.Keys(filter)) {
+		clause, err := buildConditionClause(field, filter[field], args)
+		if err != nil {
+			return "", err
+		}
+		clauses = append(clauses, "("+clause+")")
+	}
+	if len(clauses) == 1 {
+		return clauses[0], nil
+	}
+	return "(" + strings.Join(clauses, " AND ") + ")", nil
+}
+
+// singleLogicalKey reports whether the dictionary's only key is a nested
+// boolean operator.
+func singleLogicalKey(filter map[string]any) (string, bool) {
+	for key := range filter {
+		if vectorstores.IsLogicalFilterOperator(key) {
+			return key, true
+		}
+		return "", false
+	}
+	return "", false
 }
 
 func buildConditionClause(field string, condition any, args *[]any) (string, error) {

@@ -148,10 +148,15 @@ func parseModel(model string, modelProvider string) (string, string, error) {
 }
 
 // ChatModelSpec is the parsed result of InitChatModel/ParseModel: a bare
-// model name plus a normalized provider.
+// model name plus a normalized provider, plus optional init kwargs (see
+// WithKwargs) that Resolve forwards to the provider factory as
+// modelconfig.Options. Kwargs is nil unless WithKwargs supplied values;
+// ParseModel stores a defensive copy, so mutating the caller's map after
+// ParseModel has no effect on the spec.
 type ChatModelSpec struct {
 	Model    string
 	Provider string
+	Kwargs   map[string]any
 }
 
 // InitOption configures InitChatModel and ParseModel.
@@ -159,6 +164,7 @@ type InitOption func(*initOptions)
 
 type initOptions struct {
 	modelProvider string
+	kwargs        map[string]any
 }
 
 // WithModelProvider sets an explicit provider, equivalent to Python's
@@ -171,12 +177,35 @@ func WithModelProvider(provider string) InitOption {
 	}
 }
 
+// WithKwargs supplies init_chat_model-style model kwargs (Python's **kwargs
+// of init_chat_model, e.g. temperature, max_tokens, timeout, base_url,
+// api_key), equivalent to `init_chat_model("openai:gpt-5.5", temperature=0)`.
+// Resolve maps the well-known kwargs onto modelconfig.Options and hands them
+// to the provider factory (see kwargs.go for the mapping table and the
+// unsupported-kwarg policy); a nil or empty map is a no-op. Calling
+// WithKwargs more than once merges maps (later keys win), mirroring how a
+// Python kwargs dict accumulates. The map is copied defensively.
+func WithKwargs(kwargs map[string]any) InitOption {
+	return func(opts *initOptions) {
+		if len(kwargs) == 0 {
+			return
+		}
+		if opts.kwargs == nil {
+			opts.kwargs = make(map[string]any, len(kwargs))
+		}
+		maps.Copy(opts.kwargs, kwargs)
+	}
+}
+
 // ParseModel resolves a model identifier to a ChatModelSpec, mirroring
 // Python's _parse_model (langchain/chat_models/base.py). The model may be
 // "provider:model" (the prefix wins over WithModelProvider only when no
 // explicit provider is given) or a bare name with the provider inferred by
 // prefix. It returns an error when the provider cannot be determined or is
-// not listed in BuiltinProviders.
+// not listed in BuiltinProviders. Note that kwargs supplied via WithKwargs
+// are NOT validated here: mirroring Python, where kwargs are forwarded to the
+// provider constructor unchecked, validation happens in Resolve's kwarg
+// mapping (kwargs.go).
 func ParseModel(model string, opts ...InitOption) (ChatModelSpec, error) {
 	options := initOptions{}
 	for _, opt := range opts {
@@ -190,14 +219,20 @@ func ParseModel(model string, opts ...InitOption) (ChatModelSpec, error) {
 	if _, ok := BuiltinProviders[provider]; !ok {
 		return ChatModelSpec{}, fmt.Errorf("unsupported provider='%s'", provider)
 	}
-	return ChatModelSpec{Model: parsedModel, Provider: provider}, nil
+	spec := ChatModelSpec{Model: parsedModel, Provider: provider}
+	if len(options.kwargs) > 0 {
+		spec.Kwargs = make(map[string]any, len(options.kwargs))
+		maps.Copy(spec.Kwargs, options.kwargs)
+	}
+	return spec, nil
 }
 
 // InitChatModel mirrors Python's langchain.chat_models.init_chat_model. It
 // validates and parses a model identifier into a ChatModelSpec; unlike the
 // Python function it does NOT construct a model instance — resolve the spec
-// to a Go model via Resolve (resolve.go). Only string models are accepted;
-// Python's configurable_fields workflow is out of scope.
+// to a Go model via Resolve (resolve.go), which also forwards kwargs supplied
+// with WithKwargs (Python's **kwargs) to the provider factory. Only string
+// models are accepted; Python's configurable_fields workflow is out of scope.
 func InitChatModel(model any, opts ...InitOption) (ChatModelSpec, error) {
 	modelString, ok := model.(string)
 	if !ok {

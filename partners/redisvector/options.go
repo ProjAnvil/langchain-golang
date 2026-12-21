@@ -182,14 +182,24 @@ func (s *Store) DeleteWithFilter(ctx context.Context, filter map[string]any) err
 }
 
 // buildFilterQuery translates a validated declarative filter into a
-// RediSearch query clause (top-level conditions ANDed). An empty filter
-// yields an empty clause.
+// RediSearch query clause: top-level conditions are ANDed, and nested
+// $and/$or/$not keys render RediSearch's boolean composition — implicit AND
+// (space-joined), the union operator `|`, and the negation prefix `-`. An
+// empty filter yields an empty clause.
 func (s *Store) buildFilterQuery(filter map[string]any) (string, error) {
 	if err := vectorstores.ValidateFilter(filter); err != nil {
 		return "", err
 	}
 	if len(filter) == 0 {
 		return "", nil
+	}
+	// A nested boolean at the top level renders without an outer wrapper; it
+	// is re-grouped by callers (the KNN pre-filter wraps the clause, and
+	// nested operands wrap each element).
+	if len(filter) == 1 {
+		if op, ok := singleLogicalKey(filter); ok {
+			return s.buildLogicalQuery(op, filter[op])
+		}
 	}
 
 	clauses := make([]string, 0, len(filter))
@@ -210,6 +220,98 @@ func (s *Store) buildFilterQuery(filter map[string]any) (string, error) {
 		wrapped[i] = "(" + clause + ")"
 	}
 	return strings.Join(wrapped, " "), nil
+}
+
+// buildLogicalQuery renders a nested $and/$or/$not operand with RedisVL's
+// boolean composition: AND is the implicit intersection (space-joined),
+// OR the union operator `|`, and a list under $not the conjunction of the
+// negated operands (`-`). Every operand arrives pre-grouped from
+// buildFilterGroupQuery so precedence stays correct at any depth. An $and of
+// leaf fields renders byte-identically to the flat multi-clause shape.
+func (s *Store) buildLogicalQuery(op string, operand any) (string, error) {
+	switch op {
+	case vectorstores.FilterAnd, vectorstores.FilterOr:
+		conditions, err := vectorstores.LogicalFilterOperands(op, operand)
+		if err != nil {
+			return "", err
+		}
+		separator := " "
+		if op == vectorstores.FilterOr {
+			separator = "|"
+		}
+		rendered := make([]string, 0, len(conditions))
+		for _, condition := range conditions {
+			clause, err := s.buildFilterGroupQuery(condition)
+			if err != nil {
+				return "", err
+			}
+			rendered = append(rendered, clause)
+		}
+		return strings.Join(rendered, separator), nil
+	case vectorstores.FilterNot:
+		if sub, isMap := operand.(map[string]any); isMap {
+			clause, err := s.buildFilterGroupQuery(sub)
+			if err != nil {
+				return "", err
+			}
+			return "-" + clause, nil
+		}
+		conditions, err := vectorstores.LogicalFilterOperands(op, operand)
+		if err != nil {
+			return "", err
+		}
+		rendered := make([]string, 0, len(conditions))
+		for _, condition := range conditions {
+			clause, err := s.buildFilterGroupQuery(condition)
+			if err != nil {
+				return "", err
+			}
+			rendered = append(rendered, "-"+clause)
+		}
+		return strings.Join(rendered, " "), nil
+	}
+	// Unreachable for filters that passed ValidateFilter.
+	return "", fmt.Errorf("unsupported logical filter operator: %s", op)
+}
+
+// buildFilterGroupQuery renders one filter dictionary so it can stand alone
+// at an operand position of $and/$or/$not: a compound dictionary (nested
+// boolean or multiple fields) is wrapped in parentheses, a single clause
+// keeps the per-clause parentheses of the flat path.
+func (s *Store) buildFilterGroupQuery(filter map[string]any) (string, error) {
+	if len(filter) == 1 {
+		if op, ok := singleLogicalKey(filter); ok {
+			clause, err := s.buildLogicalQuery(op, filter[op])
+			if err != nil {
+				return "", err
+			}
+			return "(" + clause + ")", nil
+		}
+	}
+	clauses := make([]string, 0, len(filter))
+	for _, field := range slices.Sorted(maps.Keys(filter)) {
+		clause, err := s.buildConditionClause(field, filter[field])
+		if err != nil {
+			return "", err
+		}
+		clauses = append(clauses, "("+clause+")")
+	}
+	if len(clauses) == 1 {
+		return clauses[0], nil
+	}
+	return "(" + strings.Join(clauses, " ") + ")", nil
+}
+
+// singleLogicalKey reports whether the dictionary's only key is a nested
+// boolean operator.
+func singleLogicalKey(filter map[string]any) (string, bool) {
+	for key := range filter {
+		if vectorstores.IsLogicalFilterOperator(key) {
+			return key, true
+		}
+		return "", false
+	}
+	return "", false
 }
 
 func (s *Store) buildConditionClause(field string, condition any) (string, error) {

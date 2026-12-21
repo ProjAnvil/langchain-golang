@@ -284,6 +284,14 @@ func invokeSubgraph(ctx context.Context, name string, child *CompiledGraph, stat
 		// WithDurability value applies when the parent run was not
 		// overridden.
 		opts.Durability = m.opts.Durability
+		// Tracing tags/metadata (Options.Tags/Options.Metadata) need NO
+		// explicit propagation: they live on the callback manager each task's
+		// context carries (see the run loop's taskEventMetadata wrap), and
+		// this subgraph node's context IS the parent's task context — the
+		// child's tasks inherit the tagged manager exactly the way Python's
+		// child tasks inherit the parent's config tags/metadata. The child's
+		// own per-node NodePolicies.Metadata overlays the inherited metadata
+		// at the child's task layer (same merge order, one tags copy).
 		// Resume forwarding (T15): a RESUMING parent dispatches this subgraph
 		// task with a (possibly empty) resume queue of its own, but the
 		// wrapper never consumes it — the values belong to the child's

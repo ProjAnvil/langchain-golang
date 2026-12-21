@@ -28,8 +28,14 @@
 //     a barrier channel per edge (Python's NamedBarrierValue): the child
 //     triggers exactly once after all parents commit; plain edges, Sends,
 //     and Command.Goto into the child bypass the barrier (Python's OR
-//     semantics). defer=True / NamedBarrierValueAfterFinish are NOT
-//     supported (the edge-driven loop has no finish broadcast).
+//     semantics). Deferred nodes (NodePolicies.Defer, Python's
+//     `add_node(..., defer=True)`) are supported: the executor holds them
+//     until the first superstep that would otherwise run nothing (see
+//     AddNodeWithDefer). Unlike Python, which gates a deferred waiting edge
+//     on a NamedBarrierValueAfterFinish channel, the Go executor routes the
+//     filled barrier through the deferred node's arm channel — the
+//     observable scheduling (child runs once, after all other work) is the
+//     same.
 //   - Checkpointing (via the checkpoint package) keeps full versioned
 //     history per thread: one "input" checkpoint per turn plus one "loop"
 //     checkpoint per committed superstep, each carrying channel values,
@@ -176,6 +182,18 @@ func joinKey(parents []string, child string) string {
 	return "join:" + strings.Join(parents, "+") + ":" + child
 }
 
+// branchKeyPrefix is the prefix of a deferred node's arm channel key,
+// mirroring Python's `_CHANNEL_BRANCH_TO = "branch:to:{}"` (pregel/_loop.py's
+// wiring constant, used by graph/state.py:1530): the channel a deferred node
+// triggers on, where Python's compile step swaps the usual EphemeralValue for
+// a LastValueAfterFinish.
+const branchKeyPrefix = "branch:to:"
+
+// branchKeyFor returns the deferred node's arm channel key.
+func branchKeyFor(node string) string {
+	return branchKeyPrefix + node
+}
+
 // NewStateGraph constructs an empty StateGraph builder.
 func NewStateGraph() *StateGraph {
 	return &StateGraph{
@@ -235,6 +253,42 @@ func (g *StateGraph) AddNodeWithPolicies(name string, fn NodeFunc, policies Node
 	// registration's `__tools` metadata.
 	delete(g.nodeBounds, name)
 	return g
+}
+
+// AddNodeWithDefer registers a deferred node, mirroring Python's
+// `add_node(name, fn, defer=True)` (state.py:526). It is exactly
+// AddNode(name, fn) plus NodePolicies.Defer, matching how defer is a
+// first-class add_node kwarg in Python.
+//
+// Scheduling semantics (mirroring the Pregel executor's channel-driven
+// planning, pregel/_algo.py:336-343 and _loop.py):
+//
+//   - Routing INTO the node — a static or conditional edge destination, a
+//     Command.Goto target, or a waiting-edge barrier (AddJoinEdge) filling
+//     with all its parents — ARMS the node instead of dispatching it. The
+//     arm is control-plane channel state (a `branch:to:<node>`
+//     LastValueAfterFinish channel, Python's attach_node) carried in every
+//     checkpoint, so it survives pauses and process restarts.
+//   - The executor runs every armed deferred node in the FIRST superstep
+//     that would otherwise run nothing — i.e. once all other (non-deferred)
+//     work of the run has completed, Python's finish() broadcast firing only
+//     when the superstep produced no further triggers. Several armed
+//     deferred nodes run together in that one superstep.
+//   - Arms coalesce (last write wins, at-most-one run per arm): two plain
+//     edges into one deferred child run it ONCE after both parents
+//     complete, instead of once per parent.
+//   - A types.Send addressed to the node bypasses the deferral and runs
+//     immediately (Python parity: push tasks do not consult defer).
+//   - The armed node participates in every pause mechanism unchanged:
+//     interrupt_before interrupts it at its (deferred) dispatch, an in-node
+//     Interrupt inside it pauses with it re-planned in Next, and a quiet
+//     point reached after a pause dispatches any arm restored from the
+//     checkpoint.
+//
+// Combine with other policies via AddNodeWithPolicies(name, fn,
+// NodePolicies{Defer: true, ...}).
+func (g *StateGraph) AddNodeWithDefer(name string, fn NodeFunc) *StateGraph {
+	return g.AddNodeWithPolicies(name, fn, NodePolicies{Defer: true})
 }
 
 // AddNodeWithBound registers a node together with the object it wraps
@@ -313,8 +367,10 @@ func (g *StateGraph) AddEdge(from, to string) *StateGraph {
 // waiting edge), rejects duplicate parents (Python silently set-dedups), and
 // rejects types.END as the child (Python allows `add_edge((a, b), END)`).
 // Neither parents nor the child may be the reserved names types.START or
-// types.END. defer=True / NamedBarrierValueAfterFinish are not supported
-// (see the package documentation).
+// types.END. When the child is a deferred node (NodePolicies.Defer), the
+// filled barrier arms the child instead of dispatching it — Python gates the
+// same shape on a NamedBarrierValueAfterFinish channel (state.py:1568-1571);
+// the observable scheduling (child runs once, after all other work) matches.
 // Node-existence is validated at Compile time, consistent with AddEdge.
 func (g *StateGraph) AddJoinEdge(from []string, to string) *StateGraph {
 	if len(from) < 2 {
@@ -653,8 +709,11 @@ func (g *StateGraph) Compile(opts ...CompileOption) (*CompiledGraph, error) {
 	}
 
 	// Register one barrier channel prototype per waiting edge (Python's
-	// attach_edge, state.py:1546-1561). The clone keeps the builder's own
-	// channelProtos untouched so Compile stays re-entrant.
+	// attach_edge, state.py:1546-1561) and one arm channel per deferred node
+	// (Python's attach_node, state.py:1530-1535, which swaps the node's
+	// trigger channel from EphemeralValue to LastValueAfterFinish). The clone
+	// keeps the builder's own channelProtos untouched so Compile stays
+	// re-entrant.
 	channelProtos := maps.Clone(g.channelProtos)
 	joins := make([]joinMeta, 0, len(g.joinEdges))
 	joinsByParent := map[string][]string{}
@@ -669,6 +728,18 @@ func (g *StateGraph) Compile(opts ...CompileOption) (*CompiledGraph, error) {
 			joinsByParent[p] = append(joinsByParent[p], key)
 		}
 	}
+	deferred := map[string]bool{}
+	for name, policies := range g.policies {
+		if !policies.Defer {
+			continue
+		}
+		deferred[name] = true
+		key := branchKeyFor(name)
+		if _, exists := channelProtos[key]; exists {
+			return nil, fmt.Errorf("graph: duplicate deferred-node channel %q (node %q registered with Defer twice, or a user-registered AddChannel/AddReducer collision)", key, name)
+		}
+		channelProtos[key] = channels.NewLastValueAfterFinish()
+	}
 
 	return &CompiledGraph{
 		nodes:           g.nodes,
@@ -680,6 +751,7 @@ func (g *StateGraph) Compile(opts ...CompileOption) (*CompiledGraph, error) {
 		nodeBounds:      g.nodeBounds,
 		joins:           joins,
 		joinsByParent:   joinsByParent,
+		deferred:        deferred,
 		entry:           g.entry,
 		entryRouter:     g.entryRouter,
 		entryPathMap:    g.entryPathMap,
@@ -717,7 +789,14 @@ type CompiledGraph struct {
 	// commit path (see run).
 	joins         []joinMeta
 	joinsByParent map[string][]string
-	entry         string
+	// deferred names the nodes registered with NodePolicies.Defer (empty for
+	// graphs without deferred nodes). Routing into such a node arms its
+	// branch:to:<node> channel (registered by Compile) instead of dispatching
+	// it, and the run loop dispatches every armed deferred node at the first
+	// quiet point — the superstep boundary whose successor set is otherwise
+	// empty (Python's apply_writes finish broadcast, pregel/_algo.py:336-343).
+	deferred map[string]bool
+	entry    string
 	// entryRouter, when set, is the conditional entry point registered via
 	// SetConditionalEntryPoint; exactly one of entry/entryRouter is set.
 	entryRouter ConditionalEdge
@@ -917,6 +996,29 @@ type Options struct {
 	// still-drained control stops the next run at its first boundary.
 	Control *runtime.RunControl
 
+	// Tags are tracing tags attached to every callback event emitted within
+	// this run, mirroring Python's invoke/stream
+	// `config={"tags": [...]}`: the executor installs them on the callback
+	// manager each task's context carries, so chain/model/tool events from
+	// runnables the nodes invoke (via the runnables.WithCallbacks fan-out)
+	// and every tracer observing the run (e.g. LangSmith) see them. They
+	// propagate into subgraph runs (Python's config propagation). Inert when
+	// the run's context carries no callback manager: Go has no ambient
+	// tracer chain to join, so without handlers there is nothing to attach
+	// to.
+	Tags []string
+
+	// Metadata is run-level tracing metadata attached to every callback
+	// event emitted within this run, mirroring Python's
+	// `config={"metadata": {...}}`. Merge order (Python's
+	// merge_configs(config, task metadata)): this map first, the executor's
+	// langgraph_* task keys (langgraph_step/langgraph_node/
+	// langgraph_triggers/langgraph_checkpoint_ns) next, and the node's
+	// NodePolicies.Metadata last — a node key overrides the same-named run
+	// key. Propagates into subgraph runs like Tags. Inert without a callback
+	// manager (see Tags).
+	Metadata map[string]any
+
 	// checkpointNS namespaces the run's checkpoints within the thread. It is
 	// set only internally, by the StateGraph.AddSubgraph node wrapper, to run
 	// a child graph under <parentNS>/<name>:<taskID> (see
@@ -1005,6 +1107,12 @@ type task struct {
 	// resumeErrMsg carries the persisted error message for a runErrorHandler
 	// task (the reconstructed NodeError's Err).
 	resumeErrMsg string
+	// trigger names what caused the task to execute for the debug/tasks
+	// stream payloads: the deferred flush dispatches set it to the node's
+	// branch channel key (Python records the triggering channel names in the
+	// debug task payload). Empty means the executor's usual approximation —
+	// the node's own name (see streamEmitter.debugTask).
+	trigger string
 }
 
 // plannedID returns the task's deterministic planned identity: the resumed
@@ -1189,12 +1297,22 @@ func (g *CompiledGraph) run(ctx context.Context, input map[string]any, opts Opti
 	rs := newRunState(g.channelProtos)
 	var tasks []task
 	resumeValues := map[string][]any{}
-	// resumingNode is the node name carried over from a checkpoint whose
-	// interrupt_before check must be skipped on the first superstep of a
-	// resume, so that resuming an interrupt_before(N) pause actually runs N
-	// instead of immediately re-pausing. It is cleared after the first
-	// superstep so subsequent arrivals at N (e.g. a loop) pause normally.
-	resumingNode := ""
+	// resumedFirstStep marks a run whose FIRST superstep came from a resume
+	// (or a time-travel pin): that superstep passes every interrupt_before
+	// breakpoint. This widens the older resumingNode skip (which exempted
+	// only the paused-at node) to the whole first superstep, mirroring
+	// Python's resume mechanism (_loop.py:1110-1114: every resuming run
+	// stamps versions_seen[INTERRUPT] with ALL current channel versions in
+	// _first, so should_interrupt finds no updates since the previous
+	// interrupt on the first tick — "a resume passes the next step's
+	// breakpoints"; new versions from the first superstep's commits re-arm
+	// the check). It matters for resume positions the skipNode reconstruction
+	// cannot see: resuming from an UPDATE checkpoint saved after an
+	// interrupt_before pause (update_state + nil-input resume runs the
+	// paused-before node), or a successor breakpoint of an interrupt_after
+	// pause. It is cleared after the first superstep so later arrivals at a
+	// breakpoint node (e.g. a loop) pause normally.
+	resumedFirstStep := false
 
 	var tup *checkpoint.Tuple
 	if checkpointing {
@@ -1420,7 +1538,8 @@ func (g *CompiledGraph) run(ctx context.Context, input map[string]any, opts Opti
 		if tup == nil {
 			return Result{}, fmt.Errorf("graph: no checkpoint found for thread %q", opts.ThreadID)
 		}
-		tasks, resumeValues, resumingNode, replayWrites, err = g.resumeFromTuple(ctx, rs, tup, opts.Resume, opts.Graph, opts.StrictResume, opts.CheckpointID != "")
+		tasks, resumeValues, replayWrites, err = g.resumeFromTuple(ctx, rs, tup, opts.Resume, opts.Graph, opts.StrictResume, opts.CheckpointID != "")
+		resumedFirstStep = true
 		if err != nil {
 			return Result{}, err
 		}
@@ -1447,7 +1566,8 @@ func (g *CompiledGraph) run(ctx context.Context, input map[string]any, opts Opti
 			}
 		}
 	case tup != nil && len(input) == 0:
-		tasks, resumeValues, resumingNode, replayWrites, err = g.resumeFromTuple(ctx, rs, tup, nil, "", false, false)
+		tasks, resumeValues, replayWrites, err = g.resumeFromTuple(ctx, rs, tup, nil, "", false, false)
+		resumedFirstStep = true
 		if err != nil {
 			return Result{}, err
 		}
@@ -1495,6 +1615,15 @@ func (g *CompiledGraph) run(ctx context.Context, input map[string]any, opts Opti
 		if err != nil {
 			return Result{}, fmt.Errorf("graph: conditional entry point: %w", err)
 		}
+		// Defer routing for the initial destinations: a deferred entry/router
+		// destination arms instead of dispatching, and when nothing regular
+		// remains the finish broadcast dispatches the armed deferred nodes —
+		// including arms held over from the previous turn (Python: the new
+		// turn's quiet point fires them; the input apply itself never does).
+		entryTasks, err = g.settleInitial(rs, entryTasks)
+		if err != nil {
+			return Result{}, err
+		}
 		// S6: the input checkpoint continues the step counter from the
 		// restored checkpoint (only a thread's FIRST input checkpoint is -1).
 		// It plans the entry superstep (Next) so a run that fails right after
@@ -1522,6 +1651,13 @@ func (g *CompiledGraph) run(ctx context.Context, input map[string]any, opts Opti
 		entryTasks, err := g.entryTasks(runCtx, rs.snapshot())
 		if err != nil {
 			return Result{}, fmt.Errorf("graph: conditional entry point: %w", err)
+		}
+		// Defer routing for the initial destinations (see the new-turn
+		// branch above): a deferred entry arms and, with nothing else to
+		// run, dispatches at the input boundary.
+		entryTasks, err = g.settleInitial(rs, entryTasks)
+		if err != nil {
+			return Result{}, err
 		}
 		tasks = entryTasks
 		if checkpointing {
@@ -1604,14 +1740,17 @@ func (g *CompiledGraph) run(ctx context.Context, input map[string]any, opts Opti
 		cpSink.beginSuperstep(rs.step + 1)
 
 		// interrupt_before: if any active task's node is registered, pause
-		// before dispatching the superstep. resumingNode excludes the node
-		// being re-dispatched as part of a resume from a prior
-		// interrupt_before(N) pause (otherwise resuming would immediately
-		// re-pause). The checkpoint plans the superstep's full active task
-		// set so resume re-dispatches every sibling; the superstep's writes
-		// are not committed, so the checkpoint keeps the pre-superstep
-		// channel state and step.
-		if pausedBefore := g.findInterruptBefore(active, resumingNode); pausedBefore != "" {
+		// before dispatching the superstep. A resumed run's first superstep
+		// passes every breakpoint (resumedFirstStep — Python's
+		// versions_seen[INTERRUPT] resume mark, which lets a resume re-run
+		// the paused-at node and its breakpoint siblings instead of
+		// re-pausing, and lets a resume from a LATER checkpoint — e.g. an
+		// update_state saved after the pause — dispatch the paused node).
+		// The checkpoint plans the superstep's full active task set so resume
+		// re-dispatches every sibling; the superstep's writes are not
+		// committed, so the checkpoint keeps the pre-superstep channel state
+		// and step.
+		if pausedBefore := g.findInterruptBefore(active); !resumedFirstStep && pausedBefore != "" {
 			interrupt := types.Interrupt{
 				Value: fmt.Sprintf("interrupt_before: %s", pausedBefore),
 				ID:    interruptBeforeID + pausedBefore,
@@ -1635,7 +1774,9 @@ func (g *CompiledGraph) run(ctx context.Context, input map[string]any, opts Opti
 			em.emitPause(rs.snapshot(), []types.Interrupt{interrupt})
 			return Result{Values: rs.snapshot(), Interrupts: []types.Interrupt{interrupt}}, nil
 		}
-		resumingNode = "" // resume-only skip applies solely to the first superstep
+		// The resume skip applies solely to the first superstep: later
+		// arrivals at a breakpoint node (e.g. a loop) pause normally.
+		resumedFirstStep = false
 
 		// #9281: stop before running the next superstep when a cooperative
 		// drain was requested (RunControl.RequestDrain). The check sits AFTER
@@ -1800,9 +1941,29 @@ func (g *CompiledGraph) run(ctx context.Context, input map[string]any, opts Opti
 			// Publish the task's planned ID on the task context (per-task
 			// subgraph checkpoint namespacing; see plannedTaskIDKey), plus the
 			// run's null-resume slot for the interrupt state to consume.
+			plannedID := t.plannedID(*currentCfg, rs.step+1)
 			taskCtx := context.WithValue(em.nodeContext(runCtx, t.node, rs.step+1),
-				plannedTaskIDKey{}, t.plannedID(*currentCfg, rs.step+1))
+				plannedTaskIDKey{}, plannedID)
 			taskCtx = context.WithValue(taskCtx, nullResumeKey{}, nullResume)
+			// Task config tags/metadata (Python's prepare_single_task builds
+			// {"metadata": task+node metadata, "tags": proc.tags} into the
+			// task's config, _algo.py:655-706): the run's Options.Tags /
+			// Options.Metadata and the node's NodePolicies.Metadata ride the
+			// callback manager installed into the task's context, so every
+			// event emitted within the task — chain/model events from
+			// runnables fanned with runnables.WithCallbacks, tracer
+			// (LangSmith) runs, tool events — carries them. Merge order
+			// (Python's merge_configs(config, additional_config)): run
+			// metadata first, the executor's langgraph_* task keys next, the
+			// node's metadata last. A manager-less context stays manager-less:
+			// tags/metadata cannot attach to anything without handlers (Go has
+			// no ambient tracer chain to join). Applied AFTER nodeContext so
+			// it composes with the stream-mode bridges' manager too.
+			if md := g.taskEventMetadata(opts, t, rs.step+1, plannedID); md != nil || len(opts.Tags) > 0 {
+				if mgr, ok := callbacks.ManagerFromContext(taskCtx); ok {
+					taskCtx = callbacks.ContextWithManager(taskCtx, mgr.WithTags(opts.Tags...).WithMetadata(md))
+				}
+			}
 			// #9728: a Send task receives t.arg as its node input, but tools
 			// inside it must see the state an edge would have delivered.
 			// Publish that state on the task context; graph/prebuilt.ToolNode
@@ -2156,6 +2317,18 @@ func (g *CompiledGraph) run(ctx context.Context, input map[string]any, opts Opti
 				}
 			}
 		}
+		// Deferred-node arm consumption: a deferred node that ran this
+		// superstep consumes its branch channel (Python consumes the executed
+		// tasks' trigger channels at the head of apply_writes), clearing the
+		// arm so a later quiet point cannot re-dispatch it. A fresher arm
+		// recorded after the dispatch stays held (the versions-seen guard).
+		if len(g.deferred) > 0 {
+			ran := make(map[string]bool, len(active))
+			for _, t := range active {
+				ran[t.node] = true
+			}
+			g.consumeDeferredArms(rs, ran)
+		}
 
 		merged := rs.snapshot()
 		var nextTasks []task
@@ -2165,10 +2338,18 @@ func (g *CompiledGraph) run(ctx context.Context, input map[string]any, opts Opti
 				if err != nil {
 					return Result{}, err
 				}
+				dests, err = g.routeNext(rs, dests)
+				if err != nil {
+					return Result{}, err
+				}
 				nextTasks = append(nextTasks, dests...)
 				continue
 			}
 			dests, err := g.staticNext(ctx, t.node, merged)
+			if err != nil {
+				return Result{}, err
+			}
+			dests, err = g.routeNext(rs, dests)
 			if err != nil {
 				return Result{}, err
 			}
@@ -2198,7 +2379,31 @@ func (g *CompiledGraph) run(ctx context.Context, input map[string]any, opts Opti
 				rs.seen[jm.child] = map[string]int64{}
 			}
 			rs.seen[jm.child][jm.key] = v
+			if g.deferred[jm.child] {
+				// Deferred waiting-edge child (Python: the join channel is a
+				// NamedBarrierValueAfterFinish — it fills but only becomes
+				// available at the finish broadcast, state.py:1568-1571).
+				// The Go executor routes the fill through the child's arm
+				// channel: armed here, dispatched at the next quiet point;
+				// the barrier seen-mark above makes the child's eventual
+				// commit consume the barrier.
+				if err := rs.armDeferred(branchKeyFor(jm.child)); err != nil {
+					return Result{}, err
+				}
+				continue
+			}
 			nextTasks = append(nextTasks, task{node: jm.child})
+		}
+
+		// Deferred flush: when this boundary leaves no regular successor —
+		// every destination was types.END, a Send to a deferred node, or an
+		// arm — Python's apply_writes finish broadcast fires
+		// (pregel/_algo.py:336-343): every held arm becomes available and its
+		// node runs in the next superstep, together with the other armed
+		// nodes and exactly once per arm.
+		if !hasRegularTasks(nextTasks) {
+			rs.finishChannels()
+			nextTasks = append(nextTasks, g.deferFlush(rs)...)
 		}
 
 		// interrupt_after: if any node that just ran is registered, pause
@@ -2560,18 +2765,19 @@ func nonZeroCounters(counters map[string][2]int) map[string][2]int {
 	return out
 }
 
-// dropJoinKeys strips join barrier channels from a task update or
-// channel-value map destined for user-visible emission (updates chunks,
-// debug task_result/checkpoint payloads). Internal paths — applyWrites,
+// dropJoinKeys strips executor control-plane channels (join barriers and
+// deferred-node arm channels) from a task update or channel-value map
+// destined for user-visible emission (updates chunks, debug
+// task_result/checkpoint payloads). Internal paths — applyWrites,
 // completedTaskWrites, checkpoint saves — always keep the full map. Returns
-// the input unchanged when the graph has no join edges.
+// the input unchanged when the graph has no control-plane channels.
 func (g *CompiledGraph) dropJoinKeys(m map[string]any) map[string]any {
-	if len(g.joins) == 0 || len(m) == 0 {
+	if (len(g.joins) == 0 && len(g.deferred) == 0) || len(m) == 0 {
 		return m
 	}
 	out := make(map[string]any, len(m))
 	for k, v := range m {
-		if !isJoinKey(g.channelProtos, k) {
+		if !isControlKey(g.channelProtos, k) {
 			out[k] = v
 		}
 	}
@@ -2612,6 +2818,143 @@ func (g *CompiledGraph) staticNext(ctx context.Context, nodeName string, state m
 		return nil, nil
 	}
 	return nil, fmt.Errorf("graph: node %q has no outgoing edge (add AddEdge/AddConditionalEdges, or return a *types.Command with Goto)", nodeName)
+}
+
+// routeNext applies defer routing to resolved destinations (the run loop's
+// post-commit successor computation and UpdateState's Next): a deferred-node
+// destination without a Send argument is ARMED — its branch:to:<node> channel
+// receives a write that is stored but unavailable (Python's
+// attach_node/state.py:1558-1564 predecessor ChannelWrite landing in a
+// LastValueAfterFinish) — instead of being dispatched. types.Send
+// destinations bypass the deferral (Python parity: push tasks do not consult
+// defer, _algo.py:941 prepare_push_task_send). Returns the tasks to dispatch
+// now; armed destinations are held in channel state.
+func (g *CompiledGraph) routeNext(rs *runState, dests []task) ([]task, error) {
+	if len(g.deferred) == 0 {
+		return dests, nil
+	}
+	out := make([]task, 0, len(dests))
+	for _, d := range dests {
+		if d.node != types.END && d.arg == nil && g.deferred[d.node] {
+			if err := rs.armDeferred(branchKeyFor(d.node)); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		out = append(out, d)
+	}
+	return out, nil
+}
+
+// deferFlush collects the tasks for every ARMED deferred node — the Go shape
+// of Python's finish broadcast (pregel/_algo.py:336-343): when the boundary's
+// successor set is otherwise empty, finish() makes every held arm available,
+// and prepare_next_tasks schedules those nodes as the next superstep's only
+// tasks. The caller must have run finishChannels first (the broadcast);
+// here each available arm channel yields its node exactly once, marked seen
+// so the node's own commit consumes the arm (the join-dispatch pattern).
+func (g *CompiledGraph) deferFlush(rs *runState) []task {
+	if len(g.deferred) == 0 {
+		return nil
+	}
+	var out []task
+	for _, node := range slices.Sorted(maps.Keys(g.deferred)) {
+		key := branchKeyFor(node)
+		ch, ok := rs.channels[key]
+		if !ok || !ch.IsAvailable() {
+			continue
+		}
+		v := rs.versions[key]
+		if rs.seen[node][key] >= v {
+			continue
+		}
+		if rs.seen[node] == nil {
+			rs.seen[node] = map[string]int64{}
+		}
+		rs.seen[node][key] = v
+		out = append(out, task{node: node, trigger: key})
+	}
+	return out
+}
+
+// consumeDeferredArms clears the arm channels of deferred nodes that ran in
+// the committed superstep (Python consumes the executed tasks' trigger
+// channels at the head of apply_writes, _algo.py:285-292). The versions-seen
+// guard preserves a fresher arm recorded after the dispatch (mirroring the
+// join-barrier consume above it in the commit path): seen < versions means
+// the channel moved after the task's pre-write view, so the fresh arm stays
+// held for the next quiet point.
+func (g *CompiledGraph) consumeDeferredArms(rs *runState, ran map[string]bool) {
+	if len(g.deferred) == 0 {
+		return
+	}
+	for _, node := range slices.Sorted(maps.Keys(g.deferred)) {
+		if !ran[node] {
+			continue
+		}
+		key := branchKeyFor(node)
+		if rs.seen[node][key] < rs.versions[key] {
+			continue
+		}
+		if ch, ok := rs.channels[key].(interface{ Consume() bool }); ok {
+			ch.Consume()
+		}
+	}
+}
+
+// settleInitial applies defer routing to the run's initial task set (the
+// entry/router destinations) and, when nothing regular remains to dispatch,
+// broadcasts the finish and returns the armed deferred nodes' flush tasks —
+// the entry-shape of the commit path's quiet-point dispatch (a deferred
+// ENTRY runs only after the input batch; there is nothing else to wait for).
+func (g *CompiledGraph) settleInitial(rs *runState, tasks []task) ([]task, error) {
+	settled, err := g.routeNext(rs, tasks)
+	if err != nil {
+		return nil, err
+	}
+	if hasRegularTasks(settled) {
+		return settled, nil
+	}
+	rs.finishChannels()
+	return append(settled, g.deferFlush(rs)...), nil
+}
+
+// hasRegularTasks reports whether any task is a live dispatch (not an END
+// destination).
+func hasRegularTasks(tasks []task) bool {
+	for _, t := range tasks {
+		if t.node != types.END {
+			return true
+		}
+	}
+	return false
+}
+
+// taskEventMetadata assembles the metadata dict a task's callback events
+// carry (Python's task metadata with the node's metadata overlaid,
+// _algo.py:655-667): the run's Options.Metadata, overlaid by the executor's
+// langgraph_* task keys and the node's NodePolicies.Metadata. Returns nil
+// when there is nothing to attach (no run metadata, no node metadata).
+func (g *CompiledGraph) taskEventMetadata(opts Options, t task, step int, taskID string) map[string]any {
+	var nodeMeta map[string]any
+	if p, ok := g.policies[t.node]; ok && len(p.Metadata) > 0 {
+		nodeMeta = p.Metadata
+	}
+	if len(opts.Metadata) == 0 && nodeMeta == nil {
+		return nil
+	}
+	md := make(map[string]any, len(opts.Metadata)+4+len(nodeMeta))
+	maps.Copy(md, opts.Metadata)
+	md["langgraph_step"] = step
+	md["langgraph_node"] = t.node
+	triggers := t.node
+	if t.trigger != "" {
+		triggers = t.trigger
+	}
+	md["langgraph_triggers"] = []string{triggers}
+	md["langgraph_checkpoint_ns"] = taskCheckpointNS(opts.checkpointNS, t.node, taskID)
+	maps.Copy(md, nodeMeta)
+	return md
 }
 
 // runTask executes one task, wrapping runNode in the node's RetryPolicy
@@ -3134,8 +3477,8 @@ func ReplayInterruptConsumption(ctx context.Context, n int) {
 
 // interruptBeforeID / interruptAfterID prefix the IDs of boundary interrupts
 // so the resume path can recognize a checkpoint produced by interrupt_before
-// (and thus must skip that node's interrupt_before check on the first
-// superstep — see resumingNode) versus interrupt_after or an in-node
+// (whose breakpoint is passed by the resume's first superstep — see
+// resumedFirstStep) versus interrupt_after or an in-node
 // types.Interrupt (whose IDs are "<node>-<counter>", never matching
 // these prefixes).
 const (
@@ -3144,17 +3487,14 @@ const (
 )
 
 // findInterruptBefore returns the first active task's node that is registered
-// in the graph's interrupt_before set, skipping skipNode (used to avoid
-// re-pausing on the node being resumed from a prior interrupt_before pause).
-// Returns "" if no active task matches.
-func (g *CompiledGraph) findInterruptBefore(active []task, skipNode string) string {
+// in the graph's interrupt_before set. Returns "" if no active task matches.
+// Callers gate the check themselves: a resumed run's first superstep passes
+// every breakpoint (see resumedFirstStep in run).
+func (g *CompiledGraph) findInterruptBefore(active []task) string {
 	if len(g.interruptBefore) == 0 {
 		return ""
 	}
 	for _, t := range active {
-		if t.node == skipNode {
-			continue
-		}
 		if g.interruptBefore[t.node] {
 			return t.node
 		}

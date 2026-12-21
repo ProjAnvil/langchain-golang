@@ -80,7 +80,9 @@ func TestParseModelString(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if spec != tt.wantSpec {
+			// Field-wise instead of struct equality: ChatModelSpec carries
+			// the Kwargs map, which is not comparable with ==.
+			if spec.Model != tt.wantSpec.Model || spec.Provider != tt.wantSpec.Provider {
 				t.Fatalf("spec mismatch: got %+v want %+v", spec, tt.wantSpec)
 			}
 		})

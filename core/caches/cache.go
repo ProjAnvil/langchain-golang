@@ -3,10 +3,13 @@ package caches
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"sync"
+
+	"github.com/projanvil/langchain-golang/core/messages"
 )
 
 // Generation is a single cached model output, mirroring
@@ -15,6 +18,18 @@ import (
 type Generation struct {
 	Text           string         `json:"text"`
 	GenerationInfo map[string]any `json:"generation_info,omitempty"`
+	// Message optionally carries the full chat message behind the
+	// generation, mirroring Python's ChatGeneration.message. BaseChatModel
+	// caches full chat generations (_generate_with_cache stores
+	// result.generations, chat_models.py:2281-2282), so the Go chat-model
+	// adapters store the assistant message here and cache hits reconstruct
+	// tool calls and response metadata losslessly — Python's
+	// _convert_cached_generations (chat_models.py:1560-1599) replays the
+	// stored message when present and only falls back to a plain AI text
+	// message (built from Text, with GenerationInfo as response metadata)
+	// for bare Generation entries. Nil keeps this a text-only generation,
+	// exactly like the values the agent-level cache writes.
+	Message *messages.Message `json:"message,omitempty"`
 }
 
 // Cache is the caching layer for LLMs and chat models, mirroring
@@ -174,8 +189,32 @@ func cloneGenerations(generations []Generation) []Generation {
 		if generation.GenerationInfo != nil {
 			cloned[i].GenerationInfo = cloneMap(generation.GenerationInfo)
 		}
+		if generation.Message != nil {
+			// Deep-clone the stored message through the JSON codec (its wire
+			// representation) so a cache hit never shares mutable state — the
+			// same isolation Python's pydantic model_copy gives _convert_cached_
+			// generations (chat_models.py:1590-1597).
+			cloned[i].Message = cloneMessage(*generation.Message)
+		}
 	}
 	return cloned
+}
+
+// cloneMessage deep-copies a message via its JSON codec, the same
+// representation the cache persists. Marshal/unmarshal failures are not
+// reachable for codec-shaped messages; the fallback shares the value rather
+// than failing the cache operation.
+func cloneMessage(msg messages.Message) *messages.Message {
+	var out messages.Message
+	encoded, err := json.Marshal(msg)
+	if err != nil {
+		out = msg
+		return &out
+	}
+	if err := json.Unmarshal(encoded, &out); err != nil {
+		out = msg
+	}
+	return &out
 }
 
 func cloneMap(input map[string]any) map[string]any {

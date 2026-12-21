@@ -4,6 +4,8 @@ import (
 	"net/http"
 	"testing"
 	"time"
+
+	"github.com/projanvil/langchain-golang/core/ratelimiters"
 )
 
 func TestNewDefaults(t *testing.T) {
@@ -38,6 +40,24 @@ func TestWithHTTPClient(t *testing.T) {
 	cfg := New(WithHTTPClient(client))
 	if cfg.HTTPClient != client {
 		t.Fatalf("http client: got %p, want %p", cfg.HTTPClient, client)
+	}
+}
+
+func TestWithRateLimiter(t *testing.T) {
+	limiter := ratelimiters.NewInMemory(20, 100*time.Millisecond, 10)
+	cfg := New(WithRateLimiter(limiter))
+	if cfg.RateLimiter == nil {
+		t.Fatal("rate limiter: got nil, want the configured limiter")
+	}
+	// The limiter rides the clone by interface value and stays shared with
+	// the original (Python keeps the runtime instance across copies; it is
+	// excluded from serialization, chat_models.py:402).
+	clone := cfg.Clone()
+	if clone.RateLimiter == nil {
+		t.Fatal("clone rate limiter: got nil, want the shared limiter")
+	}
+	if _, ok := clone.RateLimiter.(*ratelimiters.InMemoryRateLimiter); !ok {
+		t.Fatalf("clone rate limiter type = %T, want *ratelimiters.InMemoryRateLimiter", clone.RateLimiter)
 	}
 }
 

@@ -433,3 +433,162 @@ func TestBindOptionsFunctionCallingInvokeError(t *testing.T) {
 		t.Fatalf("expected invoke error, got %v", err)
 	}
 }
+
+// method=json_mode: the model is constrained to emit JSON through the
+// provider's JSON mode (response_format={"type": "json_object"}); the schema
+// never reaches the wire and is used for parsing only (Python openai
+// chat_models/base.py:2989-3001).
+func TestBindOptionsJSONModeParsesValidatedOutput(t *testing.T) {
+	enabled := false
+	model := testStructuredModel{
+		response:        messages.AI(`{"name":"Ada","age":37}`),
+		capabilities:    language.ChatModelCapabilities{JSONMode: true},
+		jsonModeEnabled: &enabled,
+	}
+
+	runnable, err := BindOptions[testStructuredModel, person](model, Options{
+		Name:   "person",
+		Schema: personSchema(),
+		Method: MethodJSONMode,
+	})
+	if err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	got, err := runnable.Invoke(t.Context(), []messages.Message{messages.Human("extract person")})
+	if err != nil {
+		t.Fatalf("invoke: %v", err)
+	}
+	if got.Name != "Ada" || got.Age != 37 {
+		t.Fatalf("parsed: %+v", got)
+	}
+	if !enabled {
+		t.Fatal("WithJSONMode was not applied to the model")
+	}
+}
+
+// Without a schema the output is only decoded as JSON, mirroring Python's
+// JsonOutputParser branch: missing required keys do not fail the parse.
+func TestBindOptionsJSONModeWithoutSchemaDecodesJSONOnly(t *testing.T) {
+	model := testStructuredModel{
+		response:     messages.AI(`{"name":"Ada"}`),
+		capabilities: language.ChatModelCapabilities{JSONMode: true},
+	}
+
+	runnable, err := BindOptions[testStructuredModel, person](model, Options{
+		Method: MethodJSONMode,
+	})
+	if err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	got, err := runnable.Invoke(t.Context(), []messages.Message{messages.Human("extract person")})
+	if err != nil {
+		t.Fatalf("invoke: %v", err)
+	}
+	if got.Name != "Ada" || got.Age != 0 {
+		t.Fatalf("parsed: %+v", got)
+	}
+}
+
+// With a schema the output is validated against it, mirroring Python's
+// PydanticOutputParser branch: missing required keys are parse errors.
+func TestBindOptionsJSONModeWithSchemaRaisesParseError(t *testing.T) {
+	model := testStructuredModel{
+		response:     messages.AI(`{"name":"Ada"}`),
+		capabilities: language.ChatModelCapabilities{JSONMode: true},
+	}
+	runnable, err := BindOptions[testStructuredModel, person](model, Options{
+		Schema: personSchema(),
+		Method: MethodJSONMode,
+	})
+	if err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	if _, err = runnable.Invoke(t.Context(), []messages.Message{messages.Human("extract person")}); err == nil {
+		t.Fatal("expected parse error for output missing a required key")
+	}
+}
+
+// include_raw parity: a parse failure is captured in ParsingError with the
+// raw message carried, while model errors still propagate.
+func TestBindOptionsJSONModeWithRawCapturesParseError(t *testing.T) {
+	model := testStructuredModel{
+		response:     messages.AI(`not json at all`),
+		capabilities: language.ChatModelCapabilities{JSONMode: true},
+	}
+	runnable, err := BindOptionsWithRaw[testStructuredModel, person](model, Options{
+		Schema: personSchema(),
+		Method: MethodJSONMode,
+	})
+	if err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	result, err := runnable.Invoke(t.Context(), []messages.Message{messages.Human("extract person")})
+	if err != nil {
+		t.Fatalf("invoke: %v", err)
+	}
+	if result.ParsingError == nil {
+		t.Fatal("expected parsing error to be captured")
+	}
+	if messages.Text(result.Raw) != "not json at all" {
+		t.Fatalf("raw message: %q", messages.Text(result.Raw))
+	}
+}
+
+// Python rejects an explicit strict argument outright for json_mode; Go can
+// only detect Strict=true (an unset bool is indistinguishable from false).
+func TestBindOptionsJSONModeRejectsStrict(t *testing.T) {
+	model := testStructuredModel{
+		capabilities: language.ChatModelCapabilities{JSONMode: true},
+	}
+	_, err := BindOptions[testStructuredModel, person](model, Options{
+		Schema: personSchema(),
+		Strict: true,
+		Method: MethodJSONMode,
+	})
+	if err == nil {
+		t.Fatal("expected error for strict with json_mode")
+	}
+	if !strings.Contains(err.Error(), "strict") {
+		t.Fatalf("error should mention strict: %v", err)
+	}
+}
+
+// Models without the JSONMode capability are rejected at bind time. Python's
+// langchain-anthropic instead warns and silently falls back to json_schema;
+// Go surfaces the mismatch loudly (documented divergence).
+func TestBindOptionsJSONModeRequiresJSONModeCapability(t *testing.T) {
+	model := testStructuredModel{
+		capabilities: language.ChatModelCapabilities{StructuredOutput: true},
+	}
+	_, err := BindOptions[testStructuredModel, person](model, Options{
+		Schema: personSchema(),
+		Method: MethodJSONMode,
+	})
+	if err == nil {
+		t.Fatal("expected error for a model without JSON mode support")
+	}
+	if !strings.Contains(err.Error(), "JSON mode") {
+		t.Fatalf("error should mention JSON mode: %v", err)
+	}
+}
+
+// A model that cannot reconfigure itself into JSON mode (no WithJSONMode
+// method) fails the invocation instead of silently using another path.
+func TestBindOptionsJSONModeRequiresWithJSONModeMethod(t *testing.T) {
+	model := testNoJSONModeModel{testStructuredModel{
+		capabilities: language.ChatModelCapabilities{JSONMode: true},
+	}}
+	runnable, err := BindOptions[testNoJSONModeModel, person](model, Options{
+		Schema: personSchema(),
+		Method: MethodJSONMode,
+	})
+	if err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	if _, err = runnable.Invoke(t.Context(), []messages.Message{messages.Human("extract person")}); err == nil {
+		t.Fatal("expected error for a model without WithJSONMode")
+	}
+	if !strings.Contains(err.Error(), "WithJSONMode") {
+		t.Fatalf("error should mention WithJSONMode: %v", err)
+	}
+}

@@ -200,9 +200,36 @@ func (g *CompiledGraph) UpdateState(ctx context.Context, cfg checkpoint.Config, 
 	if _, err := rs.applyWrites([]taskWrites{{node: asNode, update: values}}); err != nil {
 		return checkpoint.Config{}, err
 	}
+	// applyWrites records the writer task's pre-write view as versions-seen
+	// for EVERY channel (Go's whole-map copy), but Python's update_state
+	// writer task triggers on [INTERRUPT] only (main.py builds
+	// PregelTaskWrites(..., [INTERRUPT])) — an arm restored from the
+	// checkpoint was never seen by this synthetic task, so undo the copy for
+	// deferred arm channels or the finish broadcast below would treat the
+	// restored arms as already-dispatched and drop them from Next.
+	for node := range g.deferred {
+		if rs.seen[asNode] != nil {
+			delete(rs.seen[asNode], branchKeyFor(node))
+		}
+	}
 	dests, err := g.staticNext(ctx, asNode, rs.snapshot())
 	if err != nil {
 		return checkpoint.Config{}, err
+	}
+	// Defer routing parity with the run loop: a deferred successor of asNode
+	// arms instead of being planned, and when the update leaves no regular
+	// successor the finish broadcast fires inside the update's apply_writes
+	// too (Python's update_state runs as_node's writers through the same
+	// apply_writes, pregel/_algo.py:336-343) — so armed deferred nodes,
+	// including arms held from earlier supersteps, land in the update
+	// checkpoint's Next exactly where a resumed run would dispatch them.
+	dests, err = g.routeNext(rs, dests)
+	if err != nil {
+		return checkpoint.Config{}, err
+	}
+	if !hasRegularTasks(dests) {
+		rs.finishChannels()
+		dests = append(dests, g.deferFlush(rs)...)
 	}
 	// Save into the SAME namespace the tuple was read from (a subgraph-
 	// namespace update must not leak into the root namespace), and carry
@@ -274,7 +301,7 @@ func (g *CompiledGraph) snapshotFromTuple(tup *checkpoint.Tuple) StateSnapshot {
 		values = map[string]any{}
 	}
 	for key, val := range values {
-		if isJoinKey(g.channelProtos, key) {
+		if isControlKey(g.channelProtos, key) {
 			delete(values, key)
 			continue
 		}

@@ -69,8 +69,7 @@ func BindJSON[M JSONSchemaModel[M], T any](
 }
 
 // Method selects how the model is steered toward the schema, mirroring
-// Python's with_structured_output(method=...). (json_mode is a partner-level
-// concern and intentionally not part of this core type.)
+// Python's with_structured_output(method=...).
 type Method string
 
 const (
@@ -79,7 +78,24 @@ const (
 	// MethodFunctionCalling binds the schema as a tool and parses the first
 	// matching tool call's arguments (Python chat_models.py:2512-2527).
 	MethodFunctionCalling Method = "function_calling"
+	// MethodJSONMode constrains the model to emit valid JSON through the
+	// provider's JSON mode (Python openai chat_models/base.py:2989: binds
+	// response_format={"type": "json_object"}). The schema is never sent on
+	// the wire — it is carried only for output parsing — and Python requires
+	// the prompt to contain formatting instructions. Python supports this
+	// method on the OpenAI chat models only: langchain-anthropic warns and
+	// falls back to method="json_schema", and the Google partner has no JSON
+	// mode; in Go those models do not declare the JSONMode capability and the
+	// method is rejected for them instead of silently switching semantics.
+	MethodJSONMode Method = "json_mode"
 )
+
+// JSONModeModel is a chat model that can constrain output to valid JSON via
+// the provider's JSON mode and return a configured copy of itself.
+type JSONModeModel[M language.ChatModel] interface {
+	language.ChatModel
+	WithJSONMode() M
+}
 
 // StructuredResult is the include_raw envelope, mirroring Python's
 // {"raw", "parsed", "parsing_error"} dict: Raw is the model's message, Parsed
@@ -93,7 +109,14 @@ type StructuredResult[T any] struct {
 
 // Options configures BindOptions/BindOptionsWithRaw. An empty Method is
 // MethodJSONSchema. An empty Name falls back to the schema's "title", then
-// "structured_output".
+// "structured_output" (unused by MethodJSONMode, which sends no schema).
+//
+// For MethodJSONMode the schema is optional: when provided the model output is
+// parsed and validated against it (Python's PydanticOutputParser branch),
+// otherwise the output is only decoded as JSON (Python's JsonOutputParser
+// branch). Python rejects an explicit `strict` argument outright for
+// json_mode; Go cannot distinguish an unset bool from false, so only
+// Strict=true is rejected.
 type Options struct {
 	Name   string
 	Schema schema.Schema
@@ -166,6 +189,15 @@ func validateMethod[M JSONSchemaModel[M]](model M, opts Options) error {
 		if !model.Capabilities().ToolCalling {
 			return fmt.Errorf("function calling structured output requires a model with tool calling support")
 		}
+	case MethodJSONMode:
+		// Python raises before any other work: strict cannot be combined with
+		// json_mode because the wire shape carries no schema to enforce.
+		if opts.Strict {
+			return fmt.Errorf(`argument "strict" is not supported with method "json_mode"`)
+		}
+		if !model.Capabilities().JSONMode {
+			return fmt.Errorf("json mode structured output requires a model with JSON mode support")
+		}
 	default:
 		return fmt.Errorf("unsupported structured output method %q", opts.Method)
 	}
@@ -191,6 +223,25 @@ func structuredInvoke[M JSONSchemaModel[M], T any](
 		}
 	}
 	parser := outputparser.NewPydanticParser[T](opts.Schema)
+
+	if opts.Method == MethodJSONMode {
+		modeModel, ok := any(model).(JSONModeModel[M])
+		if !ok {
+			return messages.Message{}, zero, fmt.Errorf(
+				"json mode structured output requires a model with a WithJSONMode method",
+			)
+		}
+		configured := modeModel.WithJSONMode()
+		message, err := configured.Invoke(ctx, input, runOpts...)
+		if err != nil {
+			return messages.Message{}, zero, err
+		}
+		parsed, err := parseJSONModeOutput[T](ctx, opts, message.Content)
+		if err != nil {
+			return message, zero, parseError{err}
+		}
+		return message, parsed, nil
+	}
 
 	if opts.Method == MethodFunctionCalling {
 		tool, err := tools.NewFunc(
@@ -237,6 +288,17 @@ func structuredInvoke[M JSONSchemaModel[M], T any](
 		return message, zero, parseError{err}
 	}
 	return message, parsed, nil
+}
+
+// parseJSONModeOutput mirrors the Python json_mode parsing contract
+// (chat_models/base.py:2999): a provided schema validates the decoded output
+// (PydanticOutputParser), while a nil schema only decodes JSON
+// (JsonOutputParser) without schema validation.
+func parseJSONModeOutput[T any](ctx context.Context, opts Options, text string) (T, error) {
+	if len(opts.Schema) == 0 {
+		return outputparser.NewJSONParser[T]("").Parse(ctx, text)
+	}
+	return outputparser.NewPydanticParser[T](opts.Schema).Parse(ctx, text)
 }
 
 // firstToolCallArgs returns the args of the first tool call matching name.

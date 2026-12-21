@@ -1037,3 +1037,163 @@ func parseCommandArg[T any](arg any) (T, bool, error) {
 	typed, ok := arg.(T)
 	return typed, ok, nil
 }
+
+// Nested boolean filters compose RediSearch's boolean syntax with RedisVL's
+// conventions: $and is the implicit intersection (space-joined), $or the
+// union operator `|`, and $not the negation prefix `-`. An $and of leaf
+// fields is byte-identical to the flat multi-clause shape.
+func TestBuildFilterQueryNestedBooleans(t *testing.T) {
+	store := &Store{
+		metadataFields: map[string]MetadataFieldType{
+			"group": MetadataTag,
+			"page":  MetadataNumeric,
+			"alive": MetadataTag,
+		},
+	}
+
+	tests := []struct {
+		name   string
+		filter map[string]any
+		want   string
+	}{
+		{
+			"and of two fields matches the flat shape",
+			map[string]any{vectorstores.FilterAnd: []any{
+				map[string]any{"group": "a"},
+				map[string]any{"page": map[string]any{vectorstores.FilterGt: 2}},
+			}},
+			`(@group:{a}) (@page:[(2 +inf])`,
+		},
+		{
+			"or of two fields",
+			map[string]any{vectorstores.FilterOr: []any{
+				map[string]any{"group": "a"},
+				map[string]any{"group": "b"},
+			}},
+			`(@group:{a})|(@group:{b})`,
+		},
+		{
+			"not of one field",
+			map[string]any{vectorstores.FilterNot: map[string]any{"group": "a"}},
+			`-(@group:{a})`,
+		},
+		{
+			"not list is the conjunction of the negated fields",
+			map[string]any{vectorstores.FilterNot: []any{
+				map[string]any{"group": "a"},
+				map[string]any{"page": map[string]any{vectorstores.FilterLt: 10}},
+			}},
+			`-(@group:{a}) -(@page:[-inf (10])`,
+		},
+		{
+			"and with a nested or is grouped",
+			map[string]any{vectorstores.FilterAnd: []any{
+				map[string]any{"group": "a"},
+				map[string]any{vectorstores.FilterOr: []any{
+					map[string]any{"page": 1},
+					map[string]any{"page": 2},
+				}},
+			}},
+			`(@group:{a}) ((@page:[1 1])|(@page:[2 2]))`,
+		},
+		{
+			"not of a nested or is grouped",
+			map[string]any{vectorstores.FilterNot: map[string]any{vectorstores.FilterOr: []any{
+				map[string]any{"group": "a"},
+				map[string]any{"group": "b"},
+			}}},
+			`-((@group:{a})|(@group:{b}))`,
+		},
+		{
+			"or of not elements",
+			map[string]any{vectorstores.FilterOr: []any{
+				map[string]any{vectorstores.FilterNot: map[string]any{"group": "a"}},
+				map[string]any{"page": 1},
+			}},
+			`(-(@group:{a}))|(@page:[1 1])`,
+		},
+		{
+			"nested multi-field element is an implicit and",
+			map[string]any{vectorstores.FilterOr: []any{
+				map[string]any{"group": "a", "page": 1},
+				map[string]any{"alive": true},
+			}},
+			`((@group:{a}) (@page:[1 1]))|(@alive:{true})`,
+		},
+		{
+			"nested nin keeps its ismissing guard",
+			map[string]any{vectorstores.FilterAnd: []any{
+				map[string]any{"group": map[string]any{vectorstores.FilterNin: []any{"a", "b"}}},
+				map[string]any{"page": 1},
+			}},
+			`(-@group:{a|b} -ismissing(@group)) (@page:[1 1])`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := store.buildFilterQuery(tt.filter)
+			if err != nil {
+				t.Fatalf("buildFilterQuery: %v", err)
+			}
+			if got != tt.want {
+				t.Fatalf("query:\n got %q\nwant %q", got, tt.want)
+			}
+		})
+	}
+
+	unsupported := []struct {
+		name   string
+		filter map[string]any
+	}{
+		{
+			"like inside a nested element is not supported",
+			map[string]any{vectorstores.FilterAnd: []any{
+				map[string]any{"group": map[string]any{vectorstores.FilterLike: "%al%"}},
+				map[string]any{"page": 1},
+			}},
+		},
+		{
+			"undeclared field inside a nested element",
+			map[string]any{vectorstores.FilterOr: []any{
+				map[string]any{"unknown": "a"},
+				map[string]any{"group": "a"},
+			}},
+		},
+		{
+			"invalid nested operand",
+			map[string]any{vectorstores.FilterAnd: "x"},
+		},
+	}
+	for _, tt := range unsupported {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := store.buildFilterQuery(tt.filter); err == nil {
+				t.Fatalf("buildFilterQuery(%#v): expected error", tt.filter)
+			}
+		})
+	}
+}
+
+// A nested $or at the top level stays grouped inside the KNN pre-filter.
+func TestSimilaritySearchWithOptionsNestedFilter(t *testing.T) {
+	store, client := newFakeStore(t, withDefaultSchema(searchReplyRESP2("0.1", "0.9"))...)
+	store.metadataFields = map[string]MetadataFieldType{"group": MetadataTag}
+
+	if _, err := store.SimilaritySearchWithOptions(t.Context(), "alpha", vectorstores.SearchOptions{
+		K: 2,
+		Filter: map[string]any{vectorstores.FilterOr: []any{
+			map[string]any{"group": "a"},
+			map[string]any{"group": "b"},
+		}},
+	}); err != nil {
+		t.Fatalf("SimilaritySearchWithOptions: %v", err)
+	}
+
+	query, _, err := parseCommandArg[string](client.lastCall()[2])
+	if err != nil {
+		t.Fatalf("query arg: %v", err)
+	}
+	wantQuery := "((@group:{a})|(@group:{b}))=>[KNN 2 @embedding $BLOB AS __embedding_score]"
+	if query != wantQuery {
+		t.Fatalf("query:\n got %q\nwant %q", query, wantQuery)
+	}
+}

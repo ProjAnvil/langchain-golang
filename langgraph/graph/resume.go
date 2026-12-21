@@ -209,12 +209,14 @@ func gotoSends(dests []any) ([]types.Send, error) {
 
 // resumePlan is everything a resuming run reconstructs from a checkpoint
 // tuple: the tasks to dispatch in the resumed superstep, the per-task resume
-// queues, the interrupt_before skip node, and completed siblings' state
-// writes to replay before dispatching.
+// queues, and completed siblings' state writes to replay before dispatching.
+// (The resumed run's first superstep passes every interrupt_before
+// breakpoint — the run loop's resumedFirstStep, mirroring Python's
+// versions_seen[INTERRUPT] resume mark — so no per-node skip is planned
+// here.)
 type resumePlan struct {
 	tasks        []task
 	resumeValues map[string][]any // keyed by PlannedTask.ID (D5)
-	skipNode     string
 	replayWrites []taskWrites
 	// replayedTaskIDs names the planned tasks whose completed writes
 	// replayWrites carries. resumeFromTuple excludes exactly those tasks'
@@ -226,18 +228,18 @@ type resumePlan struct {
 }
 
 // resumeFromTuple restores rs from a paused (or completed) checkpoint and
-// derives the tasks to dispatch, the resume value queues, and the
-// interrupt_before skip node for the resumed run. Completed siblings' writes
-// are replayed into rs (without re-running their tasks) before the resumed
-// superstep starts; replay exposes those writes (nil when there are none) so
-// the stream emission layer can re-emit them as `updates` chunks (Python
-// parity: cached writes are re-streamed on resume, `_loop.py:676-679`).
+// derives the tasks to dispatch and the resume value queues for the resumed
+// run. Completed siblings' writes are replayed into rs (without re-running
+// their tasks) before the resumed superstep starts; replay exposes those
+// writes (nil when there are none) so the stream emission layer can re-emit
+// them as `updates` chunks (Python parity: cached writes are re-streamed on
+// resume, `_loop.py:676-679`).
 //
 // graphNS optionally restricts/validates resume matching to pending
 // interrupts whose NS it hits (strict NS addressing). All current entry
 // points pass "" (match by interrupt ID, or by interrupt NS for map resumes
 // — see resumeValuesFor).
-func (g *CompiledGraph) resumeFromTuple(ctx context.Context, rs *runState, tup *checkpoint.Tuple, resume any, graphNS string, strict bool, pinned bool) (tasks []task, resumeValues map[string][]any, skipNode string, replay []taskWrites, err error) {
+func (g *CompiledGraph) resumeFromTuple(ctx context.Context, rs *runState, tup *checkpoint.Tuple, resume any, graphNS string, strict bool, pinned bool) (tasks []task, resumeValues map[string][]any, replay []taskWrites, err error) {
 	rs.restore(tup.Checkpoint)
 	rs.step = tup.Metadata.Step
 	// Seed deltaCounters from the loaded checkpoint so resume continues the
@@ -247,7 +249,7 @@ func (g *CompiledGraph) resumeFromTuple(ctx context.Context, rs *runState, tup *
 	// Restore transcript channels from the stored pointers (#10097): a
 	// resumed run appends to the transcript its checkpoint points at.
 	if err := g.hydrateTranscriptChannels(ctx, tup, rs); err != nil {
-		return nil, nil, "", nil, err
+		return nil, nil, nil, err
 	}
 	// The plan is derived before hydrating: replayWrites re-applies the
 	// completed siblings' writes below, so the hydration seed must skip
@@ -255,7 +257,7 @@ func (g *CompiledGraph) resumeFromTuple(ctx context.Context, rs *runState, tup *
 	// double-count (Python #9114).
 	plan, err := g.planResume(tup, resume, graphNS, strict, pinned)
 	if err != nil {
-		return nil, nil, "", nil, err
+		return nil, nil, nil, err
 	}
 	// Anchored exit-delta writes of the branch that CONSUMED tup are stale
 	// here: an exit run resumes from tup, runs its planned tasks, and
@@ -306,10 +308,10 @@ func (g *CompiledGraph) resumeFromTuple(ctx context.Context, rs *runState, tup *
 	g.hydrateDeltaChannels(ctx, tup, rs, skip)
 	if len(plan.replayWrites) > 0 {
 		if _, err := rs.applyWrites(plan.replayWrites); err != nil {
-			return nil, nil, "", nil, err
+			return nil, nil, nil, err
 		}
 	}
-	return plan.tasks, plan.resumeValues, plan.skipNode, plan.replayWrites, nil
+	return plan.tasks, plan.resumeValues, plan.replayWrites, nil
 }
 
 // planResume classifies each planned task of a checkpoint's Next by its
@@ -513,12 +515,6 @@ func (g *CompiledGraph) planResume(tup *checkpoint.Tuple, resume any, graphNS st
 		replaySends[j].path = dispatchPath(len(tup.Checkpoint.Next) + j)
 	}
 	plan.tasks = append(plan.tasks, replaySends...)
-	// Only boundary interrupts OWNED by this run's namespace may drive the
-	// first-superstep skip: a subgraph's internal interrupt-before-<node>
-	// must not make the parent skip its own same-named node (see
-	// interruptOwnedBy). ownNS is the namespace of the checkpoint being
-	// resumed, which is the resuming run's own namespace.
-	plan.skipNode = resumeSkipNode(pending, tup.Config.CheckpointNS)
 	return plan, nil
 }
 
@@ -594,23 +590,6 @@ func resumeValuesFor(pending []types.Interrupt, prefix []any, resume any, graphN
 	return queue
 }
 
-// resumeSkipNode returns the node whose interrupt_before check should be
-// skipped on the first superstep of a resume, reconstructed from the
-// checkpoint's pending interrupts (D5): the node named by a pending
-// interrupt-before-<node> interrupt ID OWNED by this run (see
-// interruptOwnedBy — a subgraph's internal boundary interrupt must not skip
-// the parent's same-named node), or "" when the pause was produced by
-// interrupt_after, an in-node interrupt, or a foreign-namespace boundary
-// interrupt.
-func resumeSkipNode(pending []types.Interrupt, ownNS string) string {
-	for _, p := range pending {
-		if node, ok := strings.CutPrefix(p.ID, interruptBeforeID); ok && interruptOwnedBy(ownNS, p.NS) {
-			return node
-		}
-	}
-	return ""
-}
-
 // nsCovers reports whether an interrupt stamped with checkpoint namespace
 // interruptNS lies within the graph namespace ns: either exactly ns or
 // nested under it (ns + "/"). It is the addressability test behind
@@ -624,28 +603,4 @@ func nsCovers(ns, interruptNS string) bool {
 		return ns == ""
 	}
 	return interruptNS == ns || strings.HasPrefix(interruptNS, ns+"/")
-}
-
-// interruptOwnedBy reports whether an interrupt stamped with checkpoint
-// namespace interruptNS belongs to the graph run whose own checkpoint
-// namespace is ownNS: stripping the ownNS prefix (and its "/" separator, for
-// a non-root ownNS) from interruptNS leaves a remainder with no further "/",
-// meaning the interrupting task ran directly in this graph rather than in a
-// nested subgraph (the root run has ownNS == "", where any interrupt NS
-// without a "/" is owned). Legacy interrupts persisted before NS stamping
-// carry NS == "" and count as owned: pre-NS data can only contain
-// same-level interrupts, since subgraph interrupts never paused a parent.
-func interruptOwnedBy(ownNS, interruptNS string) bool {
-	if interruptNS == "" {
-		return true
-	}
-	rest := interruptNS
-	if ownNS != "" {
-		var ok bool
-		rest, ok = strings.CutPrefix(interruptNS, ownNS+"/")
-		if !ok {
-			return false
-		}
-	}
-	return !strings.Contains(rest, "/")
 }

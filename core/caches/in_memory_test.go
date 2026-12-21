@@ -3,6 +3,8 @@ package caches
 import (
 	"reflect"
 	"testing"
+
+	"github.com/projanvil/langchain-golang/core/messages"
 )
 
 func cacheItem(itemID string) (string, string, []Generation) {
@@ -291,5 +293,44 @@ func assertCacheHit(t *testing.T, cache *InMemoryCache, prompt string, llmString
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("generations mismatch:\n got %#v\nwant %#v", got, want)
+	}
+}
+
+// TestInMemoryCacheLookupClonesStoredMessage pins the stored-message
+// isolation for chat-model caching (Python replays cached ChatGenerations
+// through _convert_cached_generations, chat_models.py:1576-1599, with
+// model_copy isolation on hits): a hit returns a deep copy of
+// Generation.Message, so mutating the returned message never touches the
+// cache and vice versa.
+func TestInMemoryCacheLookupClonesStoredMessage(t *testing.T) {
+	cache, err := NewInMemoryCache()
+	if err != nil {
+		t.Fatalf("new cache: %v", err)
+	}
+	stored := messages.AI("hello")
+	stored.ID = "msg_1"
+	stored.ToolCalls = []messages.ToolCall{{ID: "call_1", Name: "search"}}
+	err = cache.Update(t.Context(), "prompt", "llm", []Generation{{Text: "hello", Message: &stored}})
+	if err != nil {
+		t.Fatalf("update: %v", err)
+	}
+
+	got, ok, err := cache.Lookup(t.Context(), "prompt", "llm")
+	if err != nil || !ok {
+		t.Fatalf("lookup: ok=%v err=%v", ok, err)
+	}
+	if got[0].Message == nil || got[0].Message.ID != "msg_1" || len(got[0].Message.ToolCalls) != 1 {
+		t.Fatalf("stored message not replayed: %#v", got[0].Message)
+	}
+
+	// Mutating the returned copy leaves the cache untouched.
+	got[0].Message.ID = "mutated"
+	got[0].Message.ToolCalls[0].Name = "mutated"
+	again, ok, err := cache.Lookup(t.Context(), "prompt", "llm")
+	if err != nil || !ok {
+		t.Fatalf("second lookup: ok=%v err=%v", ok, err)
+	}
+	if again[0].Message.ID != "msg_1" || again[0].Message.ToolCalls[0].Name != "search" {
+		t.Fatalf("cache leaked mutable state: %#v", again[0].Message)
 	}
 }
