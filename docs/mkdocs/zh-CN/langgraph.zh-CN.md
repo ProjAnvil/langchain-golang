@@ -20,9 +20,11 @@ interrupt 与 resume（含子图中断）及 durability 模式、函数式 API
 
 ```go
 import (
+	"github.com/projanvil/langchain-golang/core/messages"
 	"github.com/projanvil/langchain-golang/langgraph/channels"
 	graphpkg "github.com/projanvil/langchain-golang/langgraph/graph"
 	"github.com/projanvil/langchain-golang/langgraph/prebuilt"
+	"github.com/projanvil/langchain-golang/langgraph/runtime"
 	"github.com/projanvil/langchain-golang/langgraph/types"
 	lctools "github.com/projanvil/langchain-golang/langchain/tools"
 )

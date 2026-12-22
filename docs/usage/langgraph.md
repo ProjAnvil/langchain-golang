@@ -22,9 +22,11 @@ a reducer, and a conditional edge — a full model → tools → model loop:
 
 ```go
 import (
+	"github.com/projanvil/langchain-golang/core/messages"
 	"github.com/projanvil/langchain-golang/langgraph/channels"
 	graphpkg "github.com/projanvil/langchain-golang/langgraph/graph"
 	"github.com/projanvil/langchain-golang/langgraph/prebuilt"
+	"github.com/projanvil/langchain-golang/langgraph/runtime"
 	"github.com/projanvil/langchain-golang/langgraph/types"
 	lctools "github.com/projanvil/langchain-golang/langchain/tools"
 )
