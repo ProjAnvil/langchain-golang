@@ -21,7 +21,7 @@
 | `Command(resume=HumanResponse(...))` | `agent.Resume(ctx, graphpkg.Options{ThreadID, Resume: middleware.HITLResponse{...}})` |
 | `InMemorySaver()` + `{"configurable": {"thread_id": ...}}` | `checkpoint.NewMemorySaver()` + `graphpkg.Options{ThreadID: ...}` |
 | `AgentMiddleware` 子类覆写 `wrap_model_call` | 实现 `agents.WrapModelCallHook` 的 struct（见下文"编写自定义 middleware"） |
-| `astream_events` / `stream_mode="messages"` | `agent.StreamEvents`（见 [streaming 指南](../streaming.zh-CN.md)） |
+| `astream_events` / `stream_mode="messages"` | `agent.StreamEvents`（见 [streaming 指南](streaming.zh-CN.md)） |
 
 ## 签名
 
@@ -124,7 +124,7 @@ agent, _ := agents.CreateAgent(model, []coretools.Tool{echo, search})
 - `langchain/tools` —— **执行**：`NewToolNode` 构建一个节点，找出最后一条 AI 消息上待处理的 tool calls 并发执行（含工具错误策略）；`PendingToolCalls` 是手写路由器的辅助函数。
 - `langgraph/prebuilt` —— **图适配**：`prebuilt.ToolNode(node)` 把 `langchain/tools.ToolNode` 包成 `NodeFunc`，`prebuilt.AddToolNode` 负责注册，`prebuilt.ToolsCondition()` 按 tool-call 有无路由。
 
-`agents.CreateAgent` 内部组合了三者；只有手搭 model↔tools 循环时才需要直接用 `langchain/tools` + `langgraph/prebuilt`（见 [langgraph 指南](../langgraph.zh-CN.md)的最小 StateGraph 例子）。
+`agents.CreateAgent` 内部组合了三者；只有手搭 model↔tools 循环时才需要直接用 `langchain/tools` + `langgraph/prebuilt`（见 [langgraph 指南](langgraph.zh-CN.md)的最小 StateGraph 例子）。
 
 ## Middleware
 
