@@ -80,6 +80,16 @@ The function must take `context.Context` first, then one arguments struct
 full contract, including required-field and reflection rules, is documented
 on `FromFunc`'s godoc.
 
+Field-level descriptions — the counterpart of Python's
+`Field(description=...)` on an `args_schema` model — use a `desc` struct tag:
+
+```go
+func(ctx context.Context, args struct {
+	City string `json:"city" desc:"The city to look up, e.g. Paris"`
+	Unit string `json:"unit,omitempty" desc:"celsius or fahrenheit"`
+}) (coretools.Result, error)
+```
+
 Pass them to `CreateAgent`; the model decides when to call them:
 
 ```go
@@ -218,6 +228,17 @@ Two preconditions make the pause resumable at all: a checkpointer
 them the interrupt still fires but there is no thread to resume from.
 (`graphpkg` throughout this guide is
 `import graphpkg "github.com/projanvil/langchain-golang/langgraph/graph"`.)
+
+The full import set for this section:
+
+```go
+import (
+	"github.com/projanvil/langchain-golang/langchain/agents"
+	"github.com/projanvil/langchain-golang/langchain/agents/middleware"
+	graphpkg "github.com/projanvil/langchain-golang/langgraph/graph"
+	checkpoint "github.com/projanvil/langchain-golang/langgraph/checkpoint"
+)
+```
 
 ```go
 agent, _ := agents.CreateAgent(model, tools,

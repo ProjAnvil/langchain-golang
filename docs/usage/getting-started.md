@@ -71,6 +71,20 @@ func main() {
   ~15 of them covering middleware, structured output, persistence, recursion
   limits, and more (see the [agents guide](agents.md)).
 
+### Reading message content: `Content` vs `ContentBlocks`
+
+A message carries text two ways, mirroring Python's `AIMessage` (whose
+`content` is `str | list` with a separate `content_blocks` view): plain text
+in `Message.Content`, and structured blocks (text, reasoning, tool calls,
+images) in `Message.ContentBlocks`. Providers that emit blocks populate the
+latter; plain-text answers populate the former. The safe extraction for
+display is the `messages.Text(msg)` helper — it concatenates text from both
+rails, like Python's `message.text` property:
+
+```go
+fmt.Println(messages.Text(reply[len(reply)-1]))
+```
+
 ## Using a real model
 
 For production, swap the `FakeChatModel` for a partner `ChatModel`. You have

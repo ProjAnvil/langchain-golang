@@ -42,7 +42,15 @@ const maxStructDepth = 3
 //	func(context.Context) (any, error)
 //
 // Struct fields are mapped via their `json` tag (falling back to the field
-// name). Supported field types: string, int*/uint*, float*, bool, slices and
+// name). A field may also carry a `desc` tag, which becomes the property's
+// JSON-schema description — the counterpart of Python's
+// Field(description=...) on an args_schema model:
+//
+//	func(ctx context.Context, args struct {
+//		City string `json:"city" desc:"The city to look up, e.g. Paris"`
+//	}) (Result, error)
+//
+// Supported field types: string, int*/uint*, float*, bool, slices and
 // arrays of supported types, map[string]V, and nested structs (up to
 // maxStructDepth levels deep). Non-pointer, non-omitempty fields are marked
 // required, mirroring Python's default-required behaviour.
@@ -228,6 +236,13 @@ func reflectStructSchema(t reflect.Type, depth int) (schema.Schema, error) {
 		fieldSchema, err := reflectSchema(field.Type, depth+1)
 		if err != nil {
 			return nil, fmt.Errorf("field %s: %w", field.Name, err)
+		}
+		// Per-field descriptions: a `desc` struct tag maps to the JSON-schema
+		// "description", the Go counterpart of Python's Field(description=...)
+		// (Go comments are not reflectable, so the tag is the language-level
+		// carrier; docstring Args parsing has no equivalent).
+		if d := field.Tag.Get("desc"); d != "" {
+			fieldSchema["description"] = d
 		}
 		props[name] = fieldSchema
 		// Required policy: pointer fields and omitempty fields are optional.

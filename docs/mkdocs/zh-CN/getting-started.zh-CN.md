@@ -1,6 +1,6 @@
 # 快速上手
 
-**Languages:** [English](../getting-started.md) | 简体中文
+**Languages:** [English](getting-started.md) | 简体中文
 
 本指南带你在几分钟内从 `go get` 走到一个可运行的 agent。内容对应 README
 的 Quick start 一节，但逐一讲解每个部分。
@@ -67,7 +67,20 @@ func main() {
 - `agent.Invoke(ctx, messages)` 把循环跑到底，返回最终的消息历史。
 - `WithAgentSystemPrompt` 与 `WithAgentName` 是函数式选项 —— 共有约 15
   个，覆盖 middleware、结构化输出、持久化、递归上限等等（见
-  [agents 指南](../agents.md)）。
+  [agents 指南](agents.md)）。
+
+### 读取消息内容：`Content` 与 `ContentBlocks`
+
+消息携带文本有两条轨，对应 Python `AIMessage` 的双轨（其 `content` 为
+`str | list`，另有 `content_blocks` 视图）：纯文本在
+`Message.Content`，结构化块（文本、reasoning、tool calls、图片）在
+`Message.ContentBlocks`。发块的 provider 填后者；纯文本回答填前者。
+展示用的安全提取是 `messages.Text(msg)` helper —— 它拼接两条轨上的文本，
+等价于 Python 的 `message.text` property：
+
+```go
+fmt.Println(messages.Text(reply[len(reply)-1]))
+```
 
 ## 使用真实模型
 
@@ -160,10 +173,10 @@ agent, _ := agents.CreateAgent(nil, nil,
 
 ## 接下来看什么
 
-- [组合 runnable（LCEL）](../composition.md) —— 用 `Pipe` / `Pipe3-6` 串联
+- [组合 runnable（LCEL）](composition.md) —— 用 `Pipe` / `Pipe3-6` 串联
   prompt、模型与 parser，即 Python `|` 的 Go 等价物。
-- [Agents —— `CreateAgent`](../agents.md) —— 工具、middleware、结构化输出、
+- [Agents —— `CreateAgent`](agents.md) —— 工具、middleware、结构化输出、
   interrupt 与 streaming。
-- [图运行时（langgraph/）](../langgraph.md) —— checkpoint、stream 模式、
+- [图运行时（langgraph/）](langgraph.md) —— checkpoint、stream 模式、
   saver、join 边、函数式 API。
-- [Streaming](../streaming.md) —— 经 `StreamEvents` 的逐 token 模型增量。
+- [Streaming](streaming.md) —— 经 `StreamEvents` 的逐 token 模型增量。

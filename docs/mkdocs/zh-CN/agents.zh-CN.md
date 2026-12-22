@@ -76,6 +76,16 @@ search, err := coretools.FromFunc("search", "search the web",
 `(coretools.Result, error)` 或 `(any, error)` —— 完整契约（必填字段与反射
 规则）见 `FromFunc` 的 godoc。
 
+字段级描述 —— 对应 Python `args_schema` 模型上的 `Field(description=...)`
+—— 通过 `desc` struct tag 提供：
+
+```go
+func(ctx context.Context, args struct {
+	City string `json:"city" desc:"The city to look up, e.g. Paris"`
+	Unit string `json:"unit,omitempty" desc:"celsius or fahrenheit"`
+}) (coretools.Result, error)
+```
+
 把它们传给 `CreateAgent`；由模型决定何时调用：
 
 ```go
@@ -205,6 +215,17 @@ Middleware 可以在 `wrap_model_call` 内部经 `request.Override(...)` 调整
 与每次运行的 `graphpkg.Options.ThreadID`。缺了它们 interrupt 仍会触发，但
 没有可恢复的线程。（本文中的 `graphpkg` 指
 `import graphpkg "github.com/projanvil/langchain-golang/langgraph/graph"`。）
+
+本节所需的完整导入集合：
+
+```go
+import (
+	"github.com/projanvil/langchain-golang/langchain/agents"
+	"github.com/projanvil/langchain-golang/langchain/agents/middleware"
+	graphpkg "github.com/projanvil/langchain-golang/langgraph/graph"
+	checkpoint "github.com/projanvil/langchain-golang/langgraph/checkpoint"
+)
+```
 
 ```go
 agent, _ := agents.CreateAgent(model, tools,
