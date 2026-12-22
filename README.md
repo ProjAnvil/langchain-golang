@@ -147,14 +147,15 @@ func main() {
 
 	// Invoke:
 	reply, _ := agent.Invoke(context.Background(), []messages.Message{
-		messages.User("What's the weather?"),
+		messages.Human("What's the weather?"),
 	})
 	fmt.Println(reply[len(reply)-1].Content)
 
 	// Stream:
 	stream, _ := agent.StreamEvents(context.Background(), []messages.Message{
-		messages.User("Tell me a story."),
+		messages.Human("Tell me a story."),
 	})
+	defer stream.Close()
 	for {
 		ev, ok, _ := stream.Next(context.Background())
 		if !ok {
@@ -170,13 +171,27 @@ func main() {
 ### With Tools
 
 ```go
-getWeather := coretools.FromFunc("get_weather",
-	"Get the weather for a city",
-	func(ctx context.Context, city string) (string, error) {
-		return "Sunny, 25°C", nil
-	})
+import (
+	"context"
 
-agent, _ := agents.CreateAgent(model, []language.Tool{getWeather},
+	coretools "github.com/projanvil/langchain-golang/core/tools"
+	"github.com/projanvil/langchain-golang/langchain/agents"
+)
+
+type getWeatherArgs struct {
+	City string `json:"city"`
+}
+
+getWeather, err := coretools.FromFunc("get_weather",
+	"Get the weather for a city",
+	func(ctx context.Context, args getWeatherArgs) (coretools.Result, error) {
+		return coretools.Result{Content: "Sunny, 25°C"}, nil
+	})
+if err != nil {
+	panic(err)
+}
+
+agent, err := agents.CreateAgent(model, []coretools.Tool{getWeather},
 	agents.WithAgentSystemPrompt("Use tools to answer questions."))
 ```
 

@@ -26,7 +26,7 @@ All constants live in the `agents` package, e.g. `agents.StreamModelDelta`.
 
 ```go
 stream, err := agent.StreamEvents(ctx, []messages.Message{
-	messages.User("Summarize the latest commits."),
+	messages.Human("Summarize the latest commits."),
 })
 if err != nil {
 	panic(err)
@@ -67,6 +67,14 @@ the raw content-block protocol event (e.g. reasoning deltas), read `ev.Delta`.
 - Within a `tools` node: one `tool_start` / `tool_end` pair per dispatched
   tool.
 - Exactly one terminal `StreamEnd` as the last event before the stream closes.
+- When the run pauses on a HITL interrupt mid-stream, the terminal
+  `StreamEnd` carries an error of the form
+  `agents: run interrupted (N pending interrupt(s)); use Agent.Graph directly ...`
+  and the stream then closes cleanly. This is the streaming counterpart of
+  `InvokeWithStateOptions` returning interrupts alongside the state: consume
+  the interrupts via `middleware.HITLRequestFromInterrupt` on the graph's
+  state, then `Agent.Resume` on the same `ThreadID` — do not treat the
+  StreamEnd error as a model failure.
 
 When the graph fans out (multiple tasks active in one superstep), their events
 interleave on the stream — disambiguate via the `Node` field.

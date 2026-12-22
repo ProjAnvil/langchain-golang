@@ -48,7 +48,7 @@ func main() {
 	}
 
 	reply, err := agent.Invoke(context.Background(), []messages.Message{
-		messages.User("What's the weather?"),
+		messages.Human("What's the weather?"),
 	})
 	if err != nil {
 		panic(err)
