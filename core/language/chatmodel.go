@@ -223,6 +223,14 @@ func (s *errStream) Next(context.Context) (messages.Message, bool, error) {
 func (s *errStream) Close() error { return nil }
 
 // WithCapabilities configures model capabilities.
+// WithCapabilities replaces the fake's whole capability set (it does not
+// merge with the Streaming+UsageMetadata defaults), mirroring how partner
+// models declare their capabilities as one struct. To only add tool calling,
+// restate what you need:
+//
+//	language.WithCapabilities(language.ChatModelCapabilities{
+//		ToolCalling: true, Streaming: true,
+//	})
 func WithCapabilities(capabilities ChatModelCapabilities) FakeChatModelOption {
 	return func(model *FakeChatModel) {
 		model.capabilities = capabilities
@@ -466,7 +474,8 @@ func (m *FakeChatModel) BindToolsWithOptions(boundTools []tools.Tool, opts BindT
 
 func (m *FakeChatModel) bindTools(boundTools []tools.Tool, opts BindToolsOptions) (ChatModel, error) {
 	if len(boundTools) > 0 && !m.capabilities.ToolCalling {
-		return nil, fmt.Errorf("tool calling is not supported")
+		return nil, fmt.Errorf(
+			"tool calling is not supported: enable it via language.WithCapabilities(language.ChatModelCapabilities{ToolCalling: true, ...}) — note the option replaces the whole capability set, so keep Streaming/UsageMetadata if you rely on them")
 	}
 
 	m.mu.Lock()

@@ -1,8 +1,7 @@
 package agents
 
 // This file implements the context_schema half of Step 3c's state_schema +
-// context_schema support for CreateAgent (see
-// migration_plan/state-schema-design.md).
+// context_schema support for CreateAgent.
 //
 // Design (per spec): the Go equivalent of Python's `context_schema` is a
 // read-only bag of named runtime values carried on the standard

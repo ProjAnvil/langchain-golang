@@ -38,6 +38,5 @@
 //
 // See create_agent.go for detailed scope notes (interrupts, the jump_to
 // convention, before/after-agent wiring, structured-output best-effort
-// binding) and migration_plan/core-v1-migration-todo.md (P5 langchain/agents)
-// for the authoritative in/out-of-scope list.
+// binding) — the authoritative in/out-of-scope list.
 package agents

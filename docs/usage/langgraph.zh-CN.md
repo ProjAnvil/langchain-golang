@@ -13,6 +13,55 @@ retry/cache 策略、`prebuilt.ToolNode`、多父节点 join 边（`AddJoinEdge`
 interrupt 与 resume（含子图中断）及 durability 模式、函数式 API
 （`NewEntrypoint` / `NewTask`），以及 M5 saver 接口的 breaking 变更。
 
+## 最小 StateGraph
+
+在进入下述高级面之前，先看一个带状态、reducer 与条件边的最小图 ——
+完整的 model → tools → model 循环：
+
+```go
+import (
+	"github.com/projanvil/langchain-golang/langgraph/channels"
+	graphpkg "github.com/projanvil/langchain-golang/langgraph/graph"
+	"github.com/projanvil/langchain-golang/langgraph/prebuilt"
+	"github.com/projanvil/langchain-golang/langgraph/types"
+	lctools "github.com/projanvil/langchain-golang/langchain/tools"
+)
+
+g := graphpkg.NewStateGraph()
+g.AddReducer("messages", channels.MessagesReducer) // add_messages 等价物
+
+g.AddNode("agent", func(rt runtime.Runtime, state map[string]any) (any, error) {
+	msgs, _ := state["messages"].([]messages.Message)
+	reply, err := model.Invoke(rt, msgs)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"messages": []messages.Message{reply}}, nil
+})
+
+toolsNode, err := lctools.NewToolNode([]lctools.Tool{echo})
+if err != nil { /* ... */ }
+prebuilt.AddToolNode(g, "tools", toolsNode)
+
+g.SetEntryPoint("agent")
+g.AddConditionalEdges("agent", prebuilt.ToolsCondition())
+g.AddEdge("tools", "agent")
+
+cg, err := g.Compile()
+result, err := cg.Invoke(ctx, map[string]any{
+	"messages": []messages.Message{messages.Human("hello")},
+})
+```
+
+节点函数接收 `runtime.Runtime`（它满足 `context.Context`）与
+`map[string]any` 状态，返回一个部分状态更新，其各键经过注册的
+reducer 合并 —— 该 map 形态是 Python parity 面；`langgraph/graph/typed`
+是其上的类型化门面。上面用到的两个便利件：`prebuilt.ToolsCondition()`
+是现成的路由器，模型最后一条消息带 tool calls 时送往 `tools`，否则
+送往 `END`；`channels.MessagesReducer` 拼接消息列表（Python
+`add_messages` 的精确等价物）。可运行的变体见 `examples/langgraph/`
+（如 `state-model/`）。
+
 ## Stream API（`CompiledGraph.Stream`）
 
 `Stream` 像 `InvokeWithOptions` 一样运行图，并以 Go 1.23 range-over-func

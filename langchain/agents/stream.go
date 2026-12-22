@@ -7,7 +7,7 @@ package agents
 // tools node into the graph's event sink (graph.NodeEventSink, obtained from
 // the run context via graph.EventSinkFromContext).
 //
-// Design (see migration_plan/streaming-design.md):
+// Design:
 //
 //   - StreamEvent reuses core/streamevents.Event as the model-chunk carrier
 //     (the v3 content-block protocol) and adds agent-level fields (node/tool

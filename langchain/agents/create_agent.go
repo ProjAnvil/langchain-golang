@@ -5,11 +5,9 @@ package agents
 // wired on top of `langgraph/graph`, with middleware hooks composed around
 // the model call and each tool call.
 //
-// Scope note (see migration_plan/core-v1-migration-todo.md P5
-// `langchain/agents` for the authoritative list): this deliberately does not
-// port subagent transformer behavior (this also requires a middleware-facing
-// streaming layer that doesn't exist in this port yet — see
-// migration_plan/core-v1-migration-todo.md). Command returned from tools IS
+// Scope note: this deliberately does not port subagent transformer behavior
+// (this also requires a middleware-facing streaming layer that doesn't exist
+// in this port yet). Command returned from tools IS
 // wired: the tools node consumes the *types.Command a tool places in its
 // Result.Artifact (see newToolsNode; Send remains out of scope — see
 // langchain/tools/tool_node.go). Interrupts ARE wired through

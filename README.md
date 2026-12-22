@@ -174,6 +174,8 @@ func main() {
 import (
 	"context"
 
+	"github.com/projanvil/langchain-golang/core/language"
+	"github.com/projanvil/langchain-golang/core/messages"
 	coretools "github.com/projanvil/langchain-golang/core/tools"
 	"github.com/projanvil/langchain-golang/langchain/agents"
 )
@@ -191,28 +193,48 @@ if err != nil {
 	panic(err)
 }
 
-agent, err := agents.CreateAgent(model, []coretools.Tool{getWeather},
+// Continuing from the Quick Start: a FakeChatModel must declare the
+// ToolCalling capability before an agent can bind tools to it (real partner
+// models declare their own capabilities).
+toolModel := language.NewFakeChatModel(
+	language.WithCapabilities(language.ChatModelCapabilities{
+		ToolCalling: true, Streaming: true,
+	}),
+	language.WithResponses(messages.AI("Sunny in Paris.")),
+)
+
+agent, err := agents.CreateAgent(toolModel, []coretools.Tool{getWeather},
 	agents.WithAgentSystemPrompt("Use tools to answer questions."))
 ```
 
 ### With Checkpointing + Interrupts
 
 ```go
+import (
+	checkpoint "github.com/projanvil/langchain-golang/langgraph/checkpoint"
+	graphpkg "github.com/projanvil/langchain-golang/langgraph/graph"
+)
+
 saver := checkpoint.NewMemorySaver()
 agent, _ := agents.CreateAgent(model, tools,
 	agents.WithAgentCheckpointer(saver),
 	agents.WithAgentInterruptBefore("tools"))
 
-// First invoke pauses before tools:
-result, _ := agent.Invoke(ctx, msgs, agents.Options{ThreadID: "t1"})
-// result.Interrupts is non-empty
+// First invoke pauses before tools — a pause is not an error: it returns
+// the committed state plus the pending interrupts.
+values, interrupts, _ := agent.InvokeWithStateOptions(ctx, msgs,
+	graphpkg.Options{ThreadID: "t1"})
+// len(interrupts) > 0
 
-// Resume:
-result, _ = agent.Invoke(ctx, nil, agents.Options{ThreadID: "t1"})
+// Resume (nil input continues from the thread's latest checkpoint):
+values, _, _ = agent.Resume(ctx, graphpkg.Options{ThreadID: "t1"})
 
 // Inspect state at any time:
-state, _ := agent.Graph.GetState(ctx, graph.Options{ThreadID: "t1"})
+snapshot, _ := agent.Graph.GetState(ctx, checkpoint.Config{ThreadID: "t1"})
 ```
+
+For in-tool human review (approve/edit/reject), see the HITL section of
+[docs/usage/agents.md](docs/usage/agents.md).
 
 ---
 

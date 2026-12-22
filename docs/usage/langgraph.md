@@ -15,6 +15,57 @@ resume (including interrupted subgraphs) with durability modes, the
 functional API (`NewEntrypoint` / `NewTask`), and the M5 saver-interface
 breaking changes.
 
+## Minimal StateGraph
+
+Before the advanced surfaces below, this is the smallest graph with state,
+a reducer, and a conditional edge — a full model → tools → model loop:
+
+```go
+import (
+	"github.com/projanvil/langchain-golang/langgraph/channels"
+	graphpkg "github.com/projanvil/langchain-golang/langgraph/graph"
+	"github.com/projanvil/langchain-golang/langgraph/prebuilt"
+	"github.com/projanvil/langchain-golang/langgraph/types"
+	lctools "github.com/projanvil/langchain-golang/langchain/tools"
+)
+
+g := graphpkg.NewStateGraph()
+g.AddReducer("messages", channels.MessagesReducer) // add_messages equivalent
+
+g.AddNode("agent", func(rt runtime.Runtime, state map[string]any) (any, error) {
+	msgs, _ := state["messages"].([]messages.Message)
+	reply, err := model.Invoke(rt, msgs)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"messages": []messages.Message{reply}}, nil
+})
+
+toolsNode, err := lctools.NewToolNode([]lctools.Tool{echo})
+if err != nil { /* ... */ }
+prebuilt.AddToolNode(g, "tools", toolsNode)
+
+g.SetEntryPoint("agent")
+g.AddConditionalEdges("agent", prebuilt.ToolsCondition())
+g.AddEdge("tools", "agent")
+
+cg, err := g.Compile()
+result, err := cg.Invoke(ctx, map[string]any{
+	"messages": []messages.Message{messages.Human("hello")},
+})
+```
+
+Node functions receive `runtime.Runtime` (which satisfies `context.Context`)
+and the `map[string]any` state, and return a partial state update whose keys
+go through the registered reducers — this map shape is the Python-parity
+surface; `langgraph/graph/typed` is the typed façade over it. Two
+conveniences used above: `prebuilt.ToolsCondition()` is the ready-made
+router that sends the model's last message to `tools` when it carries tool
+calls and to `END` otherwise, and `channels.MessagesReducer` concatenates
+message lists (the exact equivalent of Python's `add_messages`). Runnable
+variations of this loop live under `examples/langgraph/` (see
+`state-model/`).
+
 ## Stream API (`CompiledGraph.Stream`)
 
 `Stream` runs the graph like `InvokeWithOptions` and yields chunks as they are
