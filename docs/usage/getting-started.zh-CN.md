@@ -22,7 +22,7 @@ LangChain 中的 agent 是一个**模型 ↔ 工具循环**：模型决定要说
 这个例子使用仓库内置的 `language.FakeChatModel`，无需 API key 即可离线
 运行：
 
-```go
+```go check
 package main
 
 import (

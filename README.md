@@ -119,7 +119,7 @@ go get github.com/projanvil/langchain-golang/langgraph/checkpoint/redis
 
 ## Quick Start
 
-```go
+```go check
 package main
 
 import (
@@ -170,7 +170,7 @@ func main() {
 
 ### With Tools
 
-```go
+```go check
 import (
 	"context"
 
@@ -209,11 +209,22 @@ agent, err := agents.CreateAgent(toolModel, []coretools.Tool{getWeather},
 
 ### With Checkpointing + Interrupts
 
-```go
+```go check
 import (
+	"context"
+
+	"github.com/projanvil/langchain-golang/core/language"
+	"github.com/projanvil/langchain-golang/core/messages"
+	coretools "github.com/projanvil/langchain-golang/core/tools"
+	"github.com/projanvil/langchain-golang/langchain/agents"
 	checkpoint "github.com/projanvil/langchain-golang/langgraph/checkpoint"
 	graphpkg "github.com/projanvil/langchain-golang/langgraph/graph"
 )
+
+ctx := context.Background()
+model := language.NewFakeChatModel(language.WithResponses(messages.AI("ok")))
+tools := []coretools.Tool{}
+msgs := []messages.Message{messages.Human("hi")}
 
 saver := checkpoint.NewMemorySaver()
 agent, _ := agents.CreateAgent(model, tools,

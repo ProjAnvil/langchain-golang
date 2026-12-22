@@ -23,7 +23,7 @@ calls. `agents.CreateAgent` builds that loop.
 This example uses the in-tree `language.FakeChatModel` so it runs offline with
 no API key:
 
-```go
+```go check
 package main
 
 import (

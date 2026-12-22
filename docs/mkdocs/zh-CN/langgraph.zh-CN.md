@@ -18,19 +18,35 @@ interrupt 与 resume（含子图中断）及 durability 模式、函数式 API
 在进入下述高级面之前，先看一个带状态、reducer 与条件边的最小图 ——
 完整的 model → tools → model 循环：
 
-```go
+```go check
 import (
+	"context"
+
+	"github.com/projanvil/langchain-golang/core/language"
 	"github.com/projanvil/langchain-golang/core/messages"
+	coretools "github.com/projanvil/langchain-golang/core/tools"
 	"github.com/projanvil/langchain-golang/langgraph/channels"
 	graphpkg "github.com/projanvil/langchain-golang/langgraph/graph"
 	"github.com/projanvil/langchain-golang/langgraph/prebuilt"
 	"github.com/projanvil/langchain-golang/langgraph/runtime"
-	"github.com/projanvil/langchain-golang/langgraph/types"
 	lctools "github.com/projanvil/langchain-golang/langchain/tools"
 )
 
+ctx := context.Background()
+model := language.NewFakeChatModel(
+	language.WithCapabilities(language.ChatModelCapabilities{ToolCalling: true}),
+	language.WithResponses(messages.AI("hello from the loop")),
+)
+echo, err := coretools.NewSimple("echo", "echoes its input back",
+	func(_ context.Context, input string) (coretools.Result, error) {
+		return coretools.Result{Content: "echo:" + input}, nil
+	})
+if err != nil {
+	panic(err)
+}
+
 g := graphpkg.NewStateGraph()
-g.AddReducer("messages", channels.MessagesReducer) // add_messages 等价物
+g.AddReducer("messages", channels.MessagesReducer) // add_messages equivalent
 
 g.AddNode("agent", func(rt runtime.Runtime, state map[string]any) (any, error) {
 	msgs, _ := state["messages"].([]messages.Message)
@@ -42,7 +58,9 @@ g.AddNode("agent", func(rt runtime.Runtime, state map[string]any) (any, error) {
 })
 
 toolsNode, err := lctools.NewToolNode([]lctools.Tool{echo})
-if err != nil { /* ... */ }
+if err != nil {
+	panic(err)
+}
 prebuilt.AddToolNode(g, "tools", toolsNode)
 
 g.SetEntryPoint("agent")
@@ -50,6 +68,9 @@ g.AddConditionalEdges("agent", prebuilt.ToolsCondition())
 g.AddEdge("tools", "agent")
 
 cg, err := g.Compile()
+if err != nil {
+	panic(err)
+}
 result, err := cg.Invoke(ctx, map[string]any{
 	"messages": []messages.Message{messages.Human("hello")},
 })
@@ -242,6 +263,7 @@ import (
 	"github.com/projanvil/langchain-golang/langgraph/channels"
 	"github.com/projanvil/langchain-golang/langgraph/graph"
 	"github.com/projanvil/langchain-golang/langgraph/prebuilt"
+	"github.com/projanvil/langchain-golang/langgraph/runtime"
 	"github.com/projanvil/langchain-golang/langgraph/types"
 )
 
@@ -250,7 +272,7 @@ g.AddReducer("messages", channels.MessagesReducer) // required, see below
 g.AddNode("model", modelNode)                      // appends an AI message
 g.AddNode("tools", prebuilt.ToolNode(toolNode))    // toolNode: *tools.ToolNode
 g.AddEdge(types.START, "model")
-g.AddConditionalEdges("model", func(_ context.Context, state map[string]any) ([]any, error) {
+g.AddConditionalEdges("model", func(_ runtime.Runtime, state map[string]any) ([]any, error) {
 	msgs, _ := state["messages"].([]messages.Message)
 	if len(tools.PendingToolCalls(msgs)) > 0 {
 		return graph.To("tools"), nil
