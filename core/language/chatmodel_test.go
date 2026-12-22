@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/projanvil/langchain-golang/core/callbacks"
@@ -607,7 +608,7 @@ func (m protocolFakeChatModel) Capabilities() ChatModelCapabilities {
 	return ChatModelCapabilities{Streaming: true}
 }
 
-func TestFakeChatModelBindToolsProducesIndependentCopy(t *testing.T) {
+func TestFakeChatModelBindToolsSharesCursor(t *testing.T) {
 	model := NewFakeChatModel(
 		WithCapabilities(ChatModelCapabilities{ToolCalling: true}),
 		WithResponses(
@@ -620,29 +621,25 @@ func TestFakeChatModelBindToolsProducesIndependentCopy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("bind tools: %v", err)
 	}
-	boundFake, ok := bound.(*FakeChatModel)
-	if !ok {
+	if _, ok := bound.(*FakeChatModel); !ok {
 		t.Fatalf("bound model type: %T", bound)
 	}
 
-	// Advancing the bound copy's response cursor must not move the original's.
+	// The bound copy advances the same scripted position as the original —
+	// GenericFakeChatModel semantics (its bind_tools copy holds the same
+	// messages iterator), so agents that re-bind tools every round keep
+	// consuming the sequence instead of resetting to the first response.
 	if _, err := bound.Invoke(t.Context(), []messages.Message{messages.Human("a")}); err != nil {
 		t.Fatalf("bound invoke: %v", err)
 	}
-	if boundFake.responseIdx != 1 {
-		t.Fatalf("bound cursor: got %d want 1", boundFake.responseIdx)
-	}
-	if model.responseIdx != 0 {
-		t.Fatalf("original cursor: got %d want 0", model.responseIdx)
-	}
 
-	// The original still serves its own configured responses.
+	// The original sees the advanced position, not a fresh one.
 	got, err := model.Invoke(t.Context(), []messages.Message{messages.Human("b")})
 	if err != nil {
 		t.Fatalf("original invoke: %v", err)
 	}
-	if got.Content != "original-1" {
-		t.Fatalf("original content: got %q want %q", got.Content, "original-1")
+	if got.Content != "original-2" {
+		t.Fatalf("original content: got %q want %q (shared cursor)", got.Content, "original-2")
 	}
 }
 
@@ -781,7 +778,11 @@ func TestFakeChatModelModelProfileFromCapabilities(t *testing.T) {
 }
 
 func TestFakeChatModelStreamFallsBackToInvoke(t *testing.T) {
-	model := NewFakeChatModel(WithResponses(messages.AI("streamed response")))
+	// Neither streamChunks nor responses configured: Stream echoes a single
+	// Invoke response. (With responses configured, Stream now derives chunks
+	// from the shared cursor instead — see
+	// TestFakeChatModelStreamConsumesResponsesCursor.)
+	model := NewFakeChatModel()
 
 	stream, err := model.Stream(t.Context(), []messages.Message{messages.Human("hello")})
 	if err != nil {
@@ -793,7 +794,7 @@ func TestFakeChatModelStreamFallsBackToInvoke(t *testing.T) {
 	if err != nil {
 		t.Fatalf("next: %v", err)
 	}
-	if !ok || chunk.Content != "streamed response" {
+	if !ok || chunk.Content != "fake response: hello" {
 		t.Fatalf("chunk: ok=%v content=%q", ok, chunk.Content)
 	}
 	if _, ok, err := stream.Next(t.Context()); err != nil || ok {
@@ -1520,4 +1521,121 @@ func TestFakeChatModelErrorOptionsCarryInput(t *testing.T) {
 	if got, ok := events[1].Input.([]messages.Message); !ok || len(got) != 1 || got[0].Content != "hello" {
 		t.Errorf("stream error event input = %#v, want the model input", events[1].Input)
 	}
+}
+
+func TestFakeChatModelStreamConsumesResponsesCursor(t *testing.T) {
+	model := NewFakeChatModel(
+		WithResponses(
+			messages.AI("first turn"),
+			messages.AI("second turn"),
+		),
+	)
+
+	drain := func() string {
+		stream, err := model.Stream(t.Context(), []messages.Message{messages.Human("hi")})
+		if err != nil {
+			t.Fatalf("stream: %v", err)
+		}
+		defer stream.Close()
+		var sb strings.Builder
+		for {
+			chunk, ok, err := stream.Next(t.Context())
+			if err != nil {
+				t.Fatalf("next: %v", err)
+			}
+			if !ok {
+				break
+			}
+			sb.WriteString(chunk.Content)
+		}
+		return sb.String()
+	}
+
+	if got := drain(); got != "first turn" {
+		t.Fatalf("first stream = %q, want %q", got, "first turn")
+	}
+	if got := drain(); got != "second turn" {
+		t.Fatalf("second stream = %q, want %q", got, "second turn")
+	}
+	// Cursor cycles like the invoke path (FakeMessagesListChatModel).
+	if got := drain(); got != "first turn" {
+		t.Fatalf("third stream = %q, want %q (cycled)", got, "first turn")
+	}
+}
+
+func TestFakeChatModelStreamResponseChunkBoundaries(t *testing.T) {
+	model := NewFakeChatModel(WithResponses(messages.AI("hello world")))
+
+	stream, err := model.Stream(t.Context(), []messages.Message{messages.Human("hi")})
+	if err != nil {
+		t.Fatalf("stream: %v", err)
+	}
+	defer stream.Close()
+	var contents []string
+	for {
+		chunk, ok, err := stream.Next(t.Context())
+		if err != nil {
+			t.Fatalf("next: %v", err)
+		}
+		if !ok {
+			break
+		}
+		contents = append(contents, chunk.Content)
+	}
+	// re.split(r"(\s)") keeps the separator as its own token.
+	want := []string{"hello", " ", "world"}
+	if !reflect.DeepEqual(contents, want) {
+		t.Fatalf("chunks = %q, want %q", contents, want)
+	}
+}
+
+func TestChatModelEventsFlowFromContextManager(t *testing.T) {
+	model := NewFakeChatModel(WithResponses(messages.AI("ok")))
+	rec := callbacks.NewRecorder()
+	ctx := callbacks.ContextWithManager(t.Context(), callbacks.NewManager(rec))
+
+	// No runnables.WithCallbacks option: the manager rides the context, the
+	// Go equivalent of Python's config={"callbacks": ...} propagation.
+	if _, err := model.Invoke(ctx, []messages.Message{messages.Human("hi")}); err != nil {
+		t.Fatalf("invoke: %v", err)
+	}
+	kinds := eventKinds(rec.Events())
+	if !reflect.DeepEqual(kinds, []callbacks.EventKind{callbacks.EventChatModelStart, callbacks.EventChatModelEnd}) {
+		t.Fatalf("context-manager events = %v, want start+end", kinds)
+	}
+
+	// The stream path emits start/stream/end through the same fallback.
+	rec2 := callbacks.NewRecorder()
+	ctx2 := callbacks.ContextWithManager(t.Context(), callbacks.NewManager(rec2))
+	stream, err := model.Stream(ctx2, []messages.Message{messages.Human("hi")})
+	if err != nil {
+		t.Fatalf("stream: %v", err)
+	}
+	defer stream.Close()
+	for {
+		_, ok, err := stream.Next(ctx2)
+		if err != nil {
+			t.Fatalf("next: %v", err)
+		}
+		if !ok {
+			break
+		}
+	}
+	kinds2 := eventKinds(rec2.Events())
+	want2 := []callbacks.EventKind{
+		callbacks.EventChatModelStart,
+		callbacks.EventChatModelStream,
+		callbacks.EventChatModelEnd,
+	}
+	if !reflect.DeepEqual(kinds2, want2) {
+		t.Fatalf("context-manager stream events = %v, want %v", kinds2, want2)
+	}
+}
+
+func eventKinds(events []callbacks.Event) []callbacks.EventKind {
+	kinds := make([]callbacks.EventKind, 0, len(events))
+	for _, ev := range events {
+		kinds = append(kinds, ev.Kind)
+	}
+	return kinds
 }
