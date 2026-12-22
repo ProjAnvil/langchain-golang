@@ -1639,3 +1639,121 @@ func eventKinds(events []callbacks.Event) []callbacks.EventKind {
 	}
 	return kinds
 }
+
+// TestFakeChatModelStreamReplyIDsUniquePerCall (#8): with no runnables
+// options (empty cfg.RunID), each Stream call must stamp provider-less
+// scripted replies with a distinct lc_run--<uuid> — never the constant
+// "lc_run--" — because add_messages-style reducers merge by id and a shared
+// id makes round 2's reply overwrite round 1's turn. Python's BaseChatModel
+// uses the callback manager's per-run uuid for exactly this stamp
+// (chat_models.py:923, #42050/#42069).
+func TestFakeChatModelStreamReplyIDsUniquePerCall(t *testing.T) {
+	model := NewFakeChatModel(
+		WithCapabilities(ChatModelCapabilities{ToolCalling: true, Streaming: true}),
+		WithResponses(
+			messages.Message{Role: messages.RoleAI, ToolCalls: []messages.ToolCall{
+				{ID: "1", Name: "read", Args: map[string]any{"p": "x"}},
+			}},
+			messages.AI("final answer"),
+		),
+	)
+	bound, err := model.BindTools(nil)
+	if err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+
+	lastID := func() string {
+		stream, err := bound.Stream(t.Context(), []messages.Message{messages.Human("go")})
+		if err != nil {
+			t.Fatalf("stream: %v", err)
+		}
+		defer stream.Close()
+		var id string
+		for {
+			chunk, ok, err := stream.Next(t.Context())
+			if err != nil {
+				t.Fatalf("next: %v", err)
+			}
+			if !ok {
+				break
+			}
+			id = chunk.ID
+		}
+		return id
+	}
+
+	first := lastID()
+	second := lastID()
+
+	if first == "" || first == "lc_run--" {
+		t.Fatalf("round 1 reply id = %q, want a stamped lc_run--<uuid>", first)
+	}
+	if second == "" || second == "lc_run--" {
+		t.Fatalf("round 2 reply id = %q, want a stamped lc_run--<uuid>", second)
+	}
+	if first == second {
+		t.Fatalf("both rounds share reply id %q — add_messages would collapse the turns", first)
+	}
+	if !strings.HasPrefix(first, messages.RunIDPrefix+"-") || !strings.HasPrefix(second, messages.RunIDPrefix+"-") {
+		t.Fatalf("reply ids = %q / %q, want the lc_run-- prefix", first, second)
+	}
+}
+
+// TestFakeChatModelStreamPreservesExplicitReplyID: a scripted reply that
+// already carries an explicit (non-auto) id keeps it — the per-run stamp
+// only fills provider-less replies, matching Python's
+// provider_id or run_id ordering.
+func TestFakeChatModelStreamPreservesExplicitReplyID(t *testing.T) {
+	explicit := messages.Message{Role: messages.RoleAI, ID: "custom-1", Content: "hi"}
+	model := NewFakeChatModel(WithResponses(explicit))
+
+	stream, err := model.Stream(t.Context(), []messages.Message{messages.Human("go")})
+	if err != nil {
+		t.Fatalf("stream: %v", err)
+	}
+	defer stream.Close()
+	for {
+		chunk, ok, err := stream.Next(t.Context())
+		if err != nil {
+			t.Fatalf("next: %v", err)
+		}
+		if !ok {
+			break
+		}
+		if chunk.ID != "custom-1" {
+			t.Fatalf("chunk id = %q, want the scripted %q preserved", chunk.ID, "custom-1")
+		}
+	}
+}
+
+// TestFakeChatModelInvokeLeavesScriptedIDUntouched: the invoke path never
+// stamps reply ids with the run id (v0.19.0 behavior callers rely on):
+// hand-written replies keep their empty id and messages.AI keeps its
+// constructor-minted auto id, so reducer merging never sees a shared
+// lc_run-- constant.
+func TestFakeChatModelInvokeLeavesScriptedIDUntouched(t *testing.T) {
+	model := NewFakeChatModel(WithResponses(
+		messages.Message{Role: messages.RoleAI, ToolCalls: []messages.ToolCall{
+			{ID: "1", Name: "read", Args: map[string]any{"p": "x"}},
+		}},
+		messages.AI("final answer"),
+	))
+	bound, err := model.BindTools(nil)
+	if err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	var ids []string
+	for i := 0; i < 2; i++ {
+		reply, err := bound.Invoke(t.Context(), []messages.Message{messages.Human("go")})
+		if err != nil {
+			t.Fatalf("invoke %d: %v", i, err)
+		}
+		if strings.HasPrefix(reply.ID, messages.RunIDPrefix+"-") {
+			t.Fatalf("invoke %d reply id = %q, want no run-id stamp on the invoke path", i, reply.ID)
+		}
+		ids = append(ids, reply.ID)
+	}
+	if ids[0] == ids[1] {
+		t.Fatalf("both rounds share reply id %q — add_messages would collapse the turns", ids[0])
+	}
+}

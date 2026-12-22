@@ -7,6 +7,8 @@ import (
 	"sync"
 	"unicode"
 
+	"github.com/google/uuid"
+
 	"github.com/projanvil/langchain-golang/core/callbacks"
 	"github.com/projanvil/langchain-golang/core/messages"
 	"github.com/projanvil/langchain-golang/core/ratelimiters"
@@ -616,14 +618,24 @@ func newCallbackStream(
 	input []messages.Message,
 	stream runnables.Stream[messages.Message],
 ) *callbackStream {
+	// Python's BaseChatModel stamps lc_run--<run id> when a reply has no
+	// provider id (#42050/#42069), and that run id comes from the callback
+	// manager, which mints a fresh uuid per run (chat_models.py:923: the
+	// user-supplied config run_id wins, else run_manager.run_id). An empty
+	// cfg.RunID must NOT collapse to the constant "lc_run--":
+	// add_messages-style reducers merge by id (replace-on-match), so every
+	// scripted fake reply sharing one constant id would overwrite the
+	// previous round's turn in multi-round loops (#8).
+	runID := cfg.RunID
+	if runID == "" {
+		runID = uuid.New().String()
+	}
 	return &callbackStream{
 		ctx:    ctx,
 		cfg:    cfg,
 		stream: stream,
 		input:  input,
-		// Python's BaseChatModel sets lc_run--<run id> when a reply has no
-		// provider id (#42050/#42069).
-		runID: messages.RunIDPrefix + "-" + cfg.RunID,
+		runID:  messages.RunIDPrefix + "-" + runID,
 	}
 }
 
