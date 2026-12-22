@@ -4,6 +4,21 @@ All notable changes to this project. Format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [0.19.2] - 2026-12-22
+
+Fixes from issue #8 (the v0.19.1 fake-model id regression, both halves) and
+the string-concatenation hardening sweep that followed it.
+
+### Fixed
+
+- core/language: provider-less fake replies carry a per-run uuid instead of the constant `lc_run--` (#8). The stream path's `newCallbackStream` and the invoke path's new `stampReplyRunID` both mint a fresh uuid when the runnables config carries no run id, mirroring Python's callback-manager run ids (chat_models.py:923 / _generate_with_cache): with no options every streamed or invoked scripted reply used to share one constant id, which add_messages-style reducers merge by (replace-on-match), collapsing multi-round scripted agent loops — round 2 overwrote round 1's turn. Explicit scripted reply ids are preserved (provider_id or run_id ordering); Python's invoke path stamps too, so the Go invoke path now matches instead of leaving cycling constructor-time auto ids to collide.
+- langgraph/graph: `AddNode` rejects `/` and `:` in node names. Both characters build subgraph checkpoint namespaces and task ids, so a name like `a/b` silently corrupted NS parsing with a delayed failure at save/resume time. Python guards its own NS separators at add_node (state.py:809-813); the port now guards its own.
+
+### Changed
+
+- langgraph/checkpoint: the reserved channel for scheduled Sends now uses Python's exact `TASKS` literal, `__pregel_tasks` (was `__tasks__`). The sqlite and postgres savers rename the old spelling on load (`checkpoint.LegacyTasksKey`), so checkpoints written by earlier versions keep resuming their pending Sends.
+- DIVERGENCES.md records the string-sweep findings: the checkpoint_ns separator (`/` vs Python's `|`), the ReservedTasks rename history, `Interrupt.NS` as a Go convenience field, content-block auto ids deferred, Send-task `langgraph_triggers` recording the node name instead of `__pregel_push`, and the unimplemented configurable-to-metadata propagation keys. The sweep itself verified 26 concatenation surfaces byte-identical (prefix family, reserved keys, task metadata keys, event names) — no further join-shaped regressions.
+
 ## [0.19.1] - 2026-12-22
 
 The developer-experience wave, driven by three rounds of external-developer
