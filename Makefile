@@ -1,4 +1,4 @@
-.PHONY: test test-sqlite test-postgres test-redis test-integration vet-integration check-dep-alignment fmt-check coverage coverage-html examples-validate examples-clean examples/validate examples/clean
+.PHONY: test test-sqlite test-postgres test-redis test-integration vet-integration check-dep-alignment fmt-check coverage coverage-html docs-validate examples-validate examples-clean examples/validate examples/clean
 
 ## Statement-coverage gate for the 2026-09 parity catch-up packages.
 ## COVERAGE_THRESHOLD is the per-package red line in percent (>= passes).
@@ -148,6 +148,10 @@ check-dep-alignment:
 	done
 
 ## Format, tidy, vet, build, and run every standalone example module.
+## Compile-gate self-contained ```go check doc snippets (cmd/doccheck).
+docs-validate:
+	@./docs/validate.sh
+
 examples-validate:
 	@./examples/validate.sh
 

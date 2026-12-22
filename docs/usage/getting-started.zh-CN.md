@@ -22,7 +22,7 @@ LangChain 中的 agent 是一个**模型 ↔ 工具循环**：模型决定要说
 这个例子使用仓库内置的 `language.FakeChatModel`，无需 API key 即可离线
 运行：
 
-```go
+```go check
 package main
 
 import (
@@ -48,7 +48,7 @@ func main() {
 	}
 
 	reply, err := agent.Invoke(context.Background(), []messages.Message{
-		messages.User("What's the weather?"),
+		messages.Human("What's the weather?"),
 	})
 	if err != nil {
 		panic(err)
@@ -68,6 +68,19 @@ func main() {
 - `WithAgentSystemPrompt` 与 `WithAgentName` 是函数式选项 —— 共有约 15
   个，覆盖 middleware、结构化输出、持久化、递归上限等等（见
   [agents 指南](agents.md)）。
+
+### 读取消息内容：`Content` 与 `ContentBlocks`
+
+消息携带文本有两条轨，对应 Python `AIMessage` 的双轨（其 `content` 为
+`str | list`，另有 `content_blocks` 视图）：纯文本在
+`Message.Content`，结构化块（文本、reasoning、tool calls、图片）在
+`Message.ContentBlocks`。发块的 provider 填后者；纯文本回答填前者。
+展示用的安全提取是 `messages.Text(msg)` helper —— 它拼接两条轨上的文本，
+等价于 Python 的 `message.text` property：
+
+```go
+fmt.Println(messages.Text(reply[len(reply)-1]))
+```
 
 ## 使用真实模型
 

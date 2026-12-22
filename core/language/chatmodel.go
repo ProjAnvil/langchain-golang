@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"sync"
+	"unicode"
 
 	"github.com/projanvil/langchain-golang/core/callbacks"
 	"github.com/projanvil/langchain-golang/core/messages"
@@ -119,7 +120,7 @@ type FinishSignalChecker interface {
 type FakeChatModel struct {
 	mu              sync.Mutex
 	responses       []messages.Message
-	responseIdx     int
+	cursor          *fakeCursor
 	streamChunks    []messages.Message
 	invokeError     error
 	streamError     error
@@ -130,12 +131,39 @@ type FakeChatModel struct {
 	profile         modelprofiles.Profile
 }
 
+// fakeCursor tracks which scripted response is next. It carries its own lock
+// so a FakeChatModel and its bound copies (each with an independent mutex)
+// can safely advance the same position. Sharing mirrors Python's
+// GenericFakeChatModel: bind_tools returns a shallow copy whose messages
+// iterator is the same object, so an agent that re-binds tools every round
+// still consumes the scripted sequence in order instead of resetting to the
+// first response.
+type fakeCursor struct {
+	mu  sync.Mutex
+	idx int
+}
+
+// next returns the current position modulo n and advances it, cycling like
+// FakeMessagesListChatModel's wrap-around index.
+func (c *fakeCursor) next(n int) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	i := c.idx % n
+	c.idx++
+	return i
+}
+
 // FakeChatModelOption configures a FakeChatModel.
 type FakeChatModelOption func(*FakeChatModel)
 
-// NewFakeChatModel creates a deterministic chat model.
+// NewFakeChatModel creates a deterministic chat model. Responses configured
+// via WithResponses are consumed in order, cycling when exhausted — the
+// union of Python's FakeMessagesListChatModel (list cycling) and
+// GenericFakeChatModel (per-call consumption, shared with bound copies, so
+// multi-round agent loops with tool binding stream the scripted sequence).
 func NewFakeChatModel(opts ...FakeChatModelOption) *FakeChatModel {
 	model := &FakeChatModel{
+		cursor: &fakeCursor{},
 		capabilities: ChatModelCapabilities{
 			Streaming:     true,
 			UsageMetadata: true,
@@ -154,7 +182,11 @@ func WithResponses(responses ...messages.Message) FakeChatModelOption {
 	}
 }
 
-// WithStreamChunks configures chunks returned by Stream.
+// WithStreamChunks configures a fixed chunk list replayed verbatim by every
+// Stream call (a static double; the responses cursor does not advance). To
+// script per-round streamed output in a multi-round agent loop, configure
+// WithResponses instead and let Stream derive chunks from each consumed
+// response.
 func WithStreamChunks(chunks ...messages.Message) FakeChatModelOption {
 	return func(model *FakeChatModel) {
 		model.streamChunks = append([]messages.Message(nil), chunks...)
@@ -191,6 +223,14 @@ func (s *errStream) Next(context.Context) (messages.Message, bool, error) {
 func (s *errStream) Close() error { return nil }
 
 // WithCapabilities configures model capabilities.
+// WithCapabilities replaces the fake's whole capability set (it does not
+// merge with the Streaming+UsageMetadata defaults), mirroring how partner
+// models declare their capabilities as one struct. To only add tool calling,
+// restate what you need:
+//
+//	language.WithCapabilities(language.ChatModelCapabilities{
+//		ToolCalling: true, Streaming: true,
+//	})
 func WithCapabilities(capabilities ChatModelCapabilities) FakeChatModelOption {
 	return func(model *FakeChatModel) {
 		model.capabilities = capabilities
@@ -235,9 +275,9 @@ func (m *FakeChatModel) Invoke(
 	m.mu.Lock()
 
 	if len(m.responses) > 0 {
-		response := m.responses[m.responseIdx%len(m.responses)]
-		m.responseIdx++
+		n := len(m.responses)
 		m.mu.Unlock()
+		response := m.responses[m.cursor.next(n)]
 		if err := emitChatEvent(ctx, cfg, callbacks.EventChatModelEnd, nil, response, nil); err != nil {
 			return messages.Message{}, err
 		}
@@ -274,7 +314,21 @@ func (m *FakeChatModel) Batch(
 	})
 }
 
-// Stream returns configured chunks or a single Invoke response.
+// Stream returns a stream of chunks derived from the scripted responses, or
+// a single Invoke response when none are configured. Resolution order:
+//
+//  1. WithStreamChunks, when set, replays the configured chunk list verbatim
+//     on every call (a static double; the cursor does not advance).
+//  2. WithResponses, when set, consumes the next scripted response — the
+//     same shared cursor Invoke uses — and splits its text content into
+//     chunks (mirroring GenericFakeChatModel._stream, which delegates to
+//     _generate and re.split(r"(\s)")-splits the content; responses carrying
+//     tool calls or content blocks are emitted as a single chunk).
+//  3. Otherwise a single echo Invoke response.
+//
+// The responses-derived path lets a multi-round agent loop (tool call turn,
+// then final answer turn) script distinct streamed outputs per round, which
+// WithStreamChunks alone cannot express.
 func (m *FakeChatModel) Stream(
 	ctx context.Context,
 	input []messages.Message,
@@ -283,6 +337,7 @@ func (m *FakeChatModel) Stream(
 	m.mu.Lock()
 	chunks := append([]messages.Message(nil), m.streamChunks...)
 	streamErr := m.streamError
+	n := len(m.responses)
 	m.mu.Unlock()
 
 	if streamErr != nil {
@@ -307,11 +362,83 @@ func (m *FakeChatModel) Stream(
 		return newCallbackStream(ctx, cfg, input, runnables.NewSliceStream(chunks)), nil
 	}
 
+	if n > 0 {
+		if err := m.acquireRateLimit(ctx); err != nil {
+			return nil, err
+		}
+		cfg := runnables.NewConfig(opts...)
+		if err := emitChatEvent(ctx, cfg, callbacks.EventChatModelStart, input, nil, nil); err != nil {
+			return nil, err
+		}
+		m.mu.Lock()
+		response := m.responses[m.cursor.next(n)]
+		m.mu.Unlock()
+		return newCallbackStream(ctx, cfg, input, runnables.NewSliceStream(chunkResponse(response))), nil
+	}
+
 	response, err := m.Invoke(ctx, input, opts...)
 	if err != nil {
 		return nil, err
 	}
 	return runnables.NewSliceStream([]messages.Message{response}), nil
+}
+
+// chunkResponse splits a scripted response into stream chunks for the
+// responses-derived Stream path. Text content is split on whitespace with
+// the separators retained; the trailing chunk carries the response's usage
+// metadata and response metadata, following the streaming convention that
+// aggregate fields arrive with the final chunk. Responses with no splittable
+// text or with tool calls / content blocks / additional kwargs are emitted
+// as a single chunk.
+func chunkResponse(response messages.Message) []messages.Message {
+	tokens := splitKeepingWhitespace(response.Content)
+	if len(tokens) <= 1 ||
+		len(response.ToolCalls) > 0 ||
+		len(response.ContentBlocks) > 0 ||
+		len(response.AdditionalKwargs) > 0 {
+		return []messages.Message{response}
+	}
+	chunks := make([]messages.Message, 0, len(tokens))
+	for i, tok := range tokens {
+		if i == len(tokens)-1 {
+			last := response
+			last.Content = tok
+			chunks = append(chunks, last)
+			break
+		}
+		chunks = append(chunks, messages.Message{
+			Role:    response.Role,
+			Name:    response.Name,
+			ID:      response.ID,
+			Content: tok,
+		})
+	}
+	return chunks
+}
+
+// splitKeepingWhitespace splits s into runs of whitespace and non-whitespace,
+// keeping the separators as their own tokens — the Go equivalent of Python's
+// re.split(r"(\s)", content) used by GenericFakeChatModel._stream.
+func splitKeepingWhitespace(s string) []string {
+	if s == "" {
+		return nil
+	}
+	var out []string
+	var cur []rune
+	var curIsSpace bool
+	for i, r := range s {
+		isSpace := unicode.IsSpace(r)
+		if i > 0 && isSpace != curIsSpace {
+			out = append(out, string(cur))
+			cur = cur[:0]
+		}
+		curIsSpace = isSpace
+		cur = append(cur, r)
+	}
+	if len(cur) > 0 {
+		out = append(out, string(cur))
+	}
+	return out
 }
 
 // InputSchema returns the chat model input schema.
@@ -347,7 +474,8 @@ func (m *FakeChatModel) BindToolsWithOptions(boundTools []tools.Tool, opts BindT
 
 func (m *FakeChatModel) bindTools(boundTools []tools.Tool, opts BindToolsOptions) (ChatModel, error) {
 	if len(boundTools) > 0 && !m.capabilities.ToolCalling {
-		return nil, fmt.Errorf("tool calling is not supported")
+		return nil, fmt.Errorf(
+			"tool calling is not supported: enable it via language.WithCapabilities(language.ChatModelCapabilities{ToolCalling: true, ...}) — note the option replaces the whole capability set, so keep Streaming/UsageMetadata if you rely on them")
 	}
 
 	m.mu.Lock()
@@ -360,9 +488,13 @@ func (m *FakeChatModel) bindTools(boundTools []tools.Tool, opts BindToolsOptions
 
 	// Construct the copy field-by-field instead of `*m` so no sync.Mutex value
 	// is copied (go vet copylocks). Each copy owns a fresh zero-value mutex.
+	// The cursor pointer is shared, not copied: like Python's
+	// GenericFakeChatModel (whose bound copy holds the same messages
+	// iterator), an agent that re-binds tools every round advances the same
+	// scripted position instead of resetting to the first response.
 	next := &FakeChatModel{
 		responses:       append([]messages.Message(nil), m.responses...),
-		responseIdx:     m.responseIdx,
+		cursor:          m.cursor,
 		streamChunks:    append([]messages.Message(nil), m.streamChunks...),
 		invokeError:     m.invokeError,
 		streamError:     m.streamError,
@@ -418,6 +550,24 @@ func (m *FakeChatModel) acquireRateLimit(ctx context.Context) error {
 	return err
 }
 
+// resolveCallbacks returns the config's callback manager, falling back to a
+// manager attached to the context. The fallback mirrors Python's
+// RunnableConfig propagation — `agent.invoke(input, config={"callbacks": ...})`
+// threads handlers into every model call — using the Go equivalent: a
+// manager attached via callbacks.ContextWithManager by the caller (or a
+// middleware trace policy, see applyMiddlewareTracePolicy) flows through the
+// agent run into these emit points.
+func resolveCallbacks(ctx context.Context, cfg runnables.Config) callbacks.Manager {
+	if !cfg.Callbacks.Empty() {
+		return cfg.Callbacks
+	}
+	if manager, ok := callbacks.ManagerFromContext(ctx); ok {
+		return manager
+	}
+	return cfg.Callbacks
+}
+
+// emitChatEvent dispatches a chat-model lifecycle event.
 func emitChatEvent(
 	ctx context.Context,
 	cfg runnables.Config,
@@ -426,6 +576,7 @@ func emitChatEvent(
 	output any,
 	err error,
 ) error {
+	cfg.Callbacks = resolveCallbacks(ctx, cfg)
 	if cfg.Callbacks.Empty() {
 		return nil
 	}
@@ -513,6 +664,7 @@ func (s *callbackStream) Close() error {
 }
 
 func emitStreamEvent(ctx context.Context, cfg runnables.Config, chunk messages.Message) error {
+	cfg.Callbacks = resolveCallbacks(ctx, cfg)
 	if cfg.Callbacks.Empty() {
 		return nil
 	}

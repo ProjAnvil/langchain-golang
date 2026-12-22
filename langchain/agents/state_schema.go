@@ -1,7 +1,7 @@
 package agents
 
 // This file implements the schema-registry half of Step 3c's state_schema
-// support for CreateAgent (see migration_plan/state-schema-design.md). The
+// support for CreateAgent. The
 // context_schema half lives alongside it in context_schema.go.
 //
 // Design (per spec, confirmed 2026-07-02): a schema *registry* on top of the

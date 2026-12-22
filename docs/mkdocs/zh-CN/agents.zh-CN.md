@@ -1,6 +1,6 @@
 # Agents —— `CreateAgent`
 
-**Languages:** [English](../agents.md) | 简体中文
+**Languages:** [English](agents.md) | 简体中文
 
 `agents.CreateAgent` 是 Python `langchain.agents.create_agent` 的 Go 等价物。
 它在公开的 `langgraph/` 图运行时之上构建模型↔工具循环，并在每次模型调用
@@ -47,7 +47,8 @@ agent, _ := agents.CreateAgent(model, tools,
 
 ## 工具
 
-用 `core/tools` 定义工具。最简单的是为类型化函数使用 `NewSimple`：
+用 `core/tools` 定义工具（导入别名 `coretools`）。最简单的是为类型化函数使用
+`NewSimple`：
 
 ```go
 echo, _ := coretools.NewSimple("echo", "echo its input",
@@ -56,16 +57,33 @@ echo, _ := coretools.NewSimple("echo", "echo its input",
 	})
 ```
 
+`NewSimple` 工具暴露给模型的单一字符串参数固定名为 `tool_input`（对齐 Python
+经典 `Tool`），与 Go 参数名无关。
+
 `FromFunc` 把任意 Go 函数反射成工具 —— 即 `@tool` 的等价物。函数的参数
 struct 定义 JSON schema：
 
 ```go
-search, _ := coretools.FromFunc("search", "search the web",
-	func(args struct {
+search, err := coretools.FromFunc("search", "search the web",
+	func(ctx context.Context, args struct {
 		Query string `json:"query"`
-	}) (string, error) {
-		return runSearch(args.Query), nil
+	}) (coretools.Result, error) {
+		return coretools.Result{Content: runSearch(ctx, args.Query)}, nil
 	})
+```
+
+函数必须以 `context.Context` 作为首参，后跟一个参数 struct（或 map），返回
+`(coretools.Result, error)` 或 `(any, error)` —— 完整契约（必填字段与反射
+规则）见 `FromFunc` 的 godoc。
+
+字段级描述 —— 对应 Python `args_schema` 模型上的 `Field(description=...)`
+—— 通过 `desc` struct tag 提供：
+
+```go
+func(ctx context.Context, args struct {
+	City string `json:"city" desc:"The city to look up, e.g. Paris"`
+	Unit string `json:"unit,omitempty" desc:"celsius or fahrenheit"`
+}) (coretools.Result, error)
 ```
 
 把它们传给 `CreateAgent`；由模型决定何时调用：
@@ -96,7 +114,7 @@ agent, _ := agents.CreateAgent(model, tools,
 )
 ```
 
-仓库内置十七个 middleware 模块：
+仓库内置十六个 middleware 模块：
 
 | Middleware | 用途 |
 |------------|---------|
@@ -112,7 +130,6 @@ agent, _ := agents.CreateAgent(model, tools,
 | `NewFilesystemFileSearchMiddleware` | 基于 ripgrep 的文件搜索工具 |
 | `NewProviderToolSearchMiddleware` | provider 侧工具搜索 |
 | `NewToolSearchMiddleware` | 客户端工具搜索（bind / dispatch / native / search-only 四种模式，#42055-#42248），配 `NewBM25ToolRetriever` / `NewEmbeddingToolRetriever` |
-| `NewOpenAIPromptCachingMiddleware` | 在 OpenAI/Gateway 端点注入 `prompt_cache_key`（#42415） |
 | `NewShellToolMiddleware` | 持久 shell 会话工具 |
 | `NewTodoListMiddleware` | 任务跟踪工具 |
 | `NewLLMToolEmulator` | 用 LLM 模拟工具调用 |
@@ -196,7 +213,19 @@ Middleware 可以在 `wrap_model_call` 内部经 `request.Override(...)` 调整
 
 两个前置条件决定暂停是否可恢复：checkpointer（`WithAgentCheckpointer`）
 与每次运行的 `graphpkg.Options.ThreadID`。缺了它们 interrupt 仍会触发，但
-没有可恢复的线程。
+没有可恢复的线程。（本文中的 `graphpkg` 指
+`import graphpkg "github.com/projanvil/langchain-golang/langgraph/graph"`。）
+
+本节所需的完整导入集合：
+
+```go
+import (
+	"github.com/projanvil/langchain-golang/langchain/agents"
+	"github.com/projanvil/langchain-golang/langchain/agents/middleware"
+	graphpkg "github.com/projanvil/langchain-golang/langgraph/graph"
+	checkpoint "github.com/projanvil/langchain-golang/langgraph/checkpoint"
+)
+```
 
 ```go
 agent, _ := agents.CreateAgent(model, tools,
@@ -352,7 +381,7 @@ result, _ := agent.Graph.InvokeWithOptions(ctx,
 > `langchain/agents/create_agent_test.go`（`TestCreateAgent_InterruptBeforeNode`）。
 > 该接口先是取代了 M1 的 `Get` / `Put` / `Delete` 接口，后又被 M5 扩展 ——
 > 两次都是 spec 允许的 1.0 前 break；before/after 签名与迁移指引见
-> [图运行时指南](../langgraph.md)的 *Breaking 变更*一节。
+> [图运行时指南](langgraph.md)的 *Breaking 变更*一节。
 
 ### Checkpoint 历史与时间旅行
 
@@ -382,7 +411,7 @@ middleware/节点作者使用。
 > `langgraph/checkpoint/postgres` 提供 Postgres saver ——
 > `postgres.NewFromConnString(ctx, dsn, serde.NewJSONSerializer())` 外加一
 > 次显式的 `Setup(ctx)` 调用 —— 用法相同。详见
-> [图运行时指南](../langgraph.md)。
+> [图运行时指南](langgraph.md)。
 
 ## State 与 context schema
 
@@ -399,10 +428,10 @@ middleware/节点作者使用。
 ## Streaming
 
 需要实时输出时使用 `agent.StreamEvents` —— 见
-[streaming 指南](../streaming.md)。更底层的图层面，编译好的图
+[streaming 指南](streaming.md)。更底层的图层面，编译好的图
 （`Agent.Graph`）还暴露带 Python 对齐 stream 模式（`values` / `updates` /
 `debug` / `messages` / `custom`）的 `Stream` —— 见
-[图运行时指南](../langgraph.md)。
+[图运行时指南](langgraph.md)。
 
 ## 子 agent（agent 即工具）
 

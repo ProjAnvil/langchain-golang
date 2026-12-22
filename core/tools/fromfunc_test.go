@@ -731,3 +731,36 @@ func TestFromFunc_AnyReturnStructRoundTrip(t *testing.T) {
 		t.Errorf("metadata = %v, want k=v", res.Metadata)
 	}
 }
+
+func TestFromFunc_DescTagBecomesPropertyDescription(t *testing.T) {
+	type weatherArgs struct {
+		City string `json:"city" desc:"The city to look up, e.g. Paris"`
+		Unit string `json:"unit,omitempty"`
+	}
+	tool, err := FromFunc("get_weather", "get weather", func(ctx context.Context, a weatherArgs) (Result, error) {
+		return Result{Content: a.City}, nil
+	})
+	if err != nil {
+		t.Fatalf("FromFunc: %v", err)
+	}
+	s := tool.ArgsSchema()
+	props, ok := s["properties"].(map[string]any)
+	if !ok {
+		t.Fatalf("properties not map[string]any, got %T", s["properties"])
+	}
+	city, ok := props["city"].(schema.Schema)
+	if !ok {
+		t.Fatalf("city prop not schema.Schema, got %T", props["city"])
+	}
+	if city["description"] != "The city to look up, e.g. Paris" {
+		t.Errorf("city description = %#v, want desc tag text", city["description"])
+	}
+	// Untagged fields stay description-free.
+	unit, ok := props["unit"].(schema.Schema)
+	if !ok {
+		t.Fatalf("unit prop not schema.Schema, got %T", props["unit"])
+	}
+	if _, has := unit["description"]; has {
+		t.Errorf("unit description = %#v, want absent", unit["description"])
+	}
+}

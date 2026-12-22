@@ -1,6 +1,6 @@
 # Streaming
 
-**Languages:** English | [简体中文](zh-CN/streaming.zh-CN.md)
+**Languages:** English | [简体中文](streaming.zh-CN.md)
 
 `Agent.StreamEvents` returns a pull-based stream of `StreamEvent` values that
 let you observe the run as it happens: per-token model deltas, tool dispatch
@@ -26,7 +26,7 @@ All constants live in the `agents` package, e.g. `agents.StreamModelDelta`.
 
 ```go
 stream, err := agent.StreamEvents(ctx, []messages.Message{
-	messages.User("Summarize the latest commits."),
+	messages.Human("Summarize the latest commits."),
 })
 if err != nil {
 	panic(err)
@@ -67,6 +67,14 @@ the raw content-block protocol event (e.g. reasoning deltas), read `ev.Delta`.
 - Within a `tools` node: one `tool_start` / `tool_end` pair per dispatched
   tool.
 - Exactly one terminal `StreamEnd` as the last event before the stream closes.
+- When the run pauses on a HITL interrupt mid-stream, the terminal
+  `StreamEnd` carries an error of the form
+  `agents: run interrupted (N pending interrupt(s)); use Agent.Graph directly ...`
+  and the stream then closes cleanly. This is the streaming counterpart of
+  `InvokeWithStateOptions` returning interrupts alongside the state: consume
+  the interrupts via `middleware.HITLRequestFromInterrupt` on the graph's
+  state, then `Agent.Resume` on the same `ThreadID` — do not treat the
+  StreamEnd error as a model failure.
 
 When the graph fans out (multiple tasks active in one superstep), their events
 interleave on the stream — disambiguate via the `Node` field.
@@ -186,19 +194,6 @@ When `WithAgentCache` is configured, the cache is consulted only on the
 non-streaming `Invoke` path. `StreamEvents` always bypasses the cache so that
 `model_delta` / `model_end` events fire on every run — a cache hit would
 otherwise short-circuit the model call and emit nothing.
-
-## Finish signals
-
-Streams that end without a finish signal are treated as truncated when the
-model requires one: `partners/openai` and `partners/anthropic` default to
-requiring it **only against their own API endpoints** (a custom base URL,
-custom client, or Azure opts out), raising `lcerrors.IncompleteStreamError`
-carrying the partial reply after the delivered chunks — the port of
-langchain-core's `require_finish_signal` (#42321, #42351, #42365). A
-Chat Completions `finish_reason` chunk, an Anthropic `message_delta` stop
-reason, or a Responses `response.completed`/`response.incomplete` event all
-count as the signal. Opt out per model with `WithRequireFinishSignal(false)`
-(#42321 posture for OpenAI-compatible servers).
 
 ## Provider notes
 

@@ -1,6 +1,6 @@
 # Graph runtime (`langgraph/`) — stream modes, serde, SQLite/Postgres checkpoints, retry/cache policies, ToolNode, join edges, functional API
 
-**Languages:** English | [简体中文](zh-CN/langgraph.zh-CN.md)
+**Languages:** English | [简体中文](langgraph.zh-CN.md)
 
 The public top-level `langgraph/` packages hold the ported graph runtime:
 `langgraph/graph` (StateGraph builder + Pregel executor),
@@ -14,6 +14,80 @@ and Postgres checkpoint savers, per-node retry/cache policies,
 resume (including interrupted subgraphs) with durability modes, the
 functional API (`NewEntrypoint` / `NewTask`), and the M5 saver-interface
 breaking changes.
+
+## Minimal StateGraph
+
+Before the advanced surfaces below, this is the smallest graph with state,
+a reducer, and a conditional edge — a full model → tools → model loop:
+
+```go check
+import (
+	"context"
+
+	"github.com/projanvil/langchain-golang/core/language"
+	"github.com/projanvil/langchain-golang/core/messages"
+	coretools "github.com/projanvil/langchain-golang/core/tools"
+	"github.com/projanvil/langchain-golang/langgraph/channels"
+	graphpkg "github.com/projanvil/langchain-golang/langgraph/graph"
+	"github.com/projanvil/langchain-golang/langgraph/prebuilt"
+	"github.com/projanvil/langchain-golang/langgraph/runtime"
+	lctools "github.com/projanvil/langchain-golang/langchain/tools"
+)
+
+ctx := context.Background()
+model := language.NewFakeChatModel(
+	language.WithCapabilities(language.ChatModelCapabilities{ToolCalling: true}),
+	language.WithResponses(messages.AI("hello from the loop")),
+)
+echo, err := coretools.NewSimple("echo", "echoes its input back",
+	func(_ context.Context, input string) (coretools.Result, error) {
+		return coretools.Result{Content: "echo:" + input}, nil
+	})
+if err != nil {
+	panic(err)
+}
+
+g := graphpkg.NewStateGraph()
+g.AddReducer("messages", channels.MessagesReducer) // add_messages equivalent
+
+g.AddNode("agent", func(rt runtime.Runtime, state map[string]any) (any, error) {
+	msgs, _ := state["messages"].([]messages.Message)
+	reply, err := model.Invoke(rt, msgs)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"messages": []messages.Message{reply}}, nil
+})
+
+toolsNode, err := lctools.NewToolNode([]lctools.Tool{echo})
+if err != nil {
+	panic(err)
+}
+prebuilt.AddToolNode(g, "tools", toolsNode)
+
+g.SetEntryPoint("agent")
+g.AddConditionalEdges("agent", prebuilt.ToolsCondition())
+g.AddEdge("tools", "agent")
+
+cg, err := g.Compile()
+if err != nil {
+	panic(err)
+}
+result, err := cg.Invoke(ctx, map[string]any{
+	"messages": []messages.Message{messages.Human("hello")},
+})
+```
+
+Node functions receive `runtime.Runtime` (which satisfies `context.Context`)
+and the `map[string]any` state, and return a partial state update whose keys
+go through the registered reducers — this map shape is the Python-parity
+surface; `langgraph/graph/typed` is the typed façade over it. Two
+conveniences used above: `prebuilt.ToolsCondition()` is the ready-made
+router that sends the model's last message to `tools` when it carries tool
+calls and to `END` otherwise, and `channels.MessagesReducer` concatenates
+message lists (the exact equivalent of Python's `add_messages`). Runnable
+variations of this loop live under `examples/langgraph/` (see
+`state-model/`).
 
 ## Stream API (`CompiledGraph.Stream`)
 
@@ -207,6 +281,7 @@ import (
 	"github.com/projanvil/langchain-golang/langgraph/channels"
 	"github.com/projanvil/langchain-golang/langgraph/graph"
 	"github.com/projanvil/langchain-golang/langgraph/prebuilt"
+	"github.com/projanvil/langchain-golang/langgraph/runtime"
 	"github.com/projanvil/langchain-golang/langgraph/types"
 )
 
@@ -215,7 +290,7 @@ g.AddReducer("messages", channels.MessagesReducer) // required, see below
 g.AddNode("model", modelNode)                      // appends an AI message
 g.AddNode("tools", prebuilt.ToolNode(toolNode))    // toolNode: *tools.ToolNode
 g.AddEdge(types.START, "model")
-g.AddConditionalEdges("model", func(_ context.Context, state map[string]any) ([]any, error) {
+g.AddConditionalEdges("model", func(_ runtime.Runtime, state map[string]any) ([]any, error) {
 	msgs, _ := state["messages"].([]messages.Message)
 	if len(tools.PendingToolCalls(msgs)) > 0 {
 		return graph.To("tools"), nil

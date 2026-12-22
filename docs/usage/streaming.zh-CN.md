@@ -26,7 +26,7 @@ tracing 也挂接在同一层 callback 上。
 
 ```go
 stream, err := agent.StreamEvents(ctx, []messages.Message{
-	messages.User("Summarize the latest commits."),
+	messages.Human("Summarize the latest commits."),
 })
 if err != nil {
 	panic(err)
@@ -67,6 +67,12 @@ content-block 协议事件（例如 reasoning 增量），读 `ev.Delta`。
 - 在一个 `tools` 节点内：每个被分发的工具对应一对 `tool_start` /
   `tool_end`。
 - 流关闭前，恰好一个终止 `StreamEnd` 作为最后一个事件。
+- 当运行在流式中途因 HITL interrupt 暂停时，终止 `StreamEnd` 携带形如
+  `agents: run interrupted (N pending interrupt(s)); use Agent.Graph directly ...`
+  的错误，随后流干净关闭。这是 `InvokeWithStateOptions` 返回 interrupts 的
+  流式对应物：通过 `middleware.HITLRequestFromInterrupt` 从图状态消费
+  interrupts，再在同一 `ThreadID` 上 `Agent.Resume` —— 不要把 StreamEnd
+  错误当成模型故障。
 
 当图扇出（同一超步内多个任务活跃）时，它们的事件在流上交错 —— 通过
 `Node` 字段区分。

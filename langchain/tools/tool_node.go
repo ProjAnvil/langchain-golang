@@ -7,7 +7,7 @@
 // on arbitrary graph state, supports `Command`-based control flow returned by
 // tools, `Send`-based distributed dispatch, and reflection-based
 // `InjectedState`/`InjectedStore`/`ToolRuntime` argument injection. langgraph
-// is not vendored in this Go port (see migration_plan/core-v1-migration-todo.md),
+// is not vendored in this Go port,
 // so this ToolNode instead operates directly on a `[]messages.Message` slice:
 // it finds the tool calls attached to the most recent AI message, executes
 // them (concurrently, matching Python's default parallel execution), and

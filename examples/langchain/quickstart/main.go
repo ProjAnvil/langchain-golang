@@ -14,70 +14,12 @@ package main
 import (
 	"context"
 	"fmt"
-	"sync"
 
 	"github.com/projanvil/langchain-golang/core/language"
 	"github.com/projanvil/langchain-golang/core/messages"
-	"github.com/projanvil/langchain-golang/core/runnables"
-	"github.com/projanvil/langchain-golang/core/schema"
 	coretools "github.com/projanvil/langchain-golang/core/tools"
 	"github.com/projanvil/langchain-golang/langchain/agents"
 )
-
-// scriptedModel is a minimal offline ChatModel double (the same pattern the
-// agents test suite uses): it returns Responses in order and returns ITSELF
-// from BindTools, so its response cursor advances across the per-iteration
-// re-binds CreateAgent performs. language.FakeChatModel would not: its
-// BindTools hands back a fresh copy whose cursor never writes back.
-type scriptedModel struct {
-	mu          sync.Mutex
-	responses   []messages.Message
-	idx         int
-	invocations [][]messages.Message
-}
-
-func (m *scriptedModel) Invoke(_ context.Context, input []messages.Message, _ ...runnables.Option) (messages.Message, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.invocations = append(m.invocations, append([]messages.Message(nil), input...))
-	if m.idx >= len(m.responses) {
-		return messages.Message{}, fmt.Errorf("scriptedModel: no more responses (call %d)", m.idx+1)
-	}
-	resp := m.responses[m.idx]
-	m.idx++
-	return resp, nil
-}
-
-func (m *scriptedModel) Batch(ctx context.Context, inputs [][]messages.Message, opts ...runnables.Option) ([]messages.Message, error) {
-	out := make([]messages.Message, len(inputs))
-	for i, in := range inputs {
-		var err error
-		out[i], err = m.Invoke(ctx, in, opts...)
-		if err != nil {
-			return nil, err
-		}
-	}
-	return out, nil
-}
-
-func (m *scriptedModel) Stream(ctx context.Context, input []messages.Message, opts ...runnables.Option) (runnables.Stream[messages.Message], error) {
-	resp, err := m.Invoke(ctx, input, opts...)
-	if err != nil {
-		return nil, err
-	}
-	return runnables.NewSliceStream([]messages.Message{resp}), nil
-}
-
-func (m *scriptedModel) InputSchema() schema.Schema { return schema.Object(map[string]schema.Schema{}) }
-func (m *scriptedModel) OutputSchema() schema.Schema {
-	return schema.Object(map[string]schema.Schema{})
-}
-
-func (m *scriptedModel) BindTools(_ []coretools.Tool) (language.ChatModel, error) { return m, nil }
-
-func (m *scriptedModel) Capabilities() language.ChatModelCapabilities {
-	return language.ChatModelCapabilities{ToolCalling: true, Streaming: true}
-}
 
 func main() {
 	ctx := context.Background()
@@ -93,16 +35,30 @@ func main() {
 		return
 	}
 
-	// Scripted run: the model first requests the echo tool, then answers.
-	invokeModel := &scriptedModel{responses: []messages.Message{
-		{
+	// Scripted runs: the model first requests the echo tool, then answers.
+	// FakeChatModel consumes its responses in order across the whole agent
+	// loop — tool-binding copies share the same cursor, mirroring Python's
+	// GenericFakeChatModel. ToolCalling must be enabled for the agent's
+	// BindTools to accept the tool list.
+	newModel := func(responses ...messages.Message) *language.FakeChatModel {
+		return language.NewFakeChatModel(
+			language.WithCapabilities(language.ChatModelCapabilities{
+				ToolCalling: true,
+				Streaming:   true,
+			}),
+			language.WithResponses(responses...),
+		)
+	}
+
+	invokeModel := newModel(
+		messages.Message{
 			Role: messages.RoleAI,
 			ToolCalls: []messages.ToolCall{
 				{ID: "call_1", Name: "echo", Args: map[string]any{"tool_input": "hello agent"}},
 			},
 		},
 		messages.AI("The tool replied: echo:hello agent"),
-	}}
+	)
 
 	agent, err := agents.CreateAgent(invokeModel, []coretools.Tool{echo},
 		agents.WithAgentSystemPrompt("You are a helpful offline demo agent."),
@@ -128,15 +84,15 @@ func main() {
 
 	// Streaming run: a fresh scripted model; StreamEvents surfaces node
 	// lifecycle, tool dispatch, model deltas, and the terminal event.
-	streamModel := &scriptedModel{responses: []messages.Message{
-		{
+	streamModel := newModel(
+		messages.Message{
 			Role: messages.RoleAI,
 			ToolCalls: []messages.ToolCall{
 				{ID: "call_2", Name: "echo", Args: map[string]any{"tool_input": "streamed"}},
 			},
 		},
 		messages.AI("Streamed tool reply: echo:streamed"),
-	}}
+	)
 	streamAgent, err := agents.CreateAgent(streamModel, []coretools.Tool{echo})
 	if err != nil {
 		fmt.Println("create stream agent:", err)

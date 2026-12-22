@@ -1,6 +1,6 @@
 # Agents — `CreateAgent`
 
-**Languages:** English | [简体中文](zh-CN/agents.zh-CN.md)
+**Languages:** English | [简体中文](agents.zh-CN.md)
 
 `agents.CreateAgent` is the Go equivalent of Python's
 `langchain.agents.create_agent`. It builds a model↔tools loop on top of the
@@ -49,8 +49,8 @@ agent, _ := agents.CreateAgent(model, tools,
 
 ## Tools
 
-Define tools with `core/tools`. The simplest is `NewSimple` for a typed
-function:
+Define tools with `core/tools` (imported as `coretools`). The simplest is
+`NewSimple` for a typed function:
 
 ```go
 echo, _ := coretools.NewSimple("echo", "echo its input",
@@ -59,16 +59,35 @@ echo, _ := coretools.NewSimple("echo", "echo its input",
 	})
 ```
 
+`NewSimple` tools expose their single string argument to the model under the
+fixed name `tool_input` (matching Python's classic `Tool`), regardless of the
+Go parameter name.
+
 `FromFunc` reflects any Go function into a tool — the `@tool` equivalent. The
 function's arguments struct defines the JSON schema:
 
 ```go
-search, _ := coretools.FromFunc("search", "search the web",
-	func(args struct {
+search, err := coretools.FromFunc("search", "search the web",
+	func(ctx context.Context, args struct {
 		Query string `json:"query"`
-	}) (string, error) {
-		return runSearch(args.Query), nil
+	}) (coretools.Result, error) {
+		return coretools.Result{Content: runSearch(ctx, args.Query)}, nil
 	})
+```
+
+The function must take `context.Context` first, then one arguments struct
+(or map), and return `(coretools.Result, error)` or `(any, error)` — the
+full contract, including required-field and reflection rules, is documented
+on `FromFunc`'s godoc.
+
+Field-level descriptions — the counterpart of Python's
+`Field(description=...)` on an `args_schema` model — use a `desc` struct tag:
+
+```go
+func(ctx context.Context, args struct {
+	City string `json:"city" desc:"The city to look up, e.g. Paris"`
+	Unit string `json:"unit,omitempty" desc:"celsius or fahrenheit"`
+}) (coretools.Result, error)
 ```
 
 Pass them to `CreateAgent`; the model decides when to call them:
@@ -101,7 +120,7 @@ agent, _ := agents.CreateAgent(model, tools,
 )
 ```
 
-Seventeen middleware modules ship in-tree:
+Sixteen middleware modules ship in-tree:
 
 | Middleware | Purpose |
 |------------|---------|
@@ -117,7 +136,6 @@ Seventeen middleware modules ship in-tree:
 | `NewFilesystemFileSearchMiddleware` | Ripgrep-backed file search tool |
 | `NewProviderToolSearchMiddleware` | Provider-side tool search |
 | `NewToolSearchMiddleware` | Client-side tool search (bind / dispatch / native / search-only modes, #42055-#42248) with `NewBM25ToolRetriever` / `NewEmbeddingToolRetriever` |
-| `NewOpenAIPromptCachingMiddleware` | Inject a `prompt_cache_key` on OpenAI/Gateway endpoints (#42415) |
 | `NewShellToolMiddleware` | Persistent shell session tool |
 | `NewTodoListMiddleware` | Task-tracking tool |
 | `NewLLMToolEmulator` | Emulate tool calls via the LLM |
@@ -208,6 +226,19 @@ langgraph interrupt: the run stops with the pending call(s) surfaced as
 Two preconditions make the pause resumable at all: a checkpointer
 (`WithAgentCheckpointer`) and a per-run `graphpkg.Options.ThreadID`. Without
 them the interrupt still fires but there is no thread to resume from.
+(`graphpkg` throughout this guide is
+`import graphpkg "github.com/projanvil/langchain-golang/langgraph/graph"`.)
+
+The full import set for this section:
+
+```go
+import (
+	"github.com/projanvil/langchain-golang/langchain/agents"
+	"github.com/projanvil/langchain-golang/langchain/agents/middleware"
+	graphpkg "github.com/projanvil/langchain-golang/langgraph/graph"
+	checkpoint "github.com/projanvil/langchain-golang/langgraph/checkpoint"
+)
+```
 
 ```go
 agent, _ := agents.CreateAgent(model, tools,

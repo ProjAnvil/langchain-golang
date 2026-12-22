@@ -1,6 +1,6 @@
 # 图运行时（`langgraph/`）—— Stream 模式、serde、SQLite/Postgres checkpoint、retry/cache 策略、ToolNode、join 边、函数式 API
 
-**Languages:** [English](../langgraph.md) | 简体中文
+**Languages:** [English](langgraph.md) | 简体中文
 
 公开的顶层 `langgraph/` 包承载了移植版图运行时：
 `langgraph/graph`（StateGraph 构建器 + Pregel 执行器）、
@@ -12,6 +12,78 @@ API、checkpoint 序列化、SQLite 与 Postgres checkpoint saver、节点级
 retry/cache 策略、`prebuilt.ToolNode`、多父节点 join 边（`AddJoinEdge`）、
 interrupt 与 resume（含子图中断）及 durability 模式、函数式 API
 （`NewEntrypoint` / `NewTask`），以及 M5 saver 接口的 breaking 变更。
+
+## 最小 StateGraph
+
+在进入下述高级面之前，先看一个带状态、reducer 与条件边的最小图 ——
+完整的 model → tools → model 循环：
+
+```go check
+import (
+	"context"
+
+	"github.com/projanvil/langchain-golang/core/language"
+	"github.com/projanvil/langchain-golang/core/messages"
+	coretools "github.com/projanvil/langchain-golang/core/tools"
+	"github.com/projanvil/langchain-golang/langgraph/channels"
+	graphpkg "github.com/projanvil/langchain-golang/langgraph/graph"
+	"github.com/projanvil/langchain-golang/langgraph/prebuilt"
+	"github.com/projanvil/langchain-golang/langgraph/runtime"
+	lctools "github.com/projanvil/langchain-golang/langchain/tools"
+)
+
+ctx := context.Background()
+model := language.NewFakeChatModel(
+	language.WithCapabilities(language.ChatModelCapabilities{ToolCalling: true}),
+	language.WithResponses(messages.AI("hello from the loop")),
+)
+echo, err := coretools.NewSimple("echo", "echoes its input back",
+	func(_ context.Context, input string) (coretools.Result, error) {
+		return coretools.Result{Content: "echo:" + input}, nil
+	})
+if err != nil {
+	panic(err)
+}
+
+g := graphpkg.NewStateGraph()
+g.AddReducer("messages", channels.MessagesReducer) // add_messages equivalent
+
+g.AddNode("agent", func(rt runtime.Runtime, state map[string]any) (any, error) {
+	msgs, _ := state["messages"].([]messages.Message)
+	reply, err := model.Invoke(rt, msgs)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"messages": []messages.Message{reply}}, nil
+})
+
+toolsNode, err := lctools.NewToolNode([]lctools.Tool{echo})
+if err != nil {
+	panic(err)
+}
+prebuilt.AddToolNode(g, "tools", toolsNode)
+
+g.SetEntryPoint("agent")
+g.AddConditionalEdges("agent", prebuilt.ToolsCondition())
+g.AddEdge("tools", "agent")
+
+cg, err := g.Compile()
+if err != nil {
+	panic(err)
+}
+result, err := cg.Invoke(ctx, map[string]any{
+	"messages": []messages.Message{messages.Human("hello")},
+})
+```
+
+节点函数接收 `runtime.Runtime`（它满足 `context.Context`）与
+`map[string]any` 状态，返回一个部分状态更新，其各键经过注册的
+reducer 合并 —— 该 map 形态是 Python parity 面；`langgraph/graph/typed`
+是其上的类型化门面。上面用到的两个便利件：`prebuilt.ToolsCondition()`
+是现成的路由器，模型最后一条消息带 tool calls 时送往 `tools`，否则
+送往 `END`；`channels.MessagesReducer` 拼接消息列表（Python
+`add_messages` 的精确等价物）。可运行的变体见 `examples/langgraph/`
+（如 `state-model/`）。
 
 ## Stream API（`CompiledGraph.Stream`）
 
@@ -191,6 +263,7 @@ import (
 	"github.com/projanvil/langchain-golang/langgraph/channels"
 	"github.com/projanvil/langchain-golang/langgraph/graph"
 	"github.com/projanvil/langchain-golang/langgraph/prebuilt"
+	"github.com/projanvil/langchain-golang/langgraph/runtime"
 	"github.com/projanvil/langchain-golang/langgraph/types"
 )
 
@@ -199,7 +272,7 @@ g.AddReducer("messages", channels.MessagesReducer) // required, see below
 g.AddNode("model", modelNode)                      // appends an AI message
 g.AddNode("tools", prebuilt.ToolNode(toolNode))    // toolNode: *tools.ToolNode
 g.AddEdge(types.START, "model")
-g.AddConditionalEdges("model", func(_ context.Context, state map[string]any) ([]any, error) {
+g.AddConditionalEdges("model", func(_ runtime.Runtime, state map[string]any) ([]any, error) {
 	msgs, _ := state["messages"].([]messages.Message)
 	if len(tools.PendingToolCalls(msgs)) > 0 {
 		return graph.To("tools"), nil
@@ -708,9 +781,10 @@ Python 的 `langgraph.prebuilt.create_react_agent` 以
 langgraph v1.0 起已在上游被 `langchain.agents.create_agent` 取代，因此这里
 是对 `langchain/agents.CreateAgent` 的轻量委托：每个选项都是按原义应用的
 `agents.AgentOption`，返回的也是同一个包裹编译图（`agent.Graph`）的
-`*agents.Agent`。新代码请直接使用 [`agents.CreateAgent`](../agents.md)；只在
+`*agents.Agent`。新代码请直接使用 [`agents.CreateAgent`](agents.md)；只在
 需要 `CreateAgent` 未暴露的图级控制时，才用 `prebuilt.ToolNode` 手工搭建
 循环。
+
 
 ## 类型化 StateGraph（`graph.TypedNode` / `graph.CompileTyped`）
 

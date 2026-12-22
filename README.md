@@ -119,7 +119,7 @@ go get github.com/projanvil/langchain-golang/langgraph/checkpoint/redis
 
 ## Quick Start
 
-```go
+```go check
 package main
 
 import (
@@ -147,14 +147,15 @@ func main() {
 
 	// Invoke:
 	reply, _ := agent.Invoke(context.Background(), []messages.Message{
-		messages.User("What's the weather?"),
+		messages.Human("What's the weather?"),
 	})
 	fmt.Println(reply[len(reply)-1].Content)
 
 	// Stream:
 	stream, _ := agent.StreamEvents(context.Background(), []messages.Message{
-		messages.User("Tell me a story."),
+		messages.Human("Tell me a story."),
 	})
+	defer stream.Close()
 	for {
 		ev, ok, _ := stream.Next(context.Background())
 		if !ok {
@@ -169,35 +170,82 @@ func main() {
 
 ### With Tools
 
-```go
-getWeather := coretools.FromFunc("get_weather",
-	"Get the weather for a city",
-	func(ctx context.Context, city string) (string, error) {
-		return "Sunny, 25°C", nil
-	})
+```go check
+import (
+	"context"
 
-agent, _ := agents.CreateAgent(model, []language.Tool{getWeather},
+	"github.com/projanvil/langchain-golang/core/language"
+	"github.com/projanvil/langchain-golang/core/messages"
+	coretools "github.com/projanvil/langchain-golang/core/tools"
+	"github.com/projanvil/langchain-golang/langchain/agents"
+)
+
+type getWeatherArgs struct {
+	City string `json:"city"`
+}
+
+getWeather, err := coretools.FromFunc("get_weather",
+	"Get the weather for a city",
+	func(ctx context.Context, args getWeatherArgs) (coretools.Result, error) {
+		return coretools.Result{Content: "Sunny, 25°C"}, nil
+	})
+if err != nil {
+	panic(err)
+}
+
+// Continuing from the Quick Start: a FakeChatModel must declare the
+// ToolCalling capability before an agent can bind tools to it (real partner
+// models declare their own capabilities).
+toolModel := language.NewFakeChatModel(
+	language.WithCapabilities(language.ChatModelCapabilities{
+		ToolCalling: true, Streaming: true,
+	}),
+	language.WithResponses(messages.AI("Sunny in Paris.")),
+)
+
+agent, err := agents.CreateAgent(toolModel, []coretools.Tool{getWeather},
 	agents.WithAgentSystemPrompt("Use tools to answer questions."))
 ```
 
 ### With Checkpointing + Interrupts
 
-```go
+```go check
+import (
+	"context"
+
+	"github.com/projanvil/langchain-golang/core/language"
+	"github.com/projanvil/langchain-golang/core/messages"
+	coretools "github.com/projanvil/langchain-golang/core/tools"
+	"github.com/projanvil/langchain-golang/langchain/agents"
+	checkpoint "github.com/projanvil/langchain-golang/langgraph/checkpoint"
+	graphpkg "github.com/projanvil/langchain-golang/langgraph/graph"
+)
+
+ctx := context.Background()
+model := language.NewFakeChatModel(language.WithResponses(messages.AI("ok")))
+tools := []coretools.Tool{}
+msgs := []messages.Message{messages.Human("hi")}
+
 saver := checkpoint.NewMemorySaver()
 agent, _ := agents.CreateAgent(model, tools,
 	agents.WithAgentCheckpointer(saver),
 	agents.WithAgentInterruptBefore("tools"))
 
-// First invoke pauses before tools:
-result, _ := agent.Invoke(ctx, msgs, agents.Options{ThreadID: "t1"})
-// result.Interrupts is non-empty
+// First invoke pauses before tools — a pause is not an error: it returns
+// the committed state plus the pending interrupts.
+values, interrupts, _ := agent.InvokeWithStateOptions(ctx, msgs,
+	graphpkg.Options{ThreadID: "t1"})
+// len(interrupts) > 0
 
-// Resume:
-result, _ = agent.Invoke(ctx, nil, agents.Options{ThreadID: "t1"})
+// Resume (nil input continues from the thread's latest checkpoint):
+values, _, _ = agent.Resume(ctx, graphpkg.Options{ThreadID: "t1"})
 
 // Inspect state at any time:
-state, _ := agent.Graph.GetState(ctx, graph.Options{ThreadID: "t1"})
+snapshot, _ := agent.Graph.GetState(ctx, checkpoint.Config{ThreadID: "t1"})
 ```
+
+For in-tool human review (approve/edit/reject), see the HITL section of
+[docs/usage/agents.md](docs/usage/agents.md).
 
 ---
 
