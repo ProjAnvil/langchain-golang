@@ -273,3 +273,35 @@ func TestReducerChannelRoundTrip(t *testing.T) {
 		t.Fatalf("second turn log = %v (%T), want %v", res2.Values["log"], res2.Values["log"], want)
 	}
 }
+
+// TestLegacyTasksKeyRenamedOnLoad: checkpoints persisted before v0.19.2
+// spell ReservedTasks as __tasks__ (LegacyTasksKey); loading renames the
+// channel so pending Sends keep resuming after the rename to Python's
+// __pregel_tasks literal.
+func TestLegacyTasksKeyRenamedOnLoad(t *testing.T) {
+	ctx := t.Context()
+	s, err := sqlite.New(dbPath(t), serde.NewJSONSerializer())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { s.Close() })
+
+	cp := sampleCheckpoint("cp-legacy")
+	cp.ChannelValues[checkpoint.LegacyTasksKey] = types.Send{Node: "next", Arg: map[string]any{"x": 1}}
+	cfg, err := s.Put(ctx, checkpoint.Config{ThreadID: "t-legacy"}, cp, checkpoint.Metadata{Source: "loop", Step: 1}, nil)
+	if err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+
+	loaded, err := s.GetTuple(ctx, cfg)
+	if err != nil {
+		t.Fatalf("GetTuple: %v", err)
+	}
+	if _, stillThere := loaded.Checkpoint.ChannelValues[checkpoint.LegacyTasksKey]; stillThere {
+		t.Fatal("legacy __tasks__ key survived the load")
+	}
+	send, ok := loaded.Checkpoint.ChannelValues[checkpoint.ReservedTasks].(types.Send)
+	if !ok || send.Node != "next" {
+		t.Fatalf("renamed channel value = %#v, want the persisted Send", loaded.Checkpoint.ChannelValues[checkpoint.ReservedTasks])
+	}
+}

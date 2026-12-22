@@ -230,6 +230,15 @@ func (g *StateGraph) AddNodeWithPolicies(name string, fn NodeFunc, policies Node
 		g.setErr(fmt.Errorf("graph: invalid node name %q", name))
 		return g
 	}
+	// Reserved characters: subgraph namespaces join with "/" and task ids
+	// append ":<task>" to the node name (subgraph.go nsTaskSep), so a node
+	// name carrying either would silently corrupt checkpoint_ns and
+	// interrupt NS parsing. Python rejects its own separators the same way
+	// (state.py:809-813 forbids NS_SEP "|" and NS_END ":").
+	if strings.ContainsAny(name, "/:") {
+		g.setErr(fmt.Errorf("graph: node name %q contains a reserved character ('/' or ':'); these build subgraph namespaces and task ids and cannot appear in node names", name))
+		return g
+	}
 	if fn == nil {
 		g.setErr(fmt.Errorf("graph: node %q function must not be nil", name))
 		return g
