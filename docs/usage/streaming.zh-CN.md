@@ -69,10 +69,14 @@ content-block 协议事件（例如 reasoning 增量），读 `ev.Delta`。
 - 流关闭前，恰好一个终止 `StreamEnd` 作为最后一个事件。
 - 当运行在流式中途因 HITL interrupt 暂停时，终止 `StreamEnd` 携带形如
   `agents: run interrupted (N pending interrupt(s)); use Agent.Graph directly ...`
-  的错误，随后流干净关闭。这是 `InvokeWithStateOptions` 返回 interrupts 的
-  流式对应物：通过 `middleware.HITLRequestFromInterrupt` 从图状态消费
-  interrupts，再在同一 `ThreadID` 上 `Agent.Resume` —— 不要把 StreamEnd
-  错误当成模型故障。
+  的错误，随后流干净关闭 —— 不要把它当成模型故障。要消费并恢复该
+  interrupt，运行必须携带 `ThreadID`，而 `Agent.StreamEvents` 不接受
+  per-run options：流式跑带 checkpointer 或 HITL 的 agent 时改用底层图 ——
+  `Agent.Graph.InvokeStream(ctx, msgs, graphpkg.Options{ThreadID: ...}, sink)`
+  接受完整 `Options`，之后
+  `Agent.Resume(ctx, graphpkg.Options{ThreadID, Resume: middleware.HITLResponse{...}})`
+  继续该线程。待审批调用从返回的状态经 `middleware.HITLRequestFromInterrupt`
+  解析。
 
 当图扇出（同一超步内多个任务活跃）时，它们的事件在流上交错 —— 通过
 `Node` 字段区分。

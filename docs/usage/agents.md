@@ -7,6 +7,23 @@
 public `langgraph/` graph runtime, with composable middleware hooks around each
 model call and each tool call.
 
+## Coming from Python
+
+The concepts map one-to-one; this table is the dictionary:
+
+| Python | Go |
+|---|---|
+| `create_agent(model, tools, system_prompt=...)` | `agents.CreateAgent(model, []coretools.Tool{...}, agents.WithAgentSystemPrompt(...))` |
+| `@tool` / `args_schema=BaseModel` | `coretools.FromFunc` over an args struct (`Field(description=...)` → a `desc` struct tag) |
+| `HumanMessage` / `AIMessage` / `ToolMessage` | `messages.Human` / `messages.AI` / `messages.Tool` (one `Message` struct, constructors by role) |
+| `message.text` | `messages.Text(msg)` |
+| `agent.invoke(input, config)` | `agent.Invoke(ctx, msgs)`; config-dependent variants are `InvokeWithStateOptions(ctx, msgs, graphpkg.Options)` |
+| `interrupt_on={...}` | `map[string]middleware.InterruptConfig` into `NewInterruptHumanInTheLoopMiddleware` |
+| `Command(resume=HumanResponse(...))` | `agent.Resume(ctx, graphpkg.Options{ThreadID, Resume: middleware.HITLResponse{...}})` |
+| `InMemorySaver()` + `{"configurable": {"thread_id": ...}}` | `checkpoint.NewMemorySaver()` + `graphpkg.Options{ThreadID: ...}` |
+| `AgentMiddleware` subclass overriding `wrap_model_call` | a struct implementing `agents.WrapModelCallHook` (see *Writing your own middleware* below) |
+| `astream_events` / `stream_mode="messages"` | `agent.StreamEvents` (see [streaming.md](streaming.md)) |
+
 ## Signature
 
 ```go
@@ -104,6 +121,27 @@ and their `Goto` destinations concatenate onto the routing; a `Command.Resume`
 or a non-empty `Command.Graph` fails the run. This is how
 `TodoListMiddleware`'s `write_todos` tool lands its todos in graph state.
 
+### Where tools live across the three packages
+
+Tool plumbing spans three packages with distinct roles; picking the right
+entry point depends on what you are building:
+
+- `core/tools` — **definitions**: the `Tool` interface, `FromFunc` /
+  `NewSimple` constructors, argument schemas. Everything starts here.
+- `langchain/tools` — **execution**: `NewToolNode` builds a node that finds
+  the pending tool calls on the last AI message and invokes them
+  (concurrently, with the tool-error policy). `PendingToolCalls` is the
+  routing helper for hand-written routers.
+- `langgraph/prebuilt` — **graph adapters**: `prebuilt.ToolNode(node)`
+  wraps a `langchain/tools.ToolNode` as a `NodeFunc`, `prebuilt.
+  AddToolNode` registers it, and `prebuilt.ToolsCondition()` routes on
+  tool-call presence.
+
+`agents.CreateAgent` composes all three internally; you only touch
+`langchain/tools` + `langgraph/prebuilt` when assembling the model↔tools
+loop by hand (see the minimal StateGraph example in
+[langgraph.md](langgraph.md)).
+
 ## Middleware
 
 Middleware wrap the model call and each tool call. Compose them with
@@ -164,6 +202,67 @@ state keys with the agent — no manual append to the tool list and no mirrored
 `WithAgentStateFields` entry. Two middleware sharing a name (an explicit
 `Name()` via `MiddlewareNamer`, or the same Go type) are rejected at build
 time, mirroring Python's duplicate-middleware check.
+
+### Writing your own middleware
+
+A custom middleware is a struct implementing one or more hook interfaces —
+the counterpart of subclassing Python's `AgentMiddleware` and overriding
+`wrap_model_call`. The most common one is `agents.WrapModelCallHook`:
+
+```go check
+import (
+	"context"
+	"fmt"
+	"sync"
+
+	"github.com/projanvil/langchain-golang/langchain/agents"
+	"github.com/projanvil/langchain-golang/langchain/agents/middleware"
+)
+
+// modelCallRecorder logs one line per model call.
+type modelCallRecorder struct {
+	mu     sync.Mutex
+	calls  int
+}
+
+func (r *modelCallRecorder) WrapModelCall(
+	ctx context.Context,
+	request middleware.ModelRequest,
+	handler middleware.ModelHandler,
+) (middleware.ModelResponse, error) {
+	r.mu.Lock()
+	r.calls++
+	n := r.calls
+	r.mu.Unlock()
+	fmt.Printf("model call #%d: %d messages\n", n, len(request.Messages))
+	// Always pass the context and the request through to the rest of the
+	// onion — omitting the ctx argument is the classic first compile error.
+	return handler(ctx, request)
+}
+
+// anywhere in setup:
+//   agent, _ := agents.CreateAgent(model, tools,
+//   	agents.WithAgentMiddleware(&modelCallRecorder{}))
+var _ agents.WrapModelCallHook = (*modelCallRecorder)(nil)
+var _ = agents.CreateAgent
+```
+
+Notes:
+
+- `WithAgentMiddleware` accepts `...any` and discovers hooks via interface
+  satisfaction, so the struct needs no base type — implement only the
+  hooks you want (`BeforeAgentHook`, `WrapModelCallHook`,
+  `WrapToolCallHook`, `AfterModelHook`, ...; the full set is listed in the
+  `langchain/agents` package documentation).
+- `middleware.ModelHandler` is `func(context.Context, ModelRequest)
+  (ModelResponse, error)`: `request` is mutable pre-call state (system
+  prompt, tools, the bound model); the `ModelResponse` you return feeds the
+  rest of the pipeline, so a guard middleware can rewrite, log, or swap the
+  model here.
+- For one-off adapters without a struct, `agents.FuncWrapModelCall(fn)`
+  wraps a plain function.
+- Hook methods may be called concurrently across runs; guard struct state
+  (as above) when your middleware accumulates anything.
 
 A `wrap_model_call` hook may return `middleware.ExtendedModelResponse`
 (implement `WrapModelCallResultHook`): the embedded `Command`'s `Update` is

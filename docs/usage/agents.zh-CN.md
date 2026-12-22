@@ -6,6 +6,23 @@
 它在公开的 `langgraph/` 图运行时之上构建模型↔工具循环，并在每次模型调用
 与每次工具调用外围挂上可组合的 middleware 钩子。
 
+## 从 Python 迁移
+
+概念一一对应，这张表就是词典：
+
+| Python | Go |
+|---|---|
+| `create_agent(model, tools, system_prompt=...)` | `agents.CreateAgent(model, []coretools.Tool{...}, agents.WithAgentSystemPrompt(...))` |
+| `@tool` / `args_schema=BaseModel` | `coretools.FromFunc` + 参数 struct（`Field(description=...)` → `desc` struct tag） |
+| `HumanMessage` / `AIMessage` / `ToolMessage` | `messages.Human` / `messages.AI` / `messages.Tool`（单一 `Message` struct，按角色构造） |
+| `message.text` | `messages.Text(msg)` |
+| `agent.invoke(input, config)` | `agent.Invoke(ctx, msgs)`；带 config 的变体是 `InvokeWithStateOptions(ctx, msgs, graphpkg.Options)` |
+| `interrupt_on={...}` | `map[string]middleware.InterruptConfig` 传入 `NewInterruptHumanInTheLoopMiddleware` |
+| `Command(resume=HumanResponse(...))` | `agent.Resume(ctx, graphpkg.Options{ThreadID, Resume: middleware.HITLResponse{...}})` |
+| `InMemorySaver()` + `{"configurable": {"thread_id": ...}}` | `checkpoint.NewMemorySaver()` + `graphpkg.Options{ThreadID: ...}` |
+| `AgentMiddleware` 子类覆写 `wrap_model_call` | 实现 `agents.WrapModelCallHook` 的 struct（见下文"编写自定义 middleware"） |
+| `astream_events` / `stream_mode="messages"` | `agent.StreamEvents`（见 [streaming 指南](streaming.zh-CN.md)） |
+
 ## 签名
 
 ```go
@@ -99,6 +116,16 @@ agent, _ := agents.CreateAgent(model, []coretools.Tool{echo, search})
 `Command.Graph` 会使运行失败。`TodoListMiddleware` 的 `write_todos` 工具
 正是借此把 todos 落进图状态。
 
+### 工具在三个包中的分工
+
+工具管线横跨三个包，角色各异；选对入口取决于你在构建什么：
+
+- `core/tools` —— **定义**：`Tool` 接口、`FromFunc` / `NewSimple` 构造器、参数 schema。一切从这里开始。
+- `langchain/tools` —— **执行**：`NewToolNode` 构建一个节点，找出最后一条 AI 消息上待处理的 tool calls 并发执行（含工具错误策略）；`PendingToolCalls` 是手写路由器的辅助函数。
+- `langgraph/prebuilt` —— **图适配**：`prebuilt.ToolNode(node)` 把 `langchain/tools.ToolNode` 包成 `NodeFunc`，`prebuilt.AddToolNode` 负责注册，`prebuilt.ToolsCondition()` 按 tool-call 有无路由。
+
+`agents.CreateAgent` 内部组合了三者；只有手搭 model↔tools 循环时才需要直接用 `langchain/tools` + `langgraph/prebuilt`（见 [langgraph 指南](langgraph.zh-CN.md)的最小 StateGraph 例子）。
+
 ## Middleware
 
 Middleware 包装模型调用与每次工具调用。用 `WithAgentMiddleware` 组合：
@@ -156,6 +183,64 @@ Middleware 贡献的工具与状态字段会被自动收集：实现了
 `WithAgentStateFields` 里重复声明。两个同名 middleware（经
 `MiddlewareNamer` 显式给出 `Name()`，或同为某个 Go 类型）会在构建期被
 拒绝，对齐 Python 的重名 middleware 检查。
+
+### 编写自定义 middleware
+
+自定义 middleware 是一个实现了若干 hook 接口的 struct —— 对应 Python 里
+继承 `AgentMiddleware` 并覆写 `wrap_model_call`。最常用的是
+`agents.WrapModelCallHook`：
+
+```go check
+import (
+	"context"
+	"fmt"
+	"sync"
+
+	"github.com/projanvil/langchain-golang/langchain/agents"
+	"github.com/projanvil/langchain-golang/langchain/agents/middleware"
+)
+
+// modelCallRecorder logs one line per model call.
+type modelCallRecorder struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (r *modelCallRecorder) WrapModelCall(
+	ctx context.Context,
+	request middleware.ModelRequest,
+	handler middleware.ModelHandler,
+) (middleware.ModelResponse, error) {
+	r.mu.Lock()
+	r.calls++
+	n := r.calls
+	r.mu.Unlock()
+	fmt.Printf("model call #%d: %d messages\n", n, len(request.Messages))
+	// Always pass the context and the request through to the rest of the
+	// onion — omitting the ctx argument is the classic first compile error.
+	return handler(ctx, request)
+}
+
+// anywhere in setup:
+//   agent, _ := agents.CreateAgent(model, tools,
+//   	agents.WithAgentMiddleware(&modelCallRecorder{}))
+var _ agents.WrapModelCallHook = (*modelCallRecorder)(nil)
+var _ = agents.CreateAgent
+```
+
+要点：
+
+- `WithAgentMiddleware` 收 `...any` 并按接口满足情况发现 hook，因此 struct
+  不需要基类型 —— 只实现你想要的 hook（`BeforeAgentHook`、
+  `WrapModelCallHook`、`WrapToolCallHook`、`AfterModelHook`、……；完整清单见
+  `langchain/agents` 包文档）。
+- `middleware.ModelHandler` 是 `func(context.Context, ModelRequest)
+  (ModelResponse, error)`：`request` 是调用前的可变状态（system prompt、
+  工具、绑定的模型）；你返回的 `ModelResponse` 喂给管线后续，所以守卫型
+  middleware 可以在这里改写、记录或换模型。
+- 不想定义 struct 时，`agents.FuncWrapModelCall(fn)` 包一个普通函数即可。
+- hook 方法可能跨运行并发调用；middleware 有累积状态时要自己加锁（如上）。
+
 
 `wrap_model_call` 钩子可以返回 `middleware.ExtendedModelResponse`（实现
 `WrapModelCallResultHook`）：其中内嵌 `Command` 的 `Update` 会被叠加应用到
