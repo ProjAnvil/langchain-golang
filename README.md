@@ -102,7 +102,20 @@ go get github.com/projanvil/langchain-golang
 
 Requires **Go 1.26+** (v0.6.1 and earlier: Go 1.23+).
 
-For checkpoint backends:
+The module path above is the root module — it contains everything except the
+checkpoint backends listed below, so `go get` once and import what you need:
+
+| You are building... | Import these packages |
+|---|---|
+| An agent | `langchain/agents` + `core/messages` + a model from `core/language` or a `partners/*` provider |
+| A graph by hand | `langgraph/graph` (+ `langgraph/types`, `langgraph/channels`) |
+| Tools | `core/tools` (definitions; `FromFunc`/`NewSimple`) |
+| Middleware (HITL, retry, PII...) | `langchain/agents/middleware` |
+| An embedding or vector store | `core/embeddings`, `core/vectorstores` + the matching `partners/*` |
+| A partner model (OpenAI, Anthropic, Gemini, Ollama...) | `partners/<name>` — each re-exports shared `modelconfig` options |
+
+For checkpoint backends (separate nested modules — `go get` each one you
+use, then import normally):
 
 ```bash
 # SQLite (pure Go, no CGO)

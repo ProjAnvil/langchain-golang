@@ -69,12 +69,18 @@ the raw content-block protocol event (e.g. reasoning deltas), read `ev.Delta`.
 - Exactly one terminal `StreamEnd` as the last event before the stream closes.
 - When the run pauses on a HITL interrupt mid-stream, the terminal
   `StreamEnd` carries an error of the form
-  `agents: run interrupted (N pending interrupt(s)); use Agent.Graph directly ...`
-  and the stream then closes cleanly. This is the streaming counterpart of
-  `InvokeWithStateOptions` returning interrupts alongside the state: consume
-  the interrupts via `middleware.HITLRequestFromInterrupt` on the graph's
-  state, then `Agent.Resume` on the same `ThreadID` — do not treat the
-  StreamEnd error as a model failure.
+  `agents: run interrupted (N pending interrupt(s)); resume with Agent.Resume on ThreadID ...`
+  and the stream then closes cleanly — do not treat it as a model failure.
+  `Agent.StreamEvents` takes no per-run options; a run that needs a
+  `ThreadID` (checkpointer, HITL) uses
+  `Agent.StreamEventsWithOptions(ctx, msgs, graphpkg.Options{ThreadID: ...})`
+  — the counterpart of Python's
+  `agent.astream(input, config={"configurable": {"thread_id": ...}})`.
+  Resolve the pending calls from the StreamEnd state via
+  `middleware.HITLRequestFromInterrupt`, then
+  `Agent.Resume(ctx, graphpkg.Options{ThreadID, Resume: middleware.HITLResponse{...}})`
+  continues the same thread (the streaming counterpart of `Command(resume=...)`).
+  Without a ThreadID the pause is terminal: the error names the fix.
 
 When the graph fans out (multiple tasks active in one superstep), their events
 interleave on the stream — disambiguate via the `Node` field.

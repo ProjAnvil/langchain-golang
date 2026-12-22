@@ -40,6 +40,7 @@ type block struct {
 
 func main() {
 	root := flag.String("root", ".", "repository root")
+	keep := flag.Bool("keep", false, "keep the scratch modules for debugging")
 	flag.Parse()
 
 	files := flag.Args()
@@ -63,7 +64,9 @@ func main() {
 	if err != nil {
 		fatal("tmp: %v", err)
 	}
-	defer func() { _ = os.RemoveAll(tmp) }()
+	if !*keep {
+		defer func() { _ = os.RemoveAll(tmp) }()
+	}
 
 	absRoot, err := filepath.Abs(*root)
 	if err != nil {
@@ -84,10 +87,10 @@ func main() {
 			fatal("write: %v", err)
 		}
 		if out, ok := run(dir, "go", "mod", "tidy"); !ok {
-			fail(b, "go mod tidy: "+out)
+			fail(b, dir, "go mod tidy: "+out)
 		}
 		if out, ok := run(dir, "go", "build", "./..."); !ok {
-			fail(b, "go build: "+out)
+			fail(b, dir, "go build: "+out)
 		}
 		pass++
 		fmt.Printf("OK   %s:%d\n", b.file, b.line)
@@ -239,8 +242,8 @@ func run(dir, name string, args ...string) (string, bool) {
 	return string(out), err == nil
 }
 
-func fail(b block, msg string) {
-	fmt.Printf("FAIL %s:%d\n     %s\n", b.file, b.line, strings.ReplaceAll(msg, "\n", "\n     "))
+func fail(b block, dir, msg string) {
+	fmt.Printf("FAIL %s:%d (scratch dir %s)\n     %s\n", b.file, b.line, dir, strings.ReplaceAll(msg, "\n", "\n     "))
 	os.Exit(1)
 }
 
@@ -262,6 +265,11 @@ func declaredNames(stmts []string) []string {
 			continue
 		}
 		s := strings.TrimSpace(l)
+		// Comment lines (including commented-out setup snippets) may contain
+		// ":=" but declare nothing.
+		if strings.HasPrefix(s, "//") {
+			continue
+		}
 		i := strings.Index(s, ":=")
 		if i < 0 {
 			continue
