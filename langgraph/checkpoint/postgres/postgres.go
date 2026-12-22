@@ -761,6 +761,11 @@ func (s *Saver) decodeCheckpoint(blob []byte) (checkpoint.Checkpoint, error) {
 		if err != nil {
 			return checkpoint.Checkpoint{}, fmt.Errorf("decode inline channel %q: %w", k, err)
 		}
+		// Pre-v0.19.2 checkpoints spell ReservedTasks as __tasks__;
+		// rename on load so pending Sends keep resuming.
+		if k == checkpoint.LegacyTasksKey {
+			k = checkpoint.ReservedTasks
+		}
 		proj.ChannelValues[k] = val
 	}
 	cp := checkpoint.Checkpoint{

@@ -95,8 +95,11 @@ const (
 	// ReservedInterrupt persists a raised interrupt; Value is types.Interrupt.
 	ReservedInterrupt = "__interrupt__"
 	// ReservedTasks persists a scheduled Send; Value is types.Send (plain
-	// node names are normalized to Send{Node: name}, per D4).
-	ReservedTasks = "__tasks__"
+	// node names are normalized to Send{Node: name}, per D4). The value is
+	// Python's TASKS literal (`__pregel_tasks`, _internal/_constants.py:32);
+	// checkpoints written before v0.19.2 used `__tasks__`, which the savers
+	// rename on load (legacyTasksKey below).
+	ReservedTasks = "__pregel_tasks"
 	// ReservedError persists a task error; Value is a string.
 	ReservedError = "__error__"
 	// ReservedReturn persists a functional-API task's return value (fn package),
@@ -121,6 +124,11 @@ const (
 	// has no counterpart write.
 	ReservedFnConsumed = "__fn_consumed__"
 )
+
+// LegacyTasksKey is the pre-v0.19.2 spelling of ReservedTasks. The durable
+// savers rename it on load so checkpoints written before the rename keep
+// resuming (see DIVERGENCES.md).
+const LegacyTasksKey = "__tasks__"
 
 // NullTaskID is the synthetic task ID for input writes persisted via PutWrites,
 // matching Python's NULL_TASK_ID (_internal/_constants.py:93). Used by the
