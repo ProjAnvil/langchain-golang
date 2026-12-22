@@ -1,6 +1,6 @@
 # 快速上手
 
-**Languages:** [English](getting-started.md) | 简体中文
+**Languages:** [English](../getting-started.md) | 简体中文
 
 本指南带你在几分钟内从 `go get` 走到一个可运行的 agent。内容对应 README
 的 Quick start 一节，但逐一讲解每个部分。
@@ -67,7 +67,7 @@ func main() {
 - `agent.Invoke(ctx, messages)` 把循环跑到底，返回最终的消息历史。
 - `WithAgentSystemPrompt` 与 `WithAgentName` 是函数式选项 —— 共有约 15
   个，覆盖 middleware、结构化输出、持久化、递归上限等等（见
-  [agents 指南](agents.md)）。
+  [agents 指南](../agents.md)）。
 
 ### 读取消息内容：`Content` 与 `ContentBlocks`
 
@@ -173,10 +173,10 @@ agent, _ := agents.CreateAgent(nil, nil,
 
 ## 接下来看什么
 
-- [组合 runnable（LCEL）](composition.md) —— 用 `Pipe` / `Pipe3-6` 串联
+- [组合 runnable（LCEL）](../composition.md) —— 用 `Pipe` / `Pipe3-6` 串联
   prompt、模型与 parser，即 Python `|` 的 Go 等价物。
-- [Agents —— `CreateAgent`](agents.md) —— 工具、middleware、结构化输出、
+- [Agents —— `CreateAgent`](../agents.md) —— 工具、middleware、结构化输出、
   interrupt 与 streaming。
-- [图运行时（langgraph/）](langgraph.md) —— checkpoint、stream 模式、
+- [图运行时（langgraph/）](../langgraph.md) —— checkpoint、stream 模式、
   saver、join 边、函数式 API。
-- [Streaming](streaming.md) —— 经 `StreamEvents` 的逐 token 模型增量。
+- [Streaming](../streaming.md) —— 经 `StreamEvents` 的逐 token 模型增量。

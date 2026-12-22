@@ -1,6 +1,6 @@
 # Agents — `CreateAgent`
 
-**Languages:** English | [简体中文](agents.zh-CN.md)
+**Languages:** English | [简体中文](zh-CN/agents.zh-CN.md)
 
 `agents.CreateAgent` is the Go equivalent of Python's
 `langchain.agents.create_agent`. It builds a model↔tools loop on top of the

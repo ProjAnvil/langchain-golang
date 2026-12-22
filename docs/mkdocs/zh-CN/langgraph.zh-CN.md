@@ -1,6 +1,6 @@
 # 图运行时（`langgraph/`）—— Stream 模式、serde、SQLite/Postgres checkpoint、retry/cache 策略、ToolNode、join 边、函数式 API
 
-**Languages:** [English](langgraph.md) | 简体中文
+**Languages:** [English](../langgraph.md) | 简体中文
 
 公开的顶层 `langgraph/` 包承载了移植版图运行时：
 `langgraph/graph`（StateGraph 构建器 + Pregel 执行器）、
@@ -781,7 +781,7 @@ Python 的 `langgraph.prebuilt.create_react_agent` 以
 langgraph v1.0 起已在上游被 `langchain.agents.create_agent` 取代，因此这里
 是对 `langchain/agents.CreateAgent` 的轻量委托：每个选项都是按原义应用的
 `agents.AgentOption`，返回的也是同一个包裹编译图（`agent.Graph`）的
-`*agents.Agent`。新代码请直接使用 [`agents.CreateAgent`](agents.md)；只在
+`*agents.Agent`。新代码请直接使用 [`agents.CreateAgent`](../agents.md)；只在
 需要 `CreateAgent` 未暴露的图级控制时，才用 `prebuilt.ToolNode` 手工搭建
 循环。
 

@@ -1,6 +1,6 @@
 # Streaming
 
-**Languages:** [English](streaming.md) | 简体中文
+**Languages:** [English](../streaming.md) | 简体中文
 
 `Agent.StreamEvents` 返回一个拉取式的 `StreamEvent` 流，让你实时观察运行
 过程：逐 token 的模型增量、工具分发生命周期与节点边界。它是 Python

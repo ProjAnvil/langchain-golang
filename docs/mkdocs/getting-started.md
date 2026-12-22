@@ -1,6 +1,6 @@
 # Getting started
 
-**Languages:** English | [简体中文](getting-started.zh-CN.md)
+**Languages:** English | [简体中文](zh-CN/getting-started.zh-CN.md)
 
 This guide takes you from `go get` to a running agent in a few minutes. It
 mirrors the README's Quick start section but explains each piece.

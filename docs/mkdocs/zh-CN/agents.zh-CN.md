@@ -1,6 +1,6 @@
 # Agents —— `CreateAgent`
 
-**Languages:** [English](agents.md) | 简体中文
+**Languages:** [English](../agents.md) | 简体中文
 
 `agents.CreateAgent` 是 Python `langchain.agents.create_agent` 的 Go 等价物。
 它在公开的 `langgraph/` 图运行时之上构建模型↔工具循环，并在每次模型调用
@@ -21,7 +21,7 @@
 | `Command(resume=HumanResponse(...))` | `agent.Resume(ctx, graphpkg.Options{ThreadID, Resume: middleware.HITLResponse{...}})` |
 | `InMemorySaver()` + `{"configurable": {"thread_id": ...}}` | `checkpoint.NewMemorySaver()` + `graphpkg.Options{ThreadID: ...}` |
 | `AgentMiddleware` 子类覆写 `wrap_model_call` | 实现 `agents.WrapModelCallHook` 的 struct（见下文"编写自定义 middleware"） |
-| `astream_events` / `stream_mode="messages"` | `agent.StreamEvents`（见 [streaming 指南](streaming.zh-CN.md)） |
+| `astream_events` / `stream_mode="messages"` | `agent.StreamEvents`（见 [streaming 指南](../streaming.zh-CN.md)） |
 
 ## 签名
 
@@ -124,7 +124,7 @@ agent, _ := agents.CreateAgent(model, []coretools.Tool{echo, search})
 - `langchain/tools` —— **执行**：`NewToolNode` 构建一个节点，找出最后一条 AI 消息上待处理的 tool calls 并发执行（含工具错误策略）；`PendingToolCalls` 是手写路由器的辅助函数。
 - `langgraph/prebuilt` —— **图适配**：`prebuilt.ToolNode(node)` 把 `langchain/tools.ToolNode` 包成 `NodeFunc`，`prebuilt.AddToolNode` 负责注册，`prebuilt.ToolsCondition()` 按 tool-call 有无路由。
 
-`agents.CreateAgent` 内部组合了三者；只有手搭 model↔tools 循环时才需要直接用 `langchain/tools` + `langgraph/prebuilt`（见 [langgraph 指南](langgraph.zh-CN.md)的最小 StateGraph 例子）。
+`agents.CreateAgent` 内部组合了三者；只有手搭 model↔tools 循环时才需要直接用 `langchain/tools` + `langgraph/prebuilt`（见 [langgraph 指南](../langgraph.zh-CN.md)的最小 StateGraph 例子）。
 
 ## Middleware
 
@@ -466,7 +466,7 @@ result, _ := agent.Graph.InvokeWithOptions(ctx,
 > `langchain/agents/create_agent_test.go`（`TestCreateAgent_InterruptBeforeNode`）。
 > 该接口先是取代了 M1 的 `Get` / `Put` / `Delete` 接口，后又被 M5 扩展 ——
 > 两次都是 spec 允许的 1.0 前 break；before/after 签名与迁移指引见
-> [图运行时指南](langgraph.md)的 *Breaking 变更*一节。
+> [图运行时指南](../langgraph.md)的 *Breaking 变更*一节。
 
 ### Checkpoint 历史与时间旅行
 
@@ -496,7 +496,7 @@ middleware/节点作者使用。
 > `langgraph/checkpoint/postgres` 提供 Postgres saver ——
 > `postgres.NewFromConnString(ctx, dsn, serde.NewJSONSerializer())` 外加一
 > 次显式的 `Setup(ctx)` 调用 —— 用法相同。详见
-> [图运行时指南](langgraph.md)。
+> [图运行时指南](../langgraph.md)。
 
 ## State 与 context schema
 
@@ -513,10 +513,10 @@ middleware/节点作者使用。
 ## Streaming
 
 需要实时输出时使用 `agent.StreamEvents` —— 见
-[streaming 指南](streaming.md)。更底层的图层面，编译好的图
+[streaming 指南](../streaming.md)。更底层的图层面，编译好的图
 （`Agent.Graph`）还暴露带 Python 对齐 stream 模式（`values` / `updates` /
 `debug` / `messages` / `custom`）的 `Stream` —— 见
-[图运行时指南](langgraph.md)。
+[图运行时指南](../langgraph.md)。
 
 ## 子 agent（agent 即工具）
 

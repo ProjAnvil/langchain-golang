@@ -1,6 +1,6 @@
 # Graph runtime (`langgraph/`) — stream modes, serde, SQLite/Postgres checkpoints, retry/cache policies, ToolNode, join edges, functional API
 
-**Languages:** English | [简体中文](langgraph.zh-CN.md)
+**Languages:** English | [简体中文](zh-CN/langgraph.zh-CN.md)
 
 The public top-level `langgraph/` packages hold the ported graph runtime:
 `langgraph/graph` (StateGraph builder + Pregel executor),
