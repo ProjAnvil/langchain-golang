@@ -279,7 +279,7 @@ func (m *FakeChatModel) Invoke(
 	if len(m.responses) > 0 {
 		n := len(m.responses)
 		m.mu.Unlock()
-		response := m.responses[m.cursor.next(n)]
+		response := stampReplyRunID(cfg, m.responses[m.cursor.next(n)])
 		if err := emitChatEvent(ctx, cfg, callbacks.EventChatModelEnd, nil, response, nil); err != nil {
 			return messages.Message{}, err
 		}
@@ -290,7 +290,7 @@ func (m *FakeChatModel) Invoke(
 	if len(input) > 0 {
 		content = fmt.Sprintf("fake response: %s", input[len(input)-1].Content)
 	}
-	response := messages.AI(content)
+	response := stampReplyRunID(cfg, messages.AI(content))
 	response.UsageMetadata = messages.UsageMetadata{
 		InputTokens:  len(input),
 		OutputTokens: 1,
@@ -550,6 +550,25 @@ func (m *FakeChatModel) acquireRateLimit(ctx context.Context) error {
 	}
 	_, err := limiter.Acquire(ctx, true)
 	return err
+}
+
+// stampReplyRunID fills a scripted reply's missing id with the per-run
+// stamp, mirroring Python's invoke path: _generate_with_cache stamps
+// lc_run--<run_manager.run_id> (a fresh uuid per run, the user-supplied
+// config run_id winning) onto replies whose id is missing or auto
+// (_needs_reply_id), keeping explicit provider/scripted ids. Distinct
+// per-call stamps keep cycling scripted responses from colliding in
+// add_messages-style reducers (#8).
+func stampReplyRunID(cfg runnables.Config, response messages.Message) messages.Message {
+	if response.ID != "" && !messages.IsAutoID(response.ID) {
+		return response
+	}
+	runID := cfg.RunID
+	if runID == "" {
+		runID = uuid.New().String()
+	}
+	response.ID = messages.RunIDPrefix + "-" + runID
+	return response
 }
 
 // resolveCallbacks returns the config's callback manager, falling back to a
