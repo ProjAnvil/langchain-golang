@@ -1726,12 +1726,13 @@ func TestFakeChatModelStreamPreservesExplicitReplyID(t *testing.T) {
 	}
 }
 
-// TestFakeChatModelInvokeLeavesScriptedIDUntouched: the invoke path never
-// stamps reply ids with the run id (v0.19.0 behavior callers rely on):
-// hand-written replies keep their empty id and messages.AI keeps its
-// constructor-minted auto id, so reducer merging never sees a shared
-// lc_run-- constant.
-func TestFakeChatModelInvokeLeavesScriptedIDUntouched(t *testing.T) {
+// TestFakeChatModelInvokeStampsUniqueRunID (#8, invoke half): the invoke
+// path stamps provider-less scripted replies with a distinct per-call
+// lc_run--<uuid>, mirroring Python's _generate_with_cache (which stamps
+// lc_run--<run_manager.run_id> on replies whose id is missing or auto).
+// Cycling scripted responses therefore never collide in add_messages-style
+// reducers, and scripted ids never leak a shared constant.
+func TestFakeChatModelInvokeStampsUniqueRunID(t *testing.T) {
 	model := NewFakeChatModel(WithResponses(
 		messages.Message{Role: messages.RoleAI, ToolCalls: []messages.ToolCall{
 			{ID: "1", Name: "read", Args: map[string]any{"p": "x"}},
@@ -1748,12 +1749,28 @@ func TestFakeChatModelInvokeLeavesScriptedIDUntouched(t *testing.T) {
 		if err != nil {
 			t.Fatalf("invoke %d: %v", i, err)
 		}
-		if strings.HasPrefix(reply.ID, messages.RunIDPrefix+"-") {
-			t.Fatalf("invoke %d reply id = %q, want no run-id stamp on the invoke path", i, reply.ID)
+		if !strings.HasPrefix(reply.ID, messages.RunIDPrefix+"-") || reply.ID == "lc_run--" {
+			t.Fatalf("invoke %d reply id = %q, want a stamped lc_run--<uuid>", i, reply.ID)
 		}
 		ids = append(ids, reply.ID)
 	}
 	if ids[0] == ids[1] {
 		t.Fatalf("both rounds share reply id %q — add_messages would collapse the turns", ids[0])
+	}
+}
+
+// TestFakeChatModelInvokePreservesExplicitReplyID: explicit scripted ids
+// survive the invoke stamp (provider_id or run_id ordering — only missing
+// and auto ids are stamped).
+func TestFakeChatModelInvokePreservesExplicitReplyID(t *testing.T) {
+	model := NewFakeChatModel(WithResponses(
+		messages.Message{Role: messages.RoleAI, ID: "custom-1", Content: "hi"},
+	))
+	reply, err := model.Invoke(t.Context(), []messages.Message{messages.Human("go")})
+	if err != nil {
+		t.Fatalf("invoke: %v", err)
+	}
+	if reply.ID != "custom-1" {
+		t.Fatalf("reply id = %q, want the scripted %q preserved", reply.ID, "custom-1")
 	}
 }
