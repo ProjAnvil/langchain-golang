@@ -133,7 +133,27 @@ type StreamEvent struct {
 // plumbed through runNode) and the producer goroutine then closes the channel;
 // an Interrupt or parent ctx cancellation likewise ends the stream cleanly.
 // Close is idempotent and safe to defer and to call from any goroutine.
+// StreamEvents streams agent events (model deltas, tool lifecycle, node
+// transitions) for one input, without per-run options. Runs that need a
+// ThreadID (checkpointer, HITL resume) must use StreamEventsWithOptions —
+// the counterpart of Python's astream_events(input, config), whose config
+// parameter carries configurable.thread_id.
 func (a *Agent) StreamEvents(ctx context.Context, msgs []messages.Message) (runnables.Stream[StreamEvent], error) {
+	return a.StreamEventsWithOptions(ctx, msgs, graph.Options{})
+}
+
+// StreamEventsWithOptions is StreamEvents with per-run options. Passing
+// graph.Options{ThreadID: ...} on an agent built with
+// WithAgentCheckpointer makes the streaming run checkpointed: a HITL
+// interrupt then pauses the stream with a terminal StreamEnd (carrying the
+// state) and the run resumes via Agent.Resume on the same ThreadID —
+// mirroring Python's `agent.astream(input, config)` + `Command(resume=...)`
+// pairing.
+func (a *Agent) StreamEventsWithOptions(
+	ctx context.Context,
+	msgs []messages.Message,
+	opts graph.Options,
+) (runnables.Stream[StreamEvent], error) {
 	if a == nil || a.Graph == nil {
 		return nil, fmt.Errorf("agents: StreamEvents requires a compiled graph")
 	}
@@ -157,7 +177,7 @@ func (a *Agent) StreamEvents(ctx context.Context, msgs []messages.Message) (runn
 	go func() {
 		defer close(events)
 		defer close(done)
-		result, err := a.Graph.InvokeStream(streamCtx, map[string]any{"messages": msgs}, graph.Options{}, sink)
+		result, err := a.Graph.InvokeStream(streamCtx, map[string]any{"messages": msgs}, opts, sink)
 		if streamCtx.Err() != nil {
 			// Context cancelled (caller called Close, or parent ctx expired).
 			return
@@ -168,9 +188,15 @@ func (a *Agent) StreamEvents(ctx context.Context, msgs []messages.Message) (runn
 		}
 		if len(result.Interrupts) > 0 {
 			// Mirror InvokeWithState's "interrupted is an error" contract so
-			// callers see the pause as a terminal failure (resume still goes
-			// through Agent.Graph.InvokeWithOptions directly).
-			interruptErr := fmt.Errorf("agents: run interrupted (%d pending interrupt(s)); use Agent.Graph directly with a checkpointer to resume", len(result.Interrupts))
+			// callers see the pause as a terminal failure. A ThreadID-bearing
+			// run is resumable via Agent.Resume directly; without one there is
+			// no checkpoint to resume from.
+			var interruptErr error
+			if opts.ThreadID != "" {
+				interruptErr = fmt.Errorf("agents: run interrupted (%d pending interrupt(s)); resume with Agent.Resume on ThreadID %q", len(result.Interrupts), opts.ThreadID)
+			} else {
+				interruptErr = fmt.Errorf("agents: run interrupted (%d pending interrupt(s)); use StreamEventsWithOptions with a ThreadID (and a checkpointer) to make the run resumable", len(result.Interrupts))
+			}
 			sink.send(StreamEvent{Type: StreamEnd, State: result.Values, Err: interruptErr})
 			return
 		}
