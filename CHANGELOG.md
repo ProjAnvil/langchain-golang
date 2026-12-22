@@ -4,6 +4,29 @@ All notable changes to this project. Format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [0.19.1] - 2026-12-22
+
+The developer-experience wave, driven by three rounds of external-developer
+evaluation (a Go veteran cold-starting, a Python langchain migrant porting an
+agent; both compiling and running real code against the docs alone): scores
+moved from 6.3/7.0 to 6.9/7.35, and the systematic root cause behind every
+broken doc snippet — no compile gate for doc code blocks — is closed.
+
+### Added
+
+- langchain/agents: `Agent.StreamEventsWithOptions(ctx, msgs, graph.Options)` — per-run options for the streaming events surface, the counterpart of Python's `astream(input, config)` whose config carries `configurable.thread_id`. `Agent.StreamEvents` becomes the zero-options shorthand. A ThreadID-bearing streaming run with a checkpointer now checkpoints: a HITL interrupt pauses the stream with a terminal StreamEnd whose error says `resume with Agent.Resume on ThreadID "..."`, and `Agent.Resume` continues that thread (the streaming counterpart of `Command(resume=...)`). Without a ThreadID the pause is terminal and the error names the fix. Previously the options were hardcoded empty, so no thread could reach a streaming run at the agent layer.
+- core/tools: `FromFunc` field descriptions — a `desc` struct tag on an arguments-struct field becomes the property's JSON-schema description, the counterpart of Python's `Field(description=...)` on an `args_schema` model (Go comments are not reflectable; the tag is the language-level carrier).
+- cmd/doccheck + `make docs-validate`: a compile gate for self-contained doc snippets, symmetric to `examples-validate`. ` ```go check`-fenced blocks in README and docs/usage are extracted and compiled in scratch modules against this repository (package blocks verbatim; imports hoisted; balanced segments classified; display snippets' unused names blank-assigned). Six high-traffic blocks are gated: README Quick Start / With Tools / Checkpointing+Interrupts, the getting-started first agent, the langgraph minimal StateGraph example, and the custom-middleware guide example.
+- docs: a "Writing your own middleware" guide (the `WrapModelCallHook` struct + `handler(ctx, request)` pass-through, the classic missed-ctx compile error, concurrency note, `agents.FuncWrapModelCall` adapter), a "Coming from Python" concept mapping table, the three-package tool split (core/tools definitions, langchain/tools execution, langgraph/prebuilt graph adapters), and an import-path table in README's Installation section.
+
+### Fixed
+
+- core/language: chat-model callback events honor a manager attached via `callbacks.ContextWithManager` when the runnables config carries none — the Go equivalent of Python's `config={"callbacks": ...}` RunnableConfig propagation. Previously an agent run silently dropped such managers (the model node invokes the model without options and nothing consumed the context manager): a Recorder saw zero events.
+- core/language: `FakeChatModel.Stream` derives chunks from the scripted responses via the shared invoke cursor when `WithStreamChunks` is not set, mirroring `GenericFakeChatModel._stream` (delegates to `_generate`, whitespace-split content; tool-call / content-block turns emit a single chunk). `WithStreamChunks` remains a static replay. Previously Stream replayed a fixed chunk list on every call, so a multi-round agent loop with per-round streamed output could not be scripted without a hand-written 7-method double.
+- core/language: `FakeChatModel` bound copies share the responses cursor instead of resetting it (mirroring `GenericFakeChatModel`'s bind_tools shallow copy holding the same messages iterator), so agents that re-bind tools every round consume the scripted sequence in order. The tool-calling capability error now names the fix and warns that `WithCapabilities` replaces the whole set.
+- docs: every code snippet that failed to compile across the evaluation rounds is repaired — `messages.User` → `messages.Human` (README, getting-started, streaming, all language copies), the README FromFunc example rewritten to the documented contract, the Checkpointing+Interrupts snippet rewritten against the real `InvokeWithStateOptions` / `Resume` / `GetState` signatures, the langgraph ToolNode router taking `runtime.Runtime` (not `context.Context`), the minimal StateGraph example's missing imports, streaming.md's HITL-resume guidance, and eight godoc references to the internal `migration_plan/` documents (dead links on pkg.go.dev).
+- examples/langchain/quickstart: the 58-line hand-written `scriptedModel` double and its stale "cursor never writes back" comment are gone — the example uses `NewFakeChatModel` directly (shared cursor makes it work) and produces identical output.
+
 ## [0.19.0] - 2026-12-21
 
 The mainstream-pattern wave: every audited tier-one and tier-two gap closed.
