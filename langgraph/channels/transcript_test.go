@@ -1076,3 +1076,105 @@ func asInvalidUpdate(err error, target **InvalidUpdateError) bool {
 	}
 	return ok
 }
+
+// --- search text (#10282, Python test_entries_carry_search_text) ---
+
+// searchTextOf updates ch with msgs and returns the search text of every
+// entry its checkpoint write carries.
+func searchTextOf(t *testing.T, ch *TranscriptChannel, msgs []messages.Message) []string {
+	t.Helper()
+	if _, err := ch.Update([]any{msgs}); err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	v, ok := ch.Checkpoint()
+	if !ok {
+		t.Fatal("checkpoint: no write")
+	}
+	w, ok := checkpoint.AsTranscriptWrite(v)
+	if !ok {
+		t.Fatalf("checkpoint: %T, not a transcript write", v)
+	}
+	out := make([]string, 0, len(w.Entries))
+	for _, e := range w.Entries {
+		out = append(out, e.SearchText)
+	}
+	return out
+}
+
+func TestTranscriptEntriesCarrySearchText(t *testing.T) {
+	// Python builds AIMessage([{"type": "text", "text": "found it"}], ...):
+	// block-list content with no plain-string content.
+	withToolCall := messages.Message{Role: messages.RoleAI, ID: "a"}
+	withToolCall.ContentBlocks = []messages.ContentBlock{
+		messages.TextBlock{Text: "found it"},
+	}
+	withToolCall.ToolCalls = []messages.ToolCall{{
+		ID: "c1", Name: "search", Args: map[string]any{"q": "x"},
+	}}
+	msgs := []messages.Message{
+		h("h", "find the invoice"),
+		withToolCall,
+		{Role: messages.RoleTool, Content: "raw rows", ID: "t", ToolCallID: "c1"},
+	}
+
+	// Default: a human or AI message's text; tool output stays out.
+	got := searchTextOf(t, NewTranscriptChannel(), msgs)
+	want := []string{"find the invoice", "found it", ""}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("default search text = %v, want %v", got, want)
+	}
+
+	// search_text=None searches nothing.
+	got = searchTextOf(t, NewTranscriptChannelWithSearchText(nil), msgs)
+	want = []string{"", "", ""}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("nil search text = %v, want %v", got, want)
+	}
+
+	// A custom picker rides Copy and FromCheckpoint.
+	upper := NewTranscriptChannelWithSearchText(func(m any) string {
+		return m.(messages.Message).ID // case kept: the ids are lowercase here
+	})
+	got = searchTextOf(t, upper.Copy(), msgs)
+	want = []string{"h", "a", "t"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("copy search text = %v, want %v", got, want)
+	}
+	got = searchTextOf(t, upper.FromCheckpoint(nil).(*TranscriptChannel), msgs)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("from-checkpoint search text = %v, want %v", got, want)
+	}
+}
+
+// Python's test_equal_compares_search_text has no Go counterpart: Go has no
+// channel __eq__ and no re-evaluated annotations (see the TranscriptChannel
+// doc note), so schemas cannot disagree on search_text the way Python's can.
+
+// TestTranscriptEmptyWriteOnANewThreadMakesNoVersion ports the #10221 rule
+// behind test_a_new_thread_whose_first_write_is_empty_writes_a_transcript:
+// a reduce to an empty list with nothing stored reports no change, so the
+// channel gets no version and a load has no history to replay. The same
+// write on a plain thread still counts (plain threads have no transcript to
+// start).
+func TestTranscriptEmptyWriteOnANewThreadMakesNoVersion(t *testing.T) {
+	ch := NewTranscriptChannel()
+	changed, err := ch.Update([]any{[]messages.Message{}})
+	if err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	if changed {
+		t.Fatal("empty write on a new thread reported changed, want false")
+	}
+	if _, ok := ch.Checkpoint(); ok {
+		t.Fatal("checkpoint after an empty write, want none")
+	}
+
+	plain := NewTranscriptChannel().FromCheckpoint([]messages.Message{}).(*TranscriptChannel)
+	changed, err = plain.Update([]any{[]messages.Message{}})
+	if err != nil {
+		t.Fatalf("plain update: %v", err)
+	}
+	if !changed {
+		t.Fatal("empty write on a plain thread reported unchanged, want true")
+	}
+}

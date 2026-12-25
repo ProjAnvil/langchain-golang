@@ -363,14 +363,58 @@ func ProviderStrategyBindingFromSchemaSpec(spec SchemaSpec) ProviderStrategyBind
 }
 
 // Parse decodes the response's text content as JSON into the structured
-// output, failing when the model produced invalid JSON.
+// output, failing when the model produced invalid JSON. When the joined text
+// is not valid JSON, it retries once with the last non-empty text block
+// (Python #42593): some models (e.g. Claude Opus 5.6 and Sonnet 5.6 with
+// server tools) write text or stale JSON in text blocks before the tool
+// call, and the structured output is the last text block on its own —
+// joining the blocks, as extractTextContent does, would parse the wrong
+// object or fail.
 func (b ProviderStrategyBinding) Parse(response messages.Message) (map[string]any, error) {
 	rawText := extractTextContent(response)
 	var data map[string]any
 	if err := json.Unmarshal([]byte(rawText), &data); err != nil {
-		return nil, fmt.Errorf("native structured output expected valid JSON for %s, but parsing failed: %w", b.Name, err)
+		lastText := extractLastTextBlock(response)
+		if lastText == nil || *lastText == rawText {
+			return nil, b.jsonError(err)
+		}
+		if retryErr := json.Unmarshal([]byte(*lastText), &data); retryErr != nil {
+			// The fallback must not hide a response with no valid JSON: the
+			// error reported is the original one either way (Python raises
+			// `_json_error(e) from e` in both branches).
+			return nil, b.jsonError(err)
+		}
 	}
 	return data, nil
+}
+
+// jsonError wraps a JSON parse failure of the structured output, mirroring
+// Python's ProviderStrategyBinding._json_error.
+func (b ProviderStrategyBinding) jsonError(err error) error {
+	return fmt.Errorf(
+		"native structured output expected valid JSON for %s, but parsing failed: %w",
+		b.Name, err)
+}
+
+// extractLastTextBlock returns the text of the last non-empty text content
+// block, or nil when there is none (Python
+// ProviderStrategyBinding._extract_last_text_block, #42593). A plain-string
+// content has no blocks to pick from.
+func extractLastTextBlock(message messages.Message) *string {
+	if message.Content != "" {
+		return nil
+	}
+	for i := len(message.ContentBlocks) - 1; i >= 0; i-- {
+		m := messages.BlockToMap(message.ContentBlocks[i])
+		if m["type"] != "text" {
+			continue
+		}
+		if text, ok := m["text"].(string); ok && strings.TrimSpace(text) != "" {
+			t := text
+			return &t
+		}
+	}
+	return nil
 }
 
 // StructuredOutputUnsupportedError is returned by AutoStrategy.Resolve when the

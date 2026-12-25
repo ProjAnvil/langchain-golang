@@ -26,49 +26,49 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/projanvil/langchain-golang/core/messages"
 	"github.com/projanvil/langchain-golang/langgraph/channels"
 	"github.com/projanvil/langchain-golang/langgraph/checkpoint"
 )
 
-// hydrateTranscriptChannels restores every transcript channel of rs from the
-// checkpoint's stored pointer, the Go form of the transcript branch of
-// Python's channels_from_checkpoint (pregel/_checkpoint.py, #10097): each
-// stored checkpoint.TranscriptRef is read through saver.GetTranscript and
-// the result restores the channel. Run paths call it right after
-// runState.restore (the analog of Python's loop calling
-// channels_from_checkpoint), before the run's writes apply. Keys holding a
-// plain list or a delta snapshot blob are left to restore's own handling —
-// those threads never write transcripts.
-//
-// Known unsupported-in-Python cases stay unsupported here (documented in
-// each PR's "Not in this PR"): subgraphs make no special provision, and a
-// thread whose checkpoint holds a transcript pointer while the graph no
-// longer registers a transcript channel for the key ("switching channels
-// mid-thread") keeps the raw pointer as its restored value — reading it is
-// as undefined as Python's unclear NotImplementedError for the reverse
-// switch.
+// hydrateTranscriptChannels restores every channel whose checkpoint value is
+// a transcript pointer, the Go form of the transcript branches of Python's
+// channels_from_checkpoint (pregel/_checkpoint.py, #10097): each stored
+// checkpoint.TranscriptRef is read through saver.GetTranscript, and the
+// result restores the channel — a TranscriptChannel from the transcript
+// itself, and any other registered channel from the messages its entries
+// carry (#10221: a thread that switches its `messages` channel away from
+// TranscriptChannel keeps its messages instead of receiving the raw
+// pointer). Run paths call it right after runState.restore (the analog of
+// Python's loop calling channels_from_checkpoint), before the run's writes
+// apply. Keys holding a plain list or a delta snapshot blob are left to
+// restore's own handling — those threads never write transcripts. A key the
+// graph no longer registers at all keeps the raw pointer as its restored
+// value (undefined to read, as in Python).
 func (g *CompiledGraph) hydrateTranscriptChannels(ctx context.Context, tup *checkpoint.Tuple, rs *runState) error {
 	if g.checkpointer == nil {
 		return nil
 	}
-	for key, proto := range g.channelProtos {
-		tc, ok := channels.AsTranscript(proto)
-		if !ok {
-			continue
-		}
-		raw, stored := tup.Checkpoint.ChannelValues[key]
-		if !stored {
-			continue
-		}
+	for key, raw := range tup.Checkpoint.ChannelValues {
 		ref, ok := checkpoint.AsTranscriptRef(raw)
 		if !ok {
-			continue // plain list / delta snapshot: restore handled it
+			continue
+		}
+		proto, ok := g.channelProtos[key]
+		if !ok {
+			continue // unregistered key: the raw pointer stays, as in Python
 		}
 		tr, err := g.checkpointer.GetTranscript(ctx, tup.Config, ref)
 		if err != nil {
 			return fmt.Errorf("graph: reading transcript for channel %q of thread %q: %w", key, tup.Config.ThreadID, err)
 		}
-		rs.channels[key] = tc.FromCheckpoint(tr)
+		if tc, ok := channels.AsTranscript(proto); ok {
+			rs.channels[key] = tc.FromCheckpoint(tr)
+		} else {
+			// A channel that was a TranscriptChannel loads its messages
+			// (Python: `spec.from_checkpoint(_entry_values(transcripts[k]))`).
+			rs.channels[key] = proto.FromCheckpoint(transcriptEntryValues(tr))
+		}
 	}
 	return nil
 }
@@ -77,30 +77,51 @@ func (g *CompiledGraph) hydrateTranscriptChannels(ctx context.Context, tup *chec
 // checkpoint's channel values with the message lists they read as, for the
 // read-only projections GetState/GetStateHistory (Python: every
 // get_state/get_state_history goes through channels_from_checkpoint too,
-// #10097). Keys that do not hold a pointer pass through unchanged.
+// #10097). A registered non-transcript channel restores from the entries'
+// values (#10221); keys that hold no pointer, or that the graph no longer
+// registers, pass through unchanged.
 func (g *CompiledGraph) resolveTranscriptValues(ctx context.Context, tup *checkpoint.Tuple, values map[string]any) error {
 	if g.checkpointer == nil {
 		return nil
 	}
 	for key, raw := range values {
-		if _, ok := checkpoint.AsTranscriptRef(raw); !ok {
-			continue
-		}
-		proto, ok := channels.AsTranscript(g.channelProtos[key])
+		ref, ok := checkpoint.AsTranscriptRef(raw)
 		if !ok {
 			continue
 		}
-		ref, _ := checkpoint.AsTranscriptRef(raw)
+		proto, ok := g.channelProtos[key]
+		if !ok {
+			continue
+		}
 		tr, err := g.checkpointer.GetTranscript(ctx, tup.Config, ref)
 		if err != nil {
 			return fmt.Errorf("graph: reading transcript for channel %q of thread %q: %w", key, tup.Config.ThreadID, err)
 		}
-		ch := proto.FromCheckpoint(tr)
+		ch := proto
+		if tc, ok := channels.AsTranscript(proto); ok {
+			ch = tc.FromCheckpoint(tr)
+		} else {
+			ch = proto.FromCheckpoint(transcriptEntryValues(tr))
+		}
 		if v, err := ch.Get(); err == nil {
 			values[key] = v
 		}
 	}
 	return nil
+}
+
+// transcriptEntryValues returns the messages a transcript's entries carry
+// (Python's _entry_values, #10221): the seed for a channel restored after
+// its thread switched away from TranscriptChannel. A TranscriptChannel only
+// stores messages.Message values, so the assertion cannot fail for a
+// well-formed transcript.
+func transcriptEntryValues(tr checkpoint.Transcript) []messages.Message {
+	values := make([]messages.Message, len(tr.Entries))
+	for i, e := range tr.Entries {
+		m, _ := e.Value.(messages.Message)
+		values[i] = m
+	}
+	return values
 }
 
 // markTranscriptsPut tells the channels that wrote a transcript into cp that

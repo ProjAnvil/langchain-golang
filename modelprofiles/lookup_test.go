@@ -22,8 +22,10 @@ var (
 		"claude-opus-4-8",
 		"claude-opus-5",
 		"claude-opus-5-5",
+		"claude-opus-5-6",
 		"claude-sonnet-5",
 		"claude-sonnet-5-5",
+		"claude-sonnet-5-6",
 	}
 	wantAnthropicToolsTrue = []string{
 		"claude-fable-5",
@@ -36,7 +38,9 @@ var (
 		"claude-opus-4-8",
 		"claude-opus-5",
 		"claude-opus-5-5",
+		"claude-opus-5-6",
 		"claude-sonnet-5-5",
+		"claude-sonnet-5-6",
 	}
 	wantOpenAIMidConversation = []string{
 		"gpt-4.1",
@@ -238,9 +242,11 @@ var wantAnthropicReasoningEffort = []string{
 	"claude-opus-4-8",
 	"claude-opus-5",
 	"claude-opus-5-5",
+	"claude-opus-5-6",
 	"claude-sonnet-4-6",
 	"claude-sonnet-5",
 	"claude-sonnet-5-5",
+	"claude-sonnet-5-6",
 }
 
 func TestLookupAnthropicReasoningEffortCoverage(t *testing.T) {
@@ -263,10 +269,11 @@ func TestLookupAnthropicReasoningEffortCoverage(t *testing.T) {
 		t.Errorf("anthropic reasoning_effort_levels carriers = %v, want %v",
 			carriers, wantAnthropicReasoningEffort)
 	}
-	// Every carrier except Haiku 5.5 documents a default; Opus 5.5 is the one
-	// model whose documented default is "medium" rather than "high" (Opus 5.5
-	// note in chat_models.py:1540-1544); the rest default to "high". Haiku 5.5
-	// gained levels from models.dev (#42476) without a documented default.
+	// Every carrier except Haiku 5.5 documents a default; Opus 5.5, Opus 5.6
+	// and Sonnet 5.6 are the models whose documented default is "medium"
+	// rather than "high" (Opus 5.5 note in chat_models.py:1540-1544); the rest
+	// default to "high". Haiku 5.5 gained levels from models.dev (#42476)
+	// without a documented default.
 	if len(defaults) != len(wantAnthropicReasoningEffort)-1 {
 		t.Errorf("reasoning_effort_default carriers = %d, want %d",
 			len(defaults), len(wantAnthropicReasoningEffort)-1)
@@ -274,15 +281,21 @@ func TestLookupAnthropicReasoningEffortCoverage(t *testing.T) {
 	if _, ok := defaults["claude-haiku-5-5"]; ok {
 		t.Error("claude-haiku-5-5 reasoning_effort_default present, want absent")
 	}
-	if got := defaults["claude-opus-5-5"]; got != "medium" {
-		t.Errorf("claude-opus-5-5 reasoning_effort_default = %q, want \"medium\"", got)
+	mediumDefault := map[string]bool{
+		"claude-opus-5-5":   true,
+		"claude-opus-5-6":   true,
+		"claude-sonnet-5-6": true,
 	}
 	for _, modelID := range wantAnthropicReasoningEffort {
 		if modelID == "claude-haiku-5-5" {
 			continue
 		}
-		if defaults[modelID] != "high" && modelID != "claude-opus-5-5" {
-			t.Errorf("%s reasoning_effort_default = %q, want \"high\"", modelID, defaults[modelID])
+		want := "high"
+		if mediumDefault[modelID] {
+			want = "medium"
+		}
+		if defaults[modelID] != want {
+			t.Errorf("%s reasoning_effort_default = %q, want %q", modelID, defaults[modelID], want)
 		}
 	}
 }

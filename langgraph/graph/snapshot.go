@@ -7,6 +7,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/projanvil/langchain-golang/core/messages"
 	"github.com/projanvil/langchain-golang/langgraph/channels"
 	"github.com/projanvil/langchain-golang/langgraph/checkpoint"
 	"github.com/projanvil/langchain-golang/langgraph/types"
@@ -399,7 +400,9 @@ func (g *CompiledGraph) hydrateDeltaChannels(ctx context.Context, tup *checkpoin
 //     a BinaryOperator stores its value at every version, so one with a
 //     version and no value is an ex-delta sentinel and is rebuilt the same
 //     way. The version must be recorded strictly — a plain field that was
-//     never written reads empty, not walked.
+//     never written reads empty, not walked. A TranscriptChannel stores a
+//     pointer, so the same shape marks a thread it no longer points at
+//     (#10221).
 //
 // present reports whether the starting view (GetState's projected values, or
 // the channels a run state already materialized) already carries the key.
@@ -413,7 +416,7 @@ func (g *CompiledGraph) walkKeys(protos map[string]channels.Channel, versions ma
 			keys = append(keys, key)
 			continue
 		}
-		if channels.IsBinaryOperator(proto) {
+		if channels.IsBinaryOperator(proto) || channels.IsTranscript(proto) {
 			if _, everWritten := versions[key]; everWritten {
 				keys = append(keys, key)
 			}
@@ -493,12 +496,24 @@ func (g *CompiledGraph) rebuildDeltaChannels(ctx context.Context, tup *checkpoin
 				continue
 			}
 			if raw, ok := ancestor.Checkpoint.ChannelValues[key]; ok {
-				if unwrapped, isSnap := channels.UnwrapDeltaSnapshot(raw); isSnap {
+				if ref, isRef := checkpoint.AsTranscriptRef(raw); isRef {
+					// A thread whose channel was a TranscriptChannel before:
+					// the pointer resolves to the transcript's entry values
+					// (#10221 — "when the delta history walk reaches a
+					// transcript pointer"). A read failure leaves the key
+					// unseeded and the walk going (the ancestor GetTuple
+					// failure above degrades the same way).
+					if tr, err := g.checkpointer.GetTranscript(ctx, ancestor.Config, ref); err == nil {
+						seeded[key] = transcriptEntryValues(tr)
+						delete(remaining, key)
+					}
+				} else if unwrapped, isSnap := channels.UnwrapDeltaSnapshot(raw); isSnap {
 					seeded[key] = unwrapped
+					delete(remaining, key)
 				} else {
 					seeded[key] = raw // plain-value seed (migration)
+					delete(remaining, key)
 				}
-				delete(remaining, key)
 			}
 		}
 		// Collect writes from this ancestor (reversed: pending writes are
@@ -519,6 +534,11 @@ func (g *CompiledGraph) rebuildDeltaChannels(ctx context.Context, tup *checkpoin
 		ch := proto.FromCheckpoint(nil)
 		if hasSeed {
 			ch = proto.FromCheckpoint(seed)
+		} else if channels.IsTranscript(proto) {
+			// A thread written as a DeltaChannel stays a plain list (#10221):
+			// the empty-list seed restores the channel in plain mode, so it
+			// never writes a transcript holding all its history.
+			ch = proto.FromCheckpoint([]messages.Message{})
 		}
 		// Replay collected writes (oldest-to-newest). collectDeltaWrites
 		// already stored them in arrival order (oldest first within each
