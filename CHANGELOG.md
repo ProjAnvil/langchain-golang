@@ -4,6 +4,32 @@ All notable changes to this project. Format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-26
+
+The Python SDK catch-up wave: langchain 1.7.0 → 1.7.1, langchain-core
+1.9.5 → 1.9.6, langchain-anthropic 1.9.1 → 1.9.3, and langgraph 1.3.3 →
+1.3.6 (prebuilt 1.2.0, langgraph-checkpoint 4.4.2). The remaining
+upstream changes in that span are Python-specific (Python 3.15 support,
+pandas bump, a functools.cache on a reflectively derived tuple — Go's
+equivalent is a static map) or already ported (merge_lists index lookup
+and the ToolNode `lc_tool_call_id` metadata key shipped in v0.18.0);
+fireworks 1.8.3 and openrouter 0.3.1 are model-profile refreshes for
+providers this port does not carry profile data for.
+
+### Added
+
+- partners/anthropic: Claude Opus 5.6 and Sonnet 5.6 support (upstream #42592). Model profiles for both (max_tokens 128,000, reasoning_effort_levels with a documented "medium" default); the always-on-thinking family widens from fable/mythos to include both models — non-default sampling and `thinking={"type":"disabled"}` are rejected before the request is sent and the payload strips temperature/top_k/top_p; `InvokeStructured` skips the forced tool_choice on the seven prefixes that reject it (or when thinking is enabled/adaptive), warning with Python's admonition and raising it as an OutputParserException when the model returns no tool call; a `stop_reason="schema_enforcement_failed"` response is discarded — its tool input can still parse but does not match the requested schema — raising OutputParserException, with refusals still taking precedence.
+- langgraph/channels: `TranscriptEntry.SearchText` and `NewTranscriptChannelWithSearchText` (upstream #10282) — each transcript entry carries the text thread search should match for its message: by default a human or AI message's text (tool output and tool-call arguments stay out), a custom per-entry picker, or nil to search nothing. The empty string is Python's `None`; savers that offer search store it as given.
+
+### Fixed
+
+- langchain/agents: native structured output parses from the last text block (upstream #42593). Some models (Claude Opus 5.6 and Sonnet 5.6 with server tools) write text or stale JSON in text blocks before the tool call, so the joined text is not the JSON to parse: `ProviderStrategyBinding.Parse` retries with the last non-empty text block when the joined text fails, and reports the original error when the fallback is absent, identical, or still invalid.
+- langgraph/graph: a thread whose `messages` channel changes to or from TranscriptChannel keeps its messages (upstream #10221). DeltaChannel → TranscriptChannel replays the delta history and stays a plain list instead of loading empty or rewriting the whole history into a transcript; TranscriptChannel → DeltaChannel or a plain reducer restores from the transcript's entry values instead of crashing on the raw pointer, including when the ancestor walk reaches a transcript pointer; an empty first write on a new thread makes no version, so loads have no history to replay and the first non-empty write still starts a transcript.
+
+### Changed
+
+- core/tracers: end-of-run LangSmith patches drop inputs by default (upstream #42570) — they were already sent when the run was posted, and reserializing them doubled the work on the calling thread for agents with long chat histories. Outputs and errors still ride the patch. Set `LANGSMITH_EXCLUDE_INPUTS_ON_PATCH=false` to restore the old resend behavior. (Go's inputs are the immutable snapshot taken at run start, so the replaced-after-start case Python resends cannot occur.)
+
 ## [0.19.2] - 2026-12-22
 
 Fixes from issue #8 (the v0.19.1 fake-model id regression, both halves) and
@@ -587,7 +613,8 @@ Initial public parity line: agents, graphs, checkpoint savers, partners (openai/
 ## [0.5.x] - 2026-08
 Early development line preceding the parity baseline.
 
-[Unreleased]: https://github.com/ProjAnvil/langchain-golang/compare/v0.19.0...HEAD
+[Unreleased]: https://github.com/ProjAnvil/langchain-golang/compare/v0.20.0...HEAD
+[0.20.0]: https://github.com/ProjAnvil/langchain-golang/compare/v0.19.2...v0.20.0
 [0.19.0]: https://github.com/ProjAnvil/langchain-golang/compare/v0.18.2...v0.19.0
 [0.18.2]: https://github.com/ProjAnvil/langchain-golang/compare/v0.18.1...v0.18.2
 [0.18.1]: https://github.com/ProjAnvil/langchain-golang/compare/v0.18.0...v0.18.1
