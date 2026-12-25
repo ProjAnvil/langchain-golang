@@ -78,13 +78,13 @@ func (m ChatModel) createMessageStream(
 	}
 
 	// Python computes coerce_content_to_string per request (chat_models.py:
-	// 2518-2524): plain-string text chunks only when no tools, documents, or
-	// thinking ride the request and the model is not a fable/mythos variant;
-	// structured requests stream index-carrying text blocks instead.
+	// 2576-2583, 2638-2645): plain-string text chunks only when no tools,
+	// documents, or thinking ride the request and the model is not an
+	// always-thinking variant (_has_always_on_thinking, #42592); structured
+	// requests stream index-carrying text blocks instead.
 	coerceText := len(requestPayload.Tools) == 0 &&
 		requestPayload.Thinking == nil &&
-		!strings.HasPrefix(m.config.Model, "claude-fable-5") &&
-		!strings.HasPrefix(m.config.Model, "claude-mythos-5-2") &&
+		!hasAlwaysOnThinking(m.config.Model) &&
 		!inputHasDocumentBlocks(input)
 
 	return &messageStream{

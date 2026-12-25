@@ -320,7 +320,48 @@ const (
 	fable5Prefix   = "claude-fable-5"
 	mythos52Prefix = "claude-mythos-5-2"
 	sonnet55Prefix = "claude-sonnet-5-5"
+	opus56Prefix   = "claude-opus-5-6"
+	sonnet56Prefix = "claude-sonnet-5-6"
 )
+
+// hasAlwaysOnThinking mirrors Python's _has_always_on_thinking
+// (chat_models.py:1206, #42592): these models always think and reject
+// sampling parameters — they reject thinking={"type":"disabled"} at every
+// effort level and return thinking blocks on every response, even when
+// thinking is omitted. Opus 5.6 and Sonnet 5.6 joined Fable/Mythos in
+// langchain-anthropic 1.9.3.
+func hasAlwaysOnThinking(model string) bool {
+	return strings.HasPrefix(model, fable5Prefix) ||
+		strings.HasPrefix(model, mythos52Prefix) ||
+		strings.HasPrefix(model, opus56Prefix) ||
+		strings.HasPrefix(model, sonnet56Prefix)
+}
+
+// forcedToolChoiceUnsupported lists the model prefixes Python's
+// _supports_forced_tool_choice (chat_models.py:1191-1204) rejects tool_choice
+// types any/tool on. Unlike hasAlwaysOnThinking this is a full enumeration:
+// fable-5-1/fable-5-2 are excluded while plain claude-fable-5 still accepts
+// forcing, and opus-5-5/sonnet-5-5 are listed without their whole family.
+var forcedToolChoiceUnsupported = []string{
+	"claude-fable-5-1",
+	"claude-fable-5-2",
+	"claude-mythos-5-2",
+	"claude-opus-5-5",
+	"claude-opus-5-6",
+	"claude-sonnet-5-5",
+	"claude-sonnet-5-6",
+}
+
+// supportsForcedToolChoice reports whether the model accepts tool_choice
+// types "any" and "tool" (Python's _supports_forced_tool_choice, #42592).
+func supportsForcedToolChoice(model string) bool {
+	for _, prefix := range forcedToolChoiceUnsupported {
+		if strings.HasPrefix(model, prefix) {
+			return false
+		}
+	}
+	return true
+}
 
 // WithEffort returns a copy of the model with the reasoning-effort level set
 // (Python ChatAnthropic's `effort`/`reasoning_effort` constructor fields, #41536).
@@ -351,13 +392,14 @@ func (m ChatModel) Effort() string { return m.reasoningEffort }
 //   - the effort level must be one of the Literal values — Python enforces
 //     this at construction via pydantic's literal_error; Go surfaces the same
 //     message here because WithEffort cannot fail;
-//   - claude-fable-5* / claude-sonnet-5-5* models support only default
+//   - always-thinking models (fable/mythos/opus-5-6/sonnet-5-6, see
+//     hasAlwaysOnThinking) and claude-sonnet-5-5* support only default
 //     sampling: any top_k and any top_p/temperature other than 1 is rejected
-//     (chat_models.py:1815-1831);
-//   - claude-fable-5* / claude-sonnet-5-5* models reject
-//     thinking={"type":"disabled"} outright (adaptive thinking is their only
-//     mode, chat_models.py:1832-1837);
-//   - claude-opus-5* / claude-fable-5* / claude-sonnet-5-5* models reject
+//     (chat_models.py:1815-1831, `is_always_thinking or is_sonnet_55` since
+//     #42592);
+//   - the same models reject thinking={"type":"disabled"} outright (adaptive
+//     thinking is their only mode, chat_models.py:1832-1837);
+//   - claude-opus-5* / always-thinking / claude-sonnet-5-5* models reject
 //     thinking={"type":"enabled"} at every effort level, manual budgets
 //     included (chat_models.py:1839-1849);
 //   - claude-opus-5* models reject thinking={"type":"disabled"} combined with
@@ -385,10 +427,10 @@ func (m ChatModel) assertValidModelConfiguration() error {
 	if m.reasoningEffort != "" {
 		resolvedEffort = m.reasoningEffort
 	}
-	fableOrSonnet55 := strings.HasPrefix(m.config.Model, fable5Prefix) ||
-		strings.HasPrefix(m.config.Model, mythos52Prefix) ||
+	// Python: is_always_thinking or is_sonnet_55 (chat_models.py:2152-2153).
+	alwaysThinkingOrSonnet55 := hasAlwaysOnThinking(m.config.Model) ||
 		strings.HasPrefix(m.config.Model, sonnet55Prefix)
-	if fableOrSonnet55 {
+	if alwaysThinkingOrSonnet55 {
 		// Python resolves per-request kwargs over the constructor fields
 		// (chat_models.py:1815-1817: request_config.get("top_k",
 		// self.top_k)); the Go adapter has no call-time channel for these
@@ -417,7 +459,7 @@ func (m ChatModel) assertValidModelConfiguration() error {
 				m.config.Model)
 		}
 	}
-	if fableOrSonnet55 && thinkingType == "disabled" {
+	if alwaysThinkingOrSonnet55 && thinkingType == "disabled" {
 		// Python's message verbatim (chat_models.py:1833-1836) except the
 		// trailing period, dropped per Go error-string convention (staticcheck
 		// ST1005).
@@ -426,7 +468,7 @@ func (m ChatModel) assertValidModelConfiguration() error {
 				"omit `thinking` to use adaptive thinking",
 			m.config.Model)
 	}
-	if (fableOrSonnet55 || strings.HasPrefix(m.config.Model, opus5Prefix)) &&
+	if (alwaysThinkingOrSonnet55 || strings.HasPrefix(m.config.Model, opus5Prefix)) &&
 		thinkingType == "enabled" {
 		// Python's message verbatim (chat_models.py:1844-1848) except the
 		// trailing period.
@@ -550,6 +592,16 @@ func (t structuredTool) Invoke(context.Context, map[string]any) (tools.Result, e
 // It synthesizes one tool from sch, forces tool_choice to that tool, invokes,
 // and returns a message whose Content is the JSON of the tool_use input args
 // (matching language.InvokeStructured's "returned text is JSON" contract).
+//
+// The force is gated like Python's (chat_models.py:3377-3396, #42592): when
+// thinking is enabled/adaptive, or the model is in
+// _supports_forced_tool_choice's rejection list, the tool is bound WITHOUT
+// forcing (the API rejects forced tool calls there), a warning names the
+// fallback, and a response without tool calls raises the same admonition
+// Python's _raise_if_no_tool_calls does. A stop_reason of
+// "schema_enforcement_failed" discards the response — its tool input can
+// still parse but does not match the requested schema (Opus 5.6 / Sonnet
+// 5.6, #42592).
 func (m ChatModel) InvokeStructured(
 	ctx context.Context,
 	input []messages.Message,
@@ -570,13 +622,38 @@ func (m ChatModel) InvokeStructured(
 	if !ok {
 		return messages.Message{}, fmt.Errorf("anthropic structured output: bound model is %T, not ChatModel", boundAny)
 	}
-	forced := bound.WithToolChoice(map[string]any{"type": "tool", "name": name})
+	thinkingType := ""
+	if m.thinking != nil {
+		thinkingType, _ = m.thinking["type"].(string)
+	}
+	thinkingActive := thinkingType == "enabled" || thinkingType == "adaptive"
+	forceToolChoice := supportsForcedToolChoice(m.config.Model) && !thinkingActive
+	caller := bound
+	if forceToolChoice {
+		caller = bound.WithToolChoice(map[string]any{"type": "tool", "name": name})
+	} else {
+		slog.Warn("anthropic: "+thinkingAdmonition(m.config.Model),
+			slog.String("model", m.config.Model))
+	}
 
-	response, err := forced.Invoke(ctx, input)
+	response, err := caller.Invoke(ctx, input)
 	if err != nil {
 		return messages.Message{}, fmt.Errorf("anthropic structured output: invoke: %w", err)
 	}
+	if sr, _ := response.ResponseMetadata["stop_reason"].(string); sr == "schema_enforcement_failed" {
+		return messages.Message{}, schemaEnforcementError()
+	}
 	if len(response.ToolCalls) == 0 {
+		if !forceToolChoice {
+			// Python's _raise_if_no_tool_calls exempts refusals and schema
+			// enforcement failures (they belong to the parser step, which ran
+			// above); everything else raises the admonition.
+			if err := refusalErrorOf(response); err != nil {
+				return messages.Message{}, err
+			}
+			return messages.Message{}, lcerrors.NewOutputParserException(
+				thinkingAdmonition(m.config.Model))
+		}
 		return messages.Message{}, noToolCallError(response)
 	}
 
@@ -591,12 +668,37 @@ func (m ChatModel) InvokeStructured(
 	return out, nil
 }
 
+// thinkingAdmonition is Python's thinking_admonition verbatim
+// (chat_models.py _get_llm_for_structured_output_when_thinking_is_enabled,
+// #42592): the warning a non-forced structured output call prints, and the
+// OutputParserException it raises when the model produces no tool calls.
+func thinkingAdmonition(model string) string {
+	return "You are attempting to use structured output via forced tool calling, " +
+		"which is not supported when `thinking` is enabled or on " + model + ". " +
+		"This method will raise an OutputParserException if tool " +
+		"calls are not generated. Consider `method='json_schema'`, disabling " +
+		"`thinking` where supported, or adjusting your prompt to ensure the " +
+		"tool is called."
+}
+
+// schemaEnforcementError is Python's _raise_if_schema_enforcement_failed
+// message verbatim (output_parsers.py, #42592): Claude Opus 5.6 and Sonnet
+// 5.6 can end a structured output or strict tool response with
+// stop_reason="schema_enforcement_failed" whose JSON or tool calls still
+// parse — the response must be discarded, and retrying can succeed.
+func schemaEnforcementError() error {
+	return lcerrors.NewOutputParserException(
+		"The model's output did not match the requested schema " +
+			"(`stop_reason='schema_enforcement_failed'`). Discard this response; " +
+			"retrying the request can succeed.")
+}
+
 // noToolCallError builds the structured-output failure for a response
-// without tool calls. A refusal surfaces as ModelRefusalError instead of
-// the generic "no tool_call" parse error (anthropic #41715: refusal
-// semantics win over schema enforcement). Go's InvokeStructured always
-// forces tool_choice to the synthesized tool, so #41715's "not forced"
-// gate has no Go counterpart — this branch is its only reachable form.
+// without tool calls on the FORCED path. A refusal surfaces as
+// ModelRefusalError instead of the generic "no tool_call" parse error
+// (anthropic #41715: refusal semantics win over schema enforcement). The
+// non-forced path raises the thinking admonition instead (see
+// InvokeStructured).
 func noToolCallError(response messages.Message) error {
 	if err := refusalErrorOf(response); err != nil {
 		return err
@@ -1037,11 +1139,11 @@ func (m ChatModel) buildRequest(input []messages.Message) (requestPayload, error
 	if len(outputConfig) > 0 {
 		payload.OutputConfig = outputConfig
 	}
-	// Python pops temperature/top_k/top_p for fable/mythos models
-	// regardless of thinking (ANT chat_models.py:2254-2259); thinking itself
-	// never rewrites sampling values.
-	if strings.HasPrefix(m.config.Model, fable5Prefix) ||
-		strings.HasPrefix(m.config.Model, mythos52Prefix) {
+	// Python pops temperature/top_k/top_p for always-thinking models
+	// regardless of thinking (_has_always_on_thinking since #42592 —
+	// fable/mythos/opus-5-6/sonnet-5-6); thinking itself never rewrites
+	// sampling values.
+	if hasAlwaysOnThinking(m.config.Model) {
 		payload.Temperature = nil
 		payload.TopP = nil
 		payload.TopK = nil
@@ -1073,13 +1175,14 @@ func (m ChatModel) buildRequest(input []messages.Message) (requestPayload, error
 	if m.inferenceGeo != "" {
 		payload.InferenceGeo = m.inferenceGeo
 	}
-	// Fable drops the sampling trio from the assembled payload
-	// (chat_models.py:1965-1968, applied after thinking and inference_geo —
-	// and after the thinking sampling constraints above, which would
-	// otherwise force temperature=1 back in): validation only ever lets
-	// temperature/top_p reach 1 on fable, and even those defaults never reach
-	// the wire. Sonnet-5-5 validates the same values but keeps them.
-	if strings.HasPrefix(m.config.Model, fable5Prefix) {
+	// Always-thinking models drop the sampling trio from the assembled
+	// payload (_has_always_on_thinking, chat_models.py:2309-2312, applied
+	// after thinking and inference_geo — and after the thinking sampling
+	// constraints above, which would otherwise force temperature=1 back in):
+	// validation only ever lets temperature/top_p reach 1 on them, and even
+	// those defaults never reach the wire. Sonnet-5-5 validates the same
+	// values but keeps them.
+	if hasAlwaysOnThinking(m.config.Model) {
 		payload.Temperature = nil
 		payload.TopP = nil
 		payload.TopK = nil
