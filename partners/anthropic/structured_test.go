@@ -318,3 +318,123 @@ func TestInvokeStructuredRaisesOnSchemaEnforcementFailure(t *testing.T) {
 		})
 	}
 }
+
+// TestInvokeStructuredSkipsForceWhenThinkingEnabled covers the other half of
+// the #42592 gate: a model that accepts forcing still binds the tool
+// unforced when thinking is enabled or adaptive, because the API rejects
+// forced tool calls then.
+func TestInvokeStructuredSkipsForceWhenThinkingEnabled(t *testing.T) {
+	for _, thinkingType := range []string{"enabled", "adaptive"} {
+		t.Run(thinkingType, func(t *testing.T) {
+			var gotToolChoice any
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Errorf("decode request body: %v", err)
+				}
+				gotToolChoice = body["tool_choice"]
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-sonnet-4-5",
+					"content": []map[string]any{
+						{"type": "tool_use", "id": "toolu_1", "name": "weather_schema",
+							"input": map[string]any{"condition": "sunny"}},
+					},
+					"stop_reason": "tool_use",
+					"usage":       map[string]any{"input_tokens": 10, "output_tokens": 5},
+				})
+			}))
+			defer server.Close()
+
+			m := NewChatModel(
+				modelconfig.WithBaseURL(server.URL),
+				modelconfig.WithAPIKey("test-key"),
+				modelconfig.WithModel("claude-sonnet-4-5"),
+			).WithThinking(map[string]any{"type": thinkingType})
+			out, err := m.InvokeStructured(context.Background(),
+				[]messages.Message{messages.Human("weather?")},
+				schema.Object(map[string]schema.Schema{
+					"condition": schema.String("cond"),
+				}, "condition", "condition"))
+			if err != nil {
+				t.Fatalf("InvokeStructured: %v", err)
+			}
+			if gotToolChoice != nil {
+				t.Fatalf("tool_choice = %v, want none (thinking is active)", gotToolChoice)
+			}
+			if !strings.Contains(out.Content, "sunny") {
+				t.Fatalf("content = %q, want the tool input JSON", out.Content)
+			}
+		})
+	}
+}
+
+// TestInvokeStructuredRefusalWinsOnTheUnforcedPath pins the ordering on the
+// unforced path: a refusal surfaces as ModelRefusalError, not the thinking
+// admonition (Python #41715's "refusal semantics win", carried into #42592's
+// no-tool-call gate).
+func TestInvokeStructuredRefusalWinsOnTheUnforcedPath(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-opus-5-6",
+			"content": []map[string]any{
+				{"type": "text", "text": "I can't help with that."},
+			},
+			"stop_reason": "refusal",
+			"usage":       map[string]any{"input_tokens": 10, "output_tokens": 5},
+		})
+	}))
+	defer server.Close()
+
+	m := NewChatModel(
+		modelconfig.WithBaseURL(server.URL),
+		modelconfig.WithAPIKey("test-key"),
+		modelconfig.WithModel("claude-opus-5-6"),
+	)
+	_, err := m.InvokeStructured(context.Background(),
+		[]messages.Message{messages.Human("weather?")},
+		schema.Object(map[string]schema.Schema{
+			"condition": schema.String("cond"),
+		}, "condition", "condition"))
+	if err == nil {
+		t.Fatal("InvokeStructured succeeded, want a refusal error")
+	}
+	var refusal *lcerrors.ModelRefusalError
+	if !errors.As(err, &refusal) {
+		t.Fatalf("error = %T (%v), want *lcerrors.ModelRefusalError", err, err)
+	}
+}
+
+// TestInvokeStructuredAdmonitionWhenUnforcedModelReturnsNoToolCall pins the
+// remaining unforced-path outcome: no tool calls and no refusal raises the
+// thinking admonition as an OutputParserException.
+func TestInvokeStructuredAdmonitionWhenUnforcedModelReturnsNoToolCall(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-opus-5-6",
+			"content": []map[string]any{
+				{"type": "text", "text": "just prose"},
+			},
+			"stop_reason": "end_turn",
+			"usage":       map[string]any{"input_tokens": 10, "output_tokens": 5},
+		})
+	}))
+	defer server.Close()
+
+	m := NewChatModel(
+		modelconfig.WithBaseURL(server.URL),
+		modelconfig.WithAPIKey("test-key"),
+		modelconfig.WithModel("claude-opus-5-6"),
+	)
+	_, err := m.InvokeStructured(context.Background(),
+		[]messages.Message{messages.Human("weather?")},
+		schema.Object(map[string]schema.Schema{
+			"condition": schema.String("cond"),
+		}, "condition", "condition"))
+	var parserErr *lcerrors.OutputParserException
+	if !errors.As(err, &parserErr) {
+		t.Fatalf("error = %T (%v), want *lcerrors.OutputParserException", err, err)
+	}
+	if !strings.Contains(err.Error(), "structured output via forced tool calling") {
+		t.Fatalf("error = %q, want the thinking admonition", err.Error())
+	}
+}
