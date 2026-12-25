@@ -601,3 +601,61 @@ func TestToolStrategyEmptySchemaNameFailsCreateAgent(t *testing.T) {
 		t.Fatal("expected CreateAgent to fail for a schema spec with an empty name")
 	}
 }
+
+// --- #42593: parse from the last text block ---
+
+// TestProviderStrategyBindingParseUsesLastTextBlockWhenJoinedTextIsNotJSON
+// ports test_parse_uses_last_text_block_when_joined_text_is_not_json: text
+// written around a server tool call precedes the final JSON block, and the
+// joined text is not the JSON to parse.
+func TestProviderStrategyBindingParseUsesLastTextBlockWhenJoinedTextIsNotJSON(t *testing.T) {
+	binding := ProviderStrategyBindingFromSchemaSpec(NewSchemaSpec(weatherSchema()))
+	msg := messages.AI("")
+	msg.ContentBlocks = []messages.ContentBlock{
+		messages.ParseContentBlock(map[string]any{"type": "text", "text": `{"temperature": 1, "condition": "Stale"}`}),
+		messages.ParseContentBlock(map[string]any{"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search"}),
+		messages.ParseContentBlock(map[string]any{"type": "text", "text": `{"temperature": 30, "condition": "John"}`}),
+		messages.ParseContentBlock(map[string]any{"type": "text", "text": ""}),
+	}
+
+	parsed, err := binding.Parse(msg)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	want := map[string]any{"temperature": float64(30), "condition": "John"}
+	if !reflect.DeepEqual(parsed, want) {
+		t.Fatalf("parsed mismatch: got %#v want %#v (the last non-empty text block)", parsed, want)
+	}
+}
+
+// TestProviderStrategyBindingParseRaisesWhenLastTextBlockIsNotJSON ports
+// test_parse_raises_when_last_text_block_is_not_json: the fallback must not
+// hide a response with no valid JSON, and the error is the original parse
+// failure of the joined text.
+func TestProviderStrategyBindingParseRaisesWhenLastTextBlockIsNotJSON(t *testing.T) {
+	binding := ProviderStrategyBindingFromSchemaSpec(NewSchemaSpec(weatherSchema()))
+	msg := messages.AI("")
+	msg.ContentBlocks = []messages.ContentBlock{
+		messages.ParseContentBlock(map[string]any{"type": "text", "text": `{"temperature": 75, "condition": "sunny"}`}),
+		messages.ParseContentBlock(map[string]any{"type": "text", "text": "Done."}),
+	}
+
+	_, err := binding.Parse(msg)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if !strings.Contains(err.Error(), "native structured output expected valid JSON for weather_schema") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+// TestProviderStrategyBindingParsePlainStringHasNoFallback checks the
+// plain-string content boundary: no blocks to pick from, so a parse failure
+// reports directly (Python returns None for isinstance(message.content, str)).
+func TestProviderStrategyBindingParsePlainStringHasNoFallback(t *testing.T) {
+	binding := ProviderStrategyBindingFromSchemaSpec(NewSchemaSpec(weatherSchema()))
+	_, err := binding.Parse(messages.AI("not json at all"))
+	if err == nil || !strings.Contains(err.Error(), "native structured output expected valid JSON") {
+		t.Fatalf("error = %v, want the plain JSON parse failure", err)
+	}
+}
