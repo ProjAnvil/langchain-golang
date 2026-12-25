@@ -768,3 +768,66 @@ func TestLangSmithExplicitStatusWinsOverDerivedStatus(t *testing.T) {
 		t.Fatalf("patches = %#v, want explicit interrupted status", patches)
 	}
 }
+
+// TestLangSmithPatchDropsInputs ports the #42570 contract: inputs are sent
+// when the run is posted and end-of-run patches leave them out by default;
+// LANGSMITH_EXCLUDE_INPUTS_ON_PATCH=false restores the old resend behavior.
+func TestLangSmithPatchDropsInputs(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		env         string
+		wantPatchIn bool
+	}{
+		{"default", "", false},
+		{"explicit_true", "true", false},
+		{"restored", "false", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.env != "" {
+				t.Setenv("LANGSMITH_EXCLUDE_INPUTS_ON_PATCH", tc.env)
+			}
+			server := newLSServer("ok")
+			defer server.Close()
+			tracer := lsTracer(t, server.URL(), nil)
+			ctx := t.Context()
+
+			runID := "aaaaaaaa-0000-0000-0000-00000000000f"
+			for _, event := range []callbacks.Event{
+				lsEvent(callbacks.EventChainStart, "chain", runID, "", lsTS(30), func(e *callbacks.Event) {
+					e.Input = map[string]any{"question": "go"}
+				}),
+				lsEvent(callbacks.EventChainEnd, "chain", runID, "", lsTS(31), func(e *callbacks.Event) {
+					e.Output = "GOGO"
+				}),
+			} {
+				if err := tracer.HandleEvent(ctx, event); err != nil {
+					t.Fatalf("HandleEvent returned %v, want always nil", err)
+				}
+			}
+			if err := tracer.Flush(ctx); err != nil {
+				t.Fatalf("Flush: %v", err)
+			}
+			if err := tracer.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+
+			body := server.lastBody(t)
+			posts, patches := lsRuns(t, body, "post"), lsRuns(t, body, "patch")
+			if len(posts) != 1 || len(patches) != 1 {
+				t.Fatalf("post=%d patch=%d, want 1/1", len(posts), len(patches))
+			}
+			if got := posts[0]["inputs"].(map[string]any)["question"]; got != "go" {
+				t.Fatalf("post inputs question = %v, want go (inputs ride the post)", got)
+			}
+			_, patchHasInputs := patches[0]["inputs"]
+			if patchHasInputs != tc.wantPatchIn {
+				t.Fatalf("patch carries inputs = %v, want %v", patchHasInputs, tc.wantPatchIn)
+			}
+			// Outputs ride the patch either way — dropping inputs never drops
+			// the run's results or errors.
+			if patches[0]["outputs"] != "GOGO" {
+				t.Fatalf("patch outputs = %v, want GOGO", patches[0]["outputs"])
+			}
+		})
+	}
+}

@@ -402,7 +402,9 @@ func (t *LangChainTracer) handleStart(event callbacks.Event) {
 // handleEnd fills outputs/error/end time on the live run and queues the patch
 // snapshot. Outputs is eagerly serialized for the same ownership reason as
 // handleStart's Inputs, and the snapshot copy happens under the lock so the
-// run's fields cannot change mid-copy.
+// run's fields cannot change mid-copy. The patch snapshot drops Inputs by
+// default — they were already sent when the run was posted (#42570); see
+// excludeInputsOnPatch.
 func (t *LangChainTracer) handleEnd(event callbacks.Event) {
 	outputs := t.eagerTraceJSON(event.Output)
 	t.mu.Lock()
@@ -421,6 +423,15 @@ func (t *LangChainTracer) handleEnd(event callbacks.Event) {
 		run.EndTime = &endTime
 		delete(t.runMap, event.RunID)
 		copied := *run
+		if excludeInputsOnPatch() {
+			// Inputs were sent when the run was posted; serializing and
+			// sending them again on every update doubles the work for agents
+			// with long chat histories (Python #42570). Go's inputs are the
+			// immutable snapshot taken at handleStart, so there is no
+			// replaced-after-start case to resend — dropping the field (the
+			// omitempty on Run.Inputs omits it) follows Python's new default.
+			copied.Inputs = nil
+		}
 		snapshot = &copied
 	}
 	t.mu.Unlock()
@@ -428,6 +439,18 @@ func (t *LangChainTracer) handleEnd(event callbacks.Event) {
 		return // end for an unknown or already-ended run: nothing to update
 	}
 	t.enqueue(runOperation{patch: true, run: snapshot})
+}
+
+// excludeInputsOnPatch reports whether end-of-run patches leave inputs out,
+// mirroring Python's `run.patch(exclude_inputs=None)` default with the
+// LANGSMITH_EXCLUDE_INPUTS_ON_PATCH escape hatch (#42570): unset or truthy
+// excludes them; "false" (anything is_truish rejects) restores the old
+// behavior of resending inputs on every update.
+func excludeInputsOnPatch() bool {
+	if value := strings.TrimSpace(os.Getenv("LANGSMITH_EXCLUDE_INPUTS_ON_PATCH")); value != "" {
+		return isTruthyEnv(value)
+	}
+	return true
 }
 
 // eagerTraceJSON pre-serializes value into its exact wire form so the Run (and
