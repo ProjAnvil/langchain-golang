@@ -77,6 +77,16 @@ import (
 // keeps behaving like plain message-list state for its whole life and never
 // writes a transcript.
 //
+// Each entry carries the text thread search should match for its message
+// (#10282, langgraph 1.3.6): by default a human or AI message's text (so
+// tool output and tool-call arguments stay out); NewTranscriptChannel's
+// searchText option chooses per entry (return "" to leave one out), and nil
+// searches nothing (Python's search_text=None). The graph layer has no
+// channel-equality check like Python's __eq__ (which treats two inline
+// lambdas as equal because re-evaluated annotations rebuild them); Go's
+// channelProtos map is built once per compiled graph, so schemas cannot
+// disagree the way Python's can.
+//
 // Divergence from Python — in-place edits and deep copies: Python keeps a
 // deep copy of each message as it was last written (nodes can mutate message
 // objects in place, including before a background put serializes them) and
@@ -122,16 +132,51 @@ type TranscriptChannel struct {
 	// value). Go's Channel.FromCheckpoint cannot return an error, so the
 	// refusal surfaces from Get/Update/Checkpoint on the restored channel.
 	restoreErr error
+	// searchText chooses each entry's search text (Python's _search_text,
+	// #10282): nil searches nothing (Python's search_text=None), and the
+	// default is messageText. Carried by Copy and FromCheckpoint.
+	searchText func(any) string
 }
 
-// NewTranscriptChannel returns the beta TranscriptChannel prototype. See the
+// messageText is the default search text: a human or AI message's text, and
+// "" for anything else (Python's _message_text, where `.text or None`
+// collapses empty text to None — Go's empty string carries that None).
+func messageText(m any) string {
+	msg, ok := m.(messages.Message)
+	if !ok {
+		return ""
+	}
+	if msg.Role != messages.RoleHuman && msg.Role != messages.RoleAI {
+		return ""
+	}
+	return messages.Text(msg)
+}
+
+// NewTranscriptChannel returns the beta TranscriptChannel prototype with the
+// default per-entry search text (a human or AI message's text). See the
 // type's doc comment for the beta and export-status notes. Like Python, a
 // fresh channel already holds an empty list: is_available() is
 // unconditionally true and get() returns [] (transcript.py:228-229), so the
 // channel is part of a fresh thread's state values instead of being omitted
 // until its first write.
 func NewTranscriptChannel() *TranscriptChannel {
-	return &TranscriptChannel{value: []messages.Message{}}
+	return newTranscriptChannel(messageText)
+}
+
+// NewTranscriptChannelWithSearchText returns the beta TranscriptChannel
+// prototype with a custom per-entry search text (Python's
+// `TranscriptChannel(typ, *, search_text=...)`, #10282): searchText is
+// called with each stored message and its return value is stored as the
+// entry's search text; nil searches nothing (Python's search_text=None, so
+// every entry is left out of thread search).
+func NewTranscriptChannelWithSearchText(searchText func(any) string) *TranscriptChannel {
+	return newTranscriptChannel(searchText)
+}
+
+// newTranscriptChannel builds the prototype with searchText's empty-list
+// initialization.
+func newTranscriptChannel(searchText func(any) string) *TranscriptChannel {
+	return &TranscriptChannel{value: []messages.Message{}, searchText: searchText}
 }
 
 // IsTranscript reports whether ch is a *TranscriptChannel. The graph layer
@@ -181,6 +226,13 @@ func (c *TranscriptChannel) Update(values []any) (bool, error) {
 			Channel: "Transcript",
 			Reason:  fmt.Sprintf("needs a list of messages, got %T", newV),
 		}
+	}
+	if len(msgs) == 0 && c.transcriptID == "" {
+		// Still empty with nothing stored: no version, so a load has no
+		// history to replay (#10221) — and a new TranscriptChannel thread
+		// whose replay finds no messages still starts a transcript on its
+		// first non-empty write.
+		return false, nil
 	}
 	k := c.firstChange(msgs)
 	if k < 0 {
@@ -309,10 +361,16 @@ func (c *TranscriptChannel) Checkpoint() (any, bool) {
 	forked := c.savedID != "" && c.transcriptID != c.savedID
 	entries := make([]checkpoint.TranscriptEntry, 0, len(msgs)-c.base)
 	for i, m := range msgs[c.base:] {
+		searchText := ""
+		if c.searchText != nil {
+			// Python: `self._search_text(m) if self._search_text else None`.
+			searchText = c.searchText(m)
+		}
 		entries = append(entries, checkpoint.TranscriptEntry{
-			Seq:       c.base + 1 + i,
-			MessageID: m.ID,
-			Value:     m,
+			Seq:        c.base + 1 + i,
+			MessageID:  m.ID,
+			Value:      m,
+			SearchText: searchText,
 		})
 	}
 	w := checkpoint.TranscriptWrite{
@@ -336,7 +394,7 @@ func (c *TranscriptChannel) Checkpoint() (any, bool) {
 // from Get/Update/Checkpoint of the restored channel, and the graph layer's
 // restore hydration resolves pointers before this method ever sees them).
 func (c *TranscriptChannel) FromCheckpoint(value any) Channel {
-	newc := &TranscriptChannel{value: []messages.Message{}}
+	newc := &TranscriptChannel{value: []messages.Message{}, searchText: c.searchText}
 	if value == nil {
 		return newc
 	}
@@ -380,7 +438,7 @@ func (c *TranscriptChannel) FromCheckpoint(value any) Channel {
 			"channels: TranscriptChannel holds a transcript pointer; restore it from the saver's GetTranscript result")
 	case *checkpoint.TranscriptRef:
 		if v == nil {
-			return &TranscriptChannel{value: []messages.Message{}}
+			return newc
 		}
 		newc.restoreErr = fmt.Errorf(
 			"channels: TranscriptChannel holds a transcript pointer; restore it from the saver's GetTranscript result")

@@ -39,10 +39,17 @@ import (
 // transcripts. A writer that rewrites or forks must copy each entry it keeps
 // with the MessageID it has in the parent, edited or not. Savers need not
 // check this.
+//
+// SearchText is the entry's text for thread search; the empty string is
+// Python's None, which leaves it out. A saver that offers search stores it
+// as given, so search never decodes values; other savers may drop it
+// (Python #10282, langgraph 1.3.6 — the entry became a four-field tuple and
+// the pin on langgraph-checkpoint rose to 4.4.2).
 type TranscriptEntry struct {
-	Seq       int
-	MessageID string
-	Value     any
+	Seq        int
+	MessageID  string
+	Value      any
+	SearchText string
 }
 
 // TranscriptRef is a pointer to a transcript, stored as the checkpoint's

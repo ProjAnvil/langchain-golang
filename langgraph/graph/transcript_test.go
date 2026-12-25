@@ -151,20 +151,30 @@ func (s *recordingSaver) latestRef(t *testing.T, cfg checkpoint.Config) checkpoi
 }
 
 // schemaKind picks the messages channel registration (transcript vs plain
-// reducer) — the fixtures' State/PlainState pair.
+// reducer) — the fixtures' State/PlainState pair, plus the DeltaState shape
+// of the #10221 switch tests.
 type schemaKind int
 
 const (
 	schemaTranscript schemaKind = iota
 	schemaPlain
+	// schemaDelta registers messages as a DeltaChannel (Python's DeltaState
+	// with _messages_delta_reducer). The high snapshot frequency keeps writes
+	// as deltas, exercising the ancestor walk on switch.
+	schemaDelta
 )
 
 func (k schemaKind) apply(g *StateGraph) {
-	if k == schemaTranscript {
+	switch k {
+	case schemaTranscript:
 		g.AddChannel("messages", channels.NewTranscriptChannel())
-		return
+	case schemaDelta:
+		g.AddChannel("messages", channels.NewDeltaChannel(
+			channels.BatchFromReducer(channels.MessagesReducer),
+			func() any { return []messages.Message{} }, 10))
+	default:
+		g.AddReducer("messages", channels.Reducer(channels.MessagesReducer))
 	}
-	g.AddReducer("messages", channels.Reducer(channels.MessagesReducer))
 }
 
 type graphBuilder func(g *StateGraph)
@@ -1597,5 +1607,121 @@ func TestTranscriptGraphBrokenTranscriptReadFailsTheRun(t *testing.T) {
 	// UpdateState too.
 	if _, err := g.UpdateState(context.Background(), cfg, map[string]any{"messages": []messages.Message{msgH("x")}}, "first"); err == nil || !strings.Contains(err.Error(), "transcript read failed") {
 		t.Fatalf("UpdateState error = %v, want the transcript read failure", err)
+	}
+}
+
+// --- #10221: switching channels mid-thread ---
+
+// echoBuilder ports echo: one node appending "echo <last content>".
+func echoBuilder(g *StateGraph) {
+	g.AddNode("reply", func(_ runtime.Runtime, state map[string]any) (any, error) {
+		msgs, _ := state["messages"].([]messages.Message)
+		last := msgs[len(msgs)-1]
+		return map[string]any{"messages": []messages.Message{
+			messages.AI("echo " + last.Content),
+		}}, nil
+	})
+	g.AddEdge(types.START, "reply")
+	g.AddEdge("reply", types.END)
+}
+
+// echoContents reads a thread's message contents through GetState (Python's
+// contents()).
+func echoContents(t *testing.T, g *CompiledGraph, cfg checkpoint.Config) []string {
+	t.Helper()
+	snap, err := g.GetState(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("GetState: %v", err)
+	}
+	msgs, _ := snap.Values["messages"].([]messages.Message)
+	out := make([]string, 0, len(msgs))
+	for _, m := range msgs {
+		out = append(out, m.Content)
+	}
+	return out
+}
+
+// TestTranscriptGraphThreadKeepsMessagesWhenChannelChanges ports
+// test_a_thread_keeps_its_messages_when_the_channel_changes (#10221): a
+// thread whose `messages` channel switches to or from TranscriptChannel
+// keeps its messages and is never rewritten into a transcript.
+func TestTranscriptGraphThreadKeepsMessagesWhenChannelChanges(t *testing.T) {
+	cases := []struct {
+		name   string
+		before schemaKind
+		after  schemaKind
+	}{
+		{"delta-to-transcript", schemaDelta, schemaTranscript},
+		{"plain-to-transcript", schemaPlain, schemaTranscript},
+		{"transcript-to-delta", schemaTranscript, schemaDelta},
+		{"transcript-to-plain", schemaTranscript, schemaPlain},
+	}
+	want := []string{"one", "echo one", "two", "echo two", "three", "echo three"}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			saver := checkpoint.NewMemorySaver()
+			cfg := checkpoint.Config{ThreadID: "t"}
+			echo := func(k schemaKind) *CompiledGraph {
+				return buildTranscriptGraph(t, echoBuilder, k, saver)
+			}
+			for _, content := range []string{"one", "two"} {
+				invokeTranscript(t, echo(tc.before),
+					map[string]any{"messages": []messages.Message{messages.Human(content)}},
+					Options{ThreadID: "t"})
+			}
+			invokeTranscript(t, echo(tc.after),
+				map[string]any{"messages": []messages.Message{messages.Human("three")}},
+				Options{ThreadID: "t"})
+
+			if got := echoContents(t, echo(tc.after), cfg); !slices.Equal(got, want) {
+				t.Fatalf("contents = %v, want %v", got, want)
+			}
+			if tc.after == schemaTranscript {
+				// The old messages stay where they are: the thread writes no
+				// transcript — the stored value stays a plain list.
+				tup, err := saver.GetTuple(context.Background(), cfg)
+				if err != nil || tup == nil {
+					t.Fatalf("GetTuple: tup=%v err=%v", tup, err)
+				}
+				if _, isRef := checkpoint.AsTranscriptRef(tup.Checkpoint.ChannelValues["messages"]); isRef {
+					t.Fatalf("stored messages = transcript pointer, want a plain list")
+				}
+				if _, isList := tup.Checkpoint.ChannelValues["messages"].([]messages.Message); !isList {
+					t.Fatalf("stored messages = %T, want a plain list",
+						tup.Checkpoint.ChannelValues["messages"])
+				}
+			}
+		})
+	}
+}
+
+// TestTranscriptGraphNewThreadWhoseFirstWriteIsEmptyWritesATranscript ports
+// test_a_new_thread_whose_first_write_is_empty_writes_a_transcript (#10221):
+// an empty first write leaves the thread empty without a version, and the
+// first real write still starts a transcript.
+func TestTranscriptGraphNewThreadWhoseFirstWriteIsEmptyWritesATranscript(t *testing.T) {
+	saver := checkpoint.NewMemorySaver()
+	cfg := checkpoint.Config{ThreadID: "t"}
+	noop := buildTranscriptGraph(t, func(g *StateGraph) {
+		g.AddNode("noop", func(_ runtime.Runtime, _ map[string]any) (any, error) {
+			return map[string]any{"messages": []messages.Message{}}, nil
+		})
+		g.AddEdge(types.START, "noop")
+		g.AddEdge("noop", types.END)
+	}, schemaTranscript, saver)
+	invokeTranscript(t, noop, map[string]any{"messages": []messages.Message{}}, Options{ThreadID: "t"})
+
+	echo := buildTranscriptGraph(t, echoBuilder, schemaTranscript, saver)
+	invokeTranscript(t, echo,
+		map[string]any{"messages": []messages.Message{messages.Human("hi")}},
+		Options{ThreadID: "t"})
+
+	tup, err := saver.GetTuple(context.Background(), cfg)
+	if err != nil || tup == nil {
+		t.Fatalf("GetTuple: tup=%v err=%v", tup, err)
+	}
+	if _, ok := checkpoint.AsTranscriptRef(tup.Checkpoint.ChannelValues["messages"]); !ok {
+		t.Fatalf("stored messages = %#v, want a transcript pointer",
+			tup.Checkpoint.ChannelValues["messages"])
 	}
 }
