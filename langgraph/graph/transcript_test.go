@@ -1725,3 +1725,100 @@ func TestTranscriptGraphNewThreadWhoseFirstWriteIsEmptyWritesATranscript(t *test
 			tup.Checkpoint.ChannelValues["messages"])
 	}
 }
+
+// TestTranscriptGraphGetStateAcrossChannelSwitches covers the read side of
+// #10221 — the reader's schema differs from the writer's while the thread's
+// latest checkpoint still holds the writer's storage form (no invoke of the
+// new schema has replaced it yet).
+func TestTranscriptGraphGetStateAcrossChannelSwitches(t *testing.T) {
+	want := []string{"one", "echo one"}
+
+	t.Run("transcript thread read by a plain schema", func(t *testing.T) {
+		saver := checkpoint.NewMemorySaver()
+		cfg := checkpoint.Config{ThreadID: "t"}
+		invokeTranscript(t, buildTranscriptGraph(t, echoBuilder, schemaTranscript, saver),
+			map[string]any{"messages": []messages.Message{messages.Human("one")}},
+			Options{ThreadID: "t"})
+
+		if got := echoContents(t, buildTranscriptGraph(t, echoBuilder, schemaPlain, saver), cfg); !slices.Equal(got, want) {
+			t.Fatalf("contents = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("transcript thread read by a delta schema", func(t *testing.T) {
+		saver := checkpoint.NewMemorySaver()
+		cfg := checkpoint.Config{ThreadID: "t"}
+		invokeTranscript(t, buildTranscriptGraph(t, echoBuilder, schemaTranscript, saver),
+			map[string]any{"messages": []messages.Message{messages.Human("one")}},
+			Options{ThreadID: "t"})
+
+		if got := echoContents(t, buildTranscriptGraph(t, echoBuilder, schemaDelta, saver), cfg); !slices.Equal(got, want) {
+			t.Fatalf("contents = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("delta thread read by a transcript schema", func(t *testing.T) {
+		saver := checkpoint.NewMemorySaver()
+		cfg := checkpoint.Config{ThreadID: "t"}
+		// One delta superstep, no snapshot yet (frequency 10): the value
+		// lives only in pending writes, so the read walks the history and
+		// restores the channel as a plain list (#10221).
+		invokeTranscript(t, buildTranscriptGraph(t, echoBuilder, schemaDelta, saver),
+			map[string]any{"messages": []messages.Message{messages.Human("one")}},
+			Options{ThreadID: "t"})
+
+		if got := echoContents(t, buildTranscriptGraph(t, echoBuilder, schemaTranscript, saver), cfg); !slices.Equal(got, want) {
+			t.Fatalf("contents = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("transcript-then-delta thread read after the switch", func(t *testing.T) {
+		saver := checkpoint.NewMemorySaver()
+		cfg := checkpoint.Config{ThreadID: "t"}
+		invokeTranscript(t, buildTranscriptGraph(t, echoBuilder, schemaTranscript, saver),
+			map[string]any{"messages": []messages.Message{messages.Human("one")}},
+			Options{ThreadID: "t"})
+		// A delta run appends past the transcript pointer without a
+		// snapshot: the ancestor walk reaches the transcript pointer and
+		// seeds from its entries (#10221).
+		invokeTranscript(t, buildTranscriptGraph(t, twoReplies, schemaDelta, saver),
+			map[string]any{"messages": []messages.Message{messages.Human("two")}},
+			Options{ThreadID: "t"})
+
+		got := echoContents(t, buildTranscriptGraph(t, echoBuilder, schemaDelta, saver), cfg)
+		if !slices.Equal(got, []string{"one", "echo one", "two", "reply 0", "reply 1"}) {
+			t.Fatalf("contents = %v", got)
+		}
+	})
+
+	t.Run("graph without the key leaves the raw pointer alone", func(t *testing.T) {
+		saver := checkpoint.NewMemorySaver()
+		cfg := checkpoint.Config{ThreadID: "t"}
+		invokeTranscript(t, buildTranscriptGraph(t, echoBuilder, schemaTranscript, saver),
+			map[string]any{"messages": []messages.Message{messages.Human("one")}},
+			Options{ThreadID: "t"})
+
+		g := NewStateGraph() // no "messages" channel registered at all
+		g.AddReducer("other", channels.Reducer(channels.MessagesReducer))
+		g.AddNode("noop", func(_ runtime.Runtime, _ map[string]any) (any, error) {
+			return map[string]any{}, nil
+		})
+		g.AddEdge(types.START, "noop")
+		g.AddEdge("noop", types.END)
+		reader, err := g.Compile(WithCheckpointer(saver))
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		snap, err := reader.GetState(context.Background(), cfg)
+		if err != nil {
+			t.Fatalf("GetState: %v", err)
+		}
+		if _, isRef := checkpoint.AsTranscriptRef(snap.Values["messages"]); !isRef {
+			t.Fatalf("messages = %#v, want the raw pointer left as-is", snap.Values["messages"])
+		}
+		if _, err := reader.InvokeWithOptions(context.Background(),
+			map[string]any{"other": []messages.Message{}}, Options{ThreadID: "t"}); err != nil {
+			t.Fatalf("InvokeWithOptions on a graph without the key: %v", err)
+		}
+	})
+}
