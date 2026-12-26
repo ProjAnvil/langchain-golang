@@ -3,8 +3,8 @@
 [![CI](https://github.com/ProjAnvil/langchain-golang/actions/workflows/ci.yml/badge.svg)](https://github.com/ProjAnvil/langchain-golang/actions/workflows/ci.yml)
 [![Go Version](https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go)](https://go.dev/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-3111%20passing-brightgreen)]()
-[![Packages](https://img.shields.io/badge/packages-65-blue)]()
+[![Tests](https://img.shields.io/badge/tests-5197%20passing-brightgreen)]()
+[![Packages](https://img.shields.io/badge/packages-86-blue)]()
 
 **语言:** [English](README.md) | 简体中文
 
@@ -14,12 +14,15 @@
 
 ## 最新动态
 
-**v0.14.0** — deepagents MVP 移植与通道语义补齐：
+**v0.20.0** — Python SDK 追齐（langchain 1.7.1、langchain-core 1.9.6、langchain-anthropic 1.9.3、langgraph 1.3.6）：
 
-- **deepagents**：Python `deepagents` v0.7.38 的 MVP 移植（Tier 1-4）——`deepagents/backends`（Backend 接口、`FilesystemBackend`、带文件 `MapMergeReducer` 的状态型 `StateBackend`）、`deepagents/middleware`（FilesystemMiddleware 的七个文件工具、权限校验、HITL interrupt 派生、同批并行修改保护、SubAgentSpec 编译、`task` 工具的 SubAgentMiddleware），以及 `deepagents.CreateDeepAgent` 在 `agents.CreateAgent` 上组装完整栈（默认状态文件系统、自动添加继承父级工具/middleware 的通用子智能体、模型驱动的默认摘要器、递归上限 9999、checkpointer/store/response-format/state-fields/context-schema 透传）。差异登记见 DIVERGENCES.md（D1-D15 + 待办项）；可运行示例见 `examples/deepagent`（经 partners/openaicompat 使用 Groq，无 `GROQ_API_KEY` 时跳过）。
-- **langgraph/channels**：`BinaryOperator` 通道在首次写入时解包 `Overwrite` 标记，并用内部值作为种子——满足替换语义状态通道（deepagents `files`）的需求；差异说明见 binop 零种子 parity 条目。
+- **partners/anthropic**：支持 Claude Opus 5.6 与 Sonnet 5.6——两个模型的 profile 数据；always-on-thinking 家族从 Fable/Mythos 扩展，请求发出前拒绝非默认采样参数与 disabled thinking，并从 payload 剥离采样三元组；结构化输出在不支持 forced tool_choice 的模型上跳过强制；`schema_enforcement_failed` 停止原因丢弃响应并抛 `OutputParserException`，refusal 仍然优先。
+- **langchain/agents**：原生结构化输出在拼接文本不是合法 JSON 时改从最后一个 text block 解析——带 server tool 的模型会在最终 JSON 块之前写入文本或过期 JSON。
+- **langgraph/channels**：`TranscriptChannel` 的每个 entry 携带各自的搜索文本（默认取 human/AI 消息的文本；可用 `NewTranscriptChannelWithSearchText` 自定义选取；传 nil 表示不参与搜索）。
+- **langgraph/graph**：`messages` 通道在切换到或切换出 `TranscriptChannel` 时保留线程的消息——四个切换方向、运行与读取两条路径均覆盖。
+- **core/tracers**：run 结束时的 LangSmith patch 默认不再重发 inputs（设置 `LANGSMITH_EXCLUDE_INPUTS_ON_PATCH=false` 可恢复旧行为）。
 
-完整历史见 [CHANGELOG](CHANGELOG.md)。
+完整历史见 [CHANGELOG](CHANGELOG.md)。早期里程碑：v0.19.0 主流模式（限速、全局缓存、缓存嵌入、自查询翻译器）、v0.18.0 泛型 `StateGraph` 门面、v0.15.0 deepagents MVP 移植。
 
 ---
 
@@ -48,7 +51,7 @@ Python `create_agent` 的 Go 等价物，构建在 `langgraph/` 运行时之上�
 
 ### 🔄 图运行时 — `langgraph/`
 
-镜像 Python LangGraph 1.2.x 的 Pregel 风格状态图执行器：
+镜像 Python LangGraph 1.3.x 的 Pregel 风格状态图执行器：
 
 - **StateGraph 构建器**，带类型化通道：`LastValue`、`Topic`、`BinaryOperator`、`Ephemeral`、`Barrier`、**`DeltaChannel`**（仅哨兵检查点存储 + 基于计数器的快照节拍）、**`Overwrite`** reducer
 - **检查点**：内存、SQLite（`modernc.org/sqlite`，纯 Go）、PostgreSQL（`pgx/v5`）、Redis（`go-redis/v9`）—— 共享一致性测试套件
@@ -60,7 +63,7 @@ Python `create_agent` 的 Go 等价物，构建在 `langgraph/` 运行时之上�
 
 ### 🧱 核心抽象 — `core/`
 
-31 个包，移植 `langchain_core`：
+34 个包，移植 `langchain_core`：
 
 - **消息**：统一 `Message` 结构体、类型化内容块（文本/图片/音频/视频/文件/推理/引用/工具调用）、工具调用、裁剪、序列化
 - **Runnable 组合（LCEL）**：`Pipe` / `Parallel` / `Branch` / `Fallbacks` / `Retry`，支持 JSON/ASCII/Mermaid 图导出
@@ -266,7 +269,7 @@ API 参考：[pkg.go.dev](https://pkg.go.dev/github.com/projanvil/langchain-gola
 
 ```
 langchain-golang/
-├── core/                      # langchain_core 移植（31 个包）
+├── core/                      # langchain_core 移植（34 个包）
 ├── langgraph/                 # langgraph 移植
 │   ├── channels/              # LastValue, Topic, BinOp, Delta, Overwrite, Barrier, Ephemeral
 │   ├── checkpoint/            # Saver 接口 + MemorySaver

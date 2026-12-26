@@ -3,8 +3,8 @@
 [![CI](https://github.com/ProjAnvil/langchain-golang/actions/workflows/ci.yml/badge.svg)](https://github.com/ProjAnvil/langchain-golang/actions/workflows/ci.yml)
 [![Go Version](https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go)](https://go.dev/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-3111%20passing-brightgreen)]()
-[![Packages](https://img.shields.io/badge/packages-65-blue)]()
+[![Tests](https://img.shields.io/badge/tests-5197%20passing-brightgreen)]()
+[![Packages](https://img.shields.io/badge/packages-86-blue)]()
 
 **Languages:** English | [简体中文](README.zh-CN.md)
 
@@ -14,12 +14,15 @@ A community **Go port** of [LangChain](https://github.com/langchain-ai/langchain
 
 ## What's New
 
-**v0.14.0** — deepagents MVP port and channel parity:
+**v0.20.0** — Python SDK catch-up (langchain 1.7.1, langchain-core 1.9.6, langchain-anthropic 1.9.3, langgraph 1.3.6):
 
-- **deepagents**: MVP port of Python `deepagents` v0.7.38 (Tiers 1-4) — `deepagents/backends` (Backend interface, `FilesystemBackend`, state-backed `StateBackend` with the files `MapMergeReducer`), `deepagents/middleware` (FilesystemMiddleware with seven file tools, permission evaluation, HITL interrupt derivation, same-batch parallel-mutation guard, SubAgentSpec compilation, and `task`-tool SubAgentMiddleware), and `deepagents.CreateDeepAgent` assembling the full stack over `agents.CreateAgent` (state filesystem default, general-purpose subagent auto-add carrying the parent's tools/middleware, model-backed default summarizer, recursion limit 9999, checkpointer/store/response-format/state-fields/context-schema passthrough). Divergence register in DIVERGENCES.md (D1-D15 + parked items); runnable example in `examples/deepagent` (Groq via partners/openaicompat, skips without `GROQ_API_KEY`).
-- **langgraph/channels**: `BinaryOperator` channels unwrap an `Overwrite` marker on a channel's first write, seeding with the inner value — required by replacement-semantics state channels (deepagents `files`); documented under the binop zero-seed parity divergence entry.
+- **partners/anthropic**: Claude Opus 5.6 and Sonnet 5.6 support — model profiles for both; the always-on-thinking family widens from Fable/Mythos, rejecting non-default sampling and disabled thinking before the request is sent and stripping the sampling trio from the payload; structured output skips the forced tool_choice on models that reject it; a `schema_enforcement_failed` stop reason discards the response with an `OutputParserException`, refusals still taking precedence.
+- **langchain/agents**: native structured output parses from the last text block when the joined text is not valid JSON — server-tool models write text or stale JSON ahead of the final JSON block.
+- **langgraph/channels**: `TranscriptChannel` entries carry per-entry search text (default: a human or AI message's text; custom picker via `NewTranscriptChannelWithSearchText`; nil searches nothing).
+- **langgraph/graph**: a thread whose `messages` channel changes to or from `TranscriptChannel` keeps its messages — all four switch directions, on both the run and read paths.
+- **core/tracers**: end-of-run LangSmith patches no longer resend inputs (`LANGSMITH_EXCLUDE_INPUTS_ON_PATCH=false` restores the old behavior).
 
-See the [CHANGELOG](CHANGELOG.md) for the full history.
+See the [CHANGELOG](CHANGELOG.md) for the full history. Earlier milestones: v0.19.0 mainstream patterns (rate limiting, global cache, cached embeddings, self-query translators), v0.18.0 typed `StateGraph` facade, v0.15.0 deepagents MVP port.
 
 ---
 
@@ -48,7 +51,7 @@ The Go equivalent of Python's `create_agent`, built on the `langgraph/` runtime:
 
 ### 🔄 Graph Runtime — `langgraph/`
 
-A Pregel-style state graph executor mirroring Python's LangGraph 1.2.x:
+A Pregel-style state graph executor mirroring Python's LangGraph 1.3.x:
 
 - **StateGraph builder** with typed channels: `LastValue`, `Topic`, `BinaryOperator`, `Ephemeral`, `Barrier`, **`DeltaChannel`** (sentinel-only checkpoint storage with counter-based snapshot cadence), **`Overwrite`** reducer
 - **Checkpointing**: in-memory, SQLite (`modernc.org/sqlite`, pure Go), PostgreSQL (`pgx/v5`), Redis (`go-redis/v9`) — all sharing a conformance suite
@@ -60,7 +63,7 @@ A Pregel-style state graph executor mirroring Python's LangGraph 1.2.x:
 
 ### 🧱 Core Abstractions — `core/`
 
-31 packages porting `langchain_core`:
+34 packages porting `langchain_core`:
 
 - **Messages**: unified `Message` struct, typed content blocks (text/image/audio/video/file/reasoning/citation/tool-call), tool calls, trimming, serialization
 - **Runnable composition (LCEL)**: `Pipe` / `Parallel` / `Branch` / `Fallbacks` / `Retry` with JSON/ASCII/Mermaid graph export
@@ -326,7 +329,7 @@ API reference: [pkg.go.dev](https://pkg.go.dev/github.com/projanvil/langchain-go
 
 ```
 langchain-golang/
-├── core/                      # langchain_core port (31 packages)
+├── core/                      # langchain_core port (34 packages)
 ├── langgraph/                 # langgraph port
 │   ├── channels/              # LastValue, Topic, BinOp, Delta, Overwrite, Barrier, Ephemeral
 │   ├── checkpoint/            # Saver interface + MemorySaver
