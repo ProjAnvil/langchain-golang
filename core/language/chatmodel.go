@@ -89,6 +89,12 @@ type BindToolsOptions struct {
 	// provider default. Providers without a payload field for it ignore it
 	// (see each adapter's godoc).
 	ParallelToolCalls *bool
+	// Strict is the schema-strictness hint Python passes as bind_tools'
+	// strict kwarg (openai base.py:2963-2966: function_calling structured
+	// output binds strict alongside tool_choice). nil means unset (Python
+	// strict=None — the provider default); non-nil values are explicit
+	// hints. Providers without a strict payload field ignore it.
+	Strict *bool
 }
 
 // ToolBinder is the optional capability interface for chat models that accept
@@ -115,6 +121,20 @@ type ToolBinder interface {
 // that does not implement the interface is never checked.
 type FinishSignalChecker interface {
 	RequiresFinishSignal() bool
+}
+
+// DisabledParamsFilterer is the optional capability interface for chat models
+// that must drop bind_tools options the provider has disabled. It mirrors
+// OpenAI's BaseChatOpenAI._filter_disabled_params (base.py:3055-3068), which
+// with_structured_output applies when assembling bind kwargs for
+// function_calling (base.py:2964) and json_schema (base.py:3056): a disabled
+// parameter with a nil value set is dropped entirely, and one whose value set
+// contains the pending value drops just that value. The structured-output
+// assembly site applies the filter after building BindToolsOptions and before
+// BindToolsWithOptions; BindToolsWithOptions itself does NOT filter, matching
+// Python where bind_tools does not filter either.
+type DisabledParamsFilterer interface {
+	FilterDisabledParams(opts BindToolsOptions) BindToolsOptions
 }
 
 // FakeChatModel is a deterministic chat model for unit tests and standard

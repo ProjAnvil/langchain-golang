@@ -27,16 +27,21 @@ func TestCumulativeJSONParserTransform(t *testing.T) {
 	if err != nil {
 		t.Fatalf("transform: %v", err)
 	}
-	if len(got) != 2 {
+	// '{"answer":' repairs to {} (Python's truncation retry), so the first
+	// chunk emits the empty object, matching Python's partial stream.
+	if len(got) != 3 {
 		t.Fatalf("got %#v", got)
 	}
-	first := got[0].(map[string]any)
-	if first["answer"].(jsonNumber).String() != "1" {
-		t.Fatalf("first: %#v", first)
+	if len(got[0].(map[string]any)) != 0 {
+		t.Fatalf("first: %#v", got[0])
 	}
 	second := got[1].(map[string]any)
-	if second["ok"] != true {
+	if second["answer"].(jsonNumber).String() != "1" {
 		t.Fatalf("second: %#v", second)
+	}
+	third := got[2].(map[string]any)
+	if third["ok"] != true {
+		t.Fatalf("third: %#v", third)
 	}
 }
 
@@ -68,7 +73,14 @@ func TestCumulativeJSONParserDiff(t *testing.T) {
 }
 
 func TestParsePartialJSONFence(t *testing.T) {
-	got, ok, err := ParsePartialJSON("```json\n{\"name\":\"Ada\"}\n```")
+	// Python's parse_partial_json has no fence handling; fences are stripped
+	// by parse_json_markdown (utils/json.py:153-177), whose Go counterpart is
+	// extractJSONMarkdown. The composed path must therefore parse a fenced
+	// payload while the bare ParsePartialJSON must not.
+	if _, ok, err := ParsePartialJSON("```json\n{\"name\":\"Ada\"}\n```"); err != nil || ok {
+		t.Fatalf("bare ParsePartialJSON must reject fences: ok=%v err=%v", ok, err)
+	}
+	got, ok, err := ParsePartialJSON(extractJSONMarkdown("```json\n{\"name\":\"Ada\"}\n```"))
 	if err != nil {
 		t.Fatalf("parse partial: %v", err)
 	}
@@ -81,12 +93,17 @@ func TestParsePartialJSONFence(t *testing.T) {
 }
 
 func TestParsePartialJSONIncompleteToken(t *testing.T) {
-	_, ok, err := ParsePartialJSON(`{"answer": tru`)
+	// Python's truncation retry reduces '{"answer": tru' to '{}' — the
+	// incomplete literal is dropped, not rejected (utils/json.py:128-145).
+	got, ok, err := ParsePartialJSON(`{"answer": tru`)
 	if err != nil {
 		t.Fatalf("parse partial: %v", err)
 	}
-	if ok {
-		t.Fatal("expected incomplete token not to parse")
+	if !ok {
+		t.Fatal("expected parse via truncation retry")
+	}
+	if len(got.(map[string]any)) != 0 {
+		t.Fatalf("got %#v", got)
 	}
 }
 
@@ -117,6 +134,9 @@ func TestCumulativeJSONParserContextCanceled(t *testing.T) {
 }
 
 func TestCumulativeJSONParserSkipsUnparseable(t *testing.T) {
+	// Aligned with Python: '{"a": tru' repairs to {} (the truncation retry
+	// drops the incomplete literal), so the first chunk emits the empty
+	// object and the completed text emits {"a": true} — two emissions.
 	parser := CumulativeJSONParser{}
 	got, err := parser.Transform(t.Context(), []string{
 		`{"a": tru`,
@@ -125,11 +145,14 @@ func TestCumulativeJSONParserSkipsUnparseable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("transform: %v", err)
 	}
-	if len(got) != 1 {
+	if len(got) != 2 {
 		t.Fatalf("got %#v", got)
 	}
-	if got[0].(map[string]any)["a"] != true {
-		t.Fatalf("value: %#v", got[0])
+	if len(got[0].(map[string]any)) != 0 {
+		t.Fatalf("first: %#v", got[0])
+	}
+	if got[1].(map[string]any)["a"] != true {
+		t.Fatalf("value: %#v", got[1])
 	}
 }
 
@@ -163,18 +186,6 @@ func TestParsePartialJSONEscapedQuote(t *testing.T) {
 	}
 	if got.(map[string]any)["a"] != `x"` {
 		t.Fatalf("got %#v", got)
-	}
-}
-
-func TestStripJSONFenceEdgeCases(t *testing.T) {
-	if got := stripJSONFence("no fence"); got != "no fence" {
-		t.Fatalf("no fence: %q", got)
-	}
-	if got := stripJSONFence("```json"); got != "```json" {
-		t.Fatalf("single line fence: %q", got)
-	}
-	if got := stripJSONFence("```json\n{}"); got != "{}" {
-		t.Fatalf("unclosed fence: %q", got)
 	}
 }
 

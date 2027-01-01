@@ -113,11 +113,16 @@ func WithPydanticInstructionIndentedSchema(indent bool) PydanticParserOption {
 	}
 }
 
-// Parse validates the model output and decodes it into T.
+// Parse validates the model output and decodes it into T. The text is first
+// run through extractJSONMarkdown so a ```json fenced response parses —
+// without it a fenced payload fails decoding with "invalid character '`'"
+// (Python's pydantic parser receives the same tolerance through
+// parse_json_markdown in the JsonOutputParser lineage,
+// langchain_core/utils/json.py:153-177).
 func (p PydanticParser[T]) Parse(_ context.Context, text string) (T, error) {
 	var zero T
 	var raw any
-	decoder := json.NewDecoder(strings.NewReader(text))
+	decoder := json.NewDecoder(strings.NewReader(extractJSONMarkdown(text)))
 	decoder.UseNumber()
 	if err := decoder.Decode(&raw); err != nil {
 		return zero, &lcerrors.OutputParserException{
@@ -309,7 +314,7 @@ func validateObject(value any, spec schema.Schema, path string) error {
 	if !ok {
 		return fmt.Errorf("%s: expected object, got %T", path, value)
 	}
-	for _, key := range requiredKeys(spec["required"]) {
+	for _, key := range RequiredKeys(spec["required"]) {
 		if _, ok := obj[key]; !ok {
 			return fmt.Errorf("%s.%s: required field missing", path, key)
 		}
@@ -465,7 +470,12 @@ func validateNumber(value any, spec schema.Schema, path string) error {
 	return nil
 }
 
-func requiredKeys(value any) []string {
+// RequiredKeys returns the field names a schema's "required" entry marks as
+// required, accepting both stored forms: []string (schema.Object's encoding)
+// and []any (JSON-decoded schemas, where elements are any-typed strings).
+// Both forms must be honored because a schema decoded from provider JSON
+// carries []any — the former []string-only reading silently skipped those.
+func RequiredKeys(value any) []string {
 	switch typed := value.(type) {
 	case []string:
 		return append([]string(nil), typed...)

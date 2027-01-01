@@ -155,11 +155,17 @@ func TestJSONOutputToolsParserPartialArguments(t *testing.T) {
 		t.Fatalf("parse partial: %v", err)
 	}
 	calls := got.([]ParsedToolCall)
-	if len(calls) != 1 {
+	// Aligned with Python parse_tool_call's partial path
+	// (openai_tools.py:54-58): '{"ok": tru' repairs to {} instead of
+	// failing, so the second call is included with empty args.
+	if len(calls) != 2 {
 		t.Fatalf("calls: %#v", calls)
 	}
 	if calls[0].ID != "call-1" || calls[0].Args["query"] != "golang" {
 		t.Fatalf("call: %#v", calls[0])
+	}
+	if calls[1].ID != "call-2" || len(calls[1].Args) != 0 {
+		t.Fatalf("partial call: %#v", calls[1])
 	}
 }
 

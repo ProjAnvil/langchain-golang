@@ -7,6 +7,7 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -828,7 +829,10 @@ func (d *OutputTokenDetails) UnmarshalJSON(data []byte) error {
 // AddUsage sums two usage metadata field-wise, mirroring Python's add_usage
 // (langchain_core/messages/ai.py:734-790) as applied by
 // add_ai_message_chunks: every count adds, and both detail structs merge by
-// summing; a nil detail side contributes nothing.
+// summing; a nil detail side contributes nothing. Detail extras follow the
+// same all-keys sum as _dict_int_op (langchain_core/utils/usage.py:40-61):
+// ints add and maps recurse, which for the Extras map means the typed fields
+// sum and extras keys sum key-wise.
 func AddUsage(a, b UsageMetadata) UsageMetadata {
 	sum := UsageMetadata{
 		InputTokens:  a.InputTokens + b.InputTokens,
@@ -839,6 +843,7 @@ func AddUsage(a, b UsageMetadata) UsageMetadata {
 		details := &InputTokenDetails{}
 		if a.InputTokenDetails != nil {
 			*details = *a.InputTokenDetails
+			details.Extras = copyExtras(a.InputTokenDetails.Extras)
 		}
 		if b.InputTokenDetails != nil {
 			details.CacheRead += b.InputTokenDetails.CacheRead
@@ -846,6 +851,7 @@ func AddUsage(a, b UsageMetadata) UsageMetadata {
 			details.Audio += b.InputTokenDetails.Audio
 			details.Ephemeral5mInputTokens += b.InputTokenDetails.Ephemeral5mInputTokens
 			details.Ephemeral1hInputTokens += b.InputTokenDetails.Ephemeral1hInputTokens
+			details.Extras = sumExtras(details.Extras, b.InputTokenDetails.Extras)
 		}
 		sum.InputTokenDetails = details
 	}
@@ -853,21 +859,81 @@ func AddUsage(a, b UsageMetadata) UsageMetadata {
 		details := &OutputTokenDetails{}
 		if a.OutputTokenDetails != nil {
 			*details = *a.OutputTokenDetails
+			details.Extras = copyExtras(a.OutputTokenDetails.Extras)
 		}
 		if b.OutputTokenDetails != nil {
 			details.Reasoning += b.OutputTokenDetails.Reasoning
 			details.Audio += b.OutputTokenDetails.Audio
+			details.Extras = sumExtras(details.Extras, b.OutputTokenDetails.Extras)
 		}
 		sum.OutputTokenDetails = details
 	}
 	return sum
 }
 
+// copyExtras detaches an extras map so the summed result never aliases an
+// input (a struct copy alone would share the backing map).
+func copyExtras(extras map[string]any) map[string]any {
+	if extras == nil {
+		return nil
+	}
+	out := make(map[string]any, len(extras))
+	maps.Copy(out, extras)
+	return out
+}
+
+// sumExtras merges b into a key-wise the way _dict_int_op combines the
+// details dicts of two UsageMetadata objects (langchain_core/utils/usage.py:
+// 40-61): integer values add (with the JSON-decode spelling convention of
+// intLike), nested maps recurse, and value shapes Python would reject with
+// ValueError keep the later value — a streaming aggregation cannot fail the
+// whole stream (the documented adaptation on MergeDicts).
+func sumExtras(a, b map[string]any) map[string]any {
+	if len(a) == 0 {
+		if len(b) == 0 {
+			return nil
+		}
+		return copyExtras(b)
+	}
+	out := copyExtras(a)
+	for key, value := range b {
+		existing, present := out[key]
+		if !present {
+			out[key] = value
+			continue
+		}
+		if leftMap, ok := existing.(map[string]any); ok {
+			if rightMap, ok := value.(map[string]any); ok {
+				out[key] = sumExtras(leftMap, rightMap)
+				continue
+			}
+		}
+		if leftInt, ok := intLike(existing); ok {
+			if rightInt, ok := intLike(value); ok {
+				out[key] = int(leftInt + rightInt)
+				continue
+			}
+		}
+		out[key] = value
+	}
+	return out
+}
+
 // MergeDicts merges b into a following Python's merge_dicts semantics
-// (langchain_core/utils/_merge.py:33-64): missing keys fill in, string values
-// concatenate, nested maps recurse. Where Python raises TypeError on
-// unmergeable mismatches, a streaming aggregation cannot fail the whole
-// stream, so the later value wins.
+// (langchain_core/utils/_merge.py:6-95). Missing keys fill in and nil left
+// values adopt the right value, while nil right values are skipped
+// (_merge.py:33-38); equal "index"/"created"/"timestamp" identification keys
+// are last-wins and other ints sum (_merge.py:80-88); string values
+// concatenate except that "index" keeps an "lc_"-prefixed left value and
+// equal "id"/"output_version"/"model_provider" values are kept as-is
+// (_merge.py:45-64); nested maps recurse and lists merge via mergeLists
+// (_merge.py:65-68); equal values pass through (_merge.py:69-70). Where
+// Python raises TypeError on unmergeable mismatches, a streaming aggregation
+// cannot fail the whole stream, so the later value wins.
+//
+// The rule set mirrors the strict utils.MergeDicts port (core/utils/merge.go)
+// but is re-implemented here because core/utils imports core/messages for
+// tool conversion, so the dependency is one-way.
 func MergeDicts(a, b map[string]any) map[string]any {
 	if a == nil {
 		return b
@@ -883,21 +949,258 @@ func MergeDicts(a, b map[string]any) map[string]any {
 		if value == nil {
 			continue
 		}
-		if left, ok := existing.(string); ok {
-			if right, ok := value.(string); ok {
-				out[key] = left + right
-				continue
-			}
+		if merged, ok := mergeDictValue(key, existing, value); ok {
+			out[key] = merged
+			continue
 		}
-		if left, ok := existing.(map[string]any); ok {
-			if right, ok := value.(map[string]any); ok {
-				out[key] = MergeDicts(left, right)
-				continue
-			}
-		}
+		// Python raises TypeError for this shape (_merge.py:39-44, 71-79,
+		// 89-94); keep the later value.
 		out[key] = value
 	}
 	return out
+}
+
+// mergeDictValue applies the merge_dicts rules (_merge.py:39-94) to one key
+// pair, reporting false where Python would raise TypeError.
+func mergeDictValue(key string, existing, value any) (any, bool) {
+	if left, ok := existing.(string); ok {
+		right, ok := value.(string)
+		if !ok {
+			return nil, false
+		}
+		// Identification keys are kept instead of doubled (_merge.py:46-63).
+		if (key == "index" && strings.HasPrefix(left, "lc_")) ||
+			((key == "id" || key == "output_version" || key == "model_provider") && left == right) {
+			return left, true
+		}
+		return left + right, true
+	}
+	if left, ok := existing.(map[string]any); ok {
+		right, ok := value.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		return MergeDicts(left, right), true
+	}
+	if left, ok := existing.([]any); ok {
+		right, ok := value.([]any)
+		if !ok {
+			return nil, false
+		}
+		return mergeLists(left, right), true
+	}
+	// Equal values pass through (_merge.py:69-70) — Python's == compares
+	// numerically across int/float spellings, which the float render matches.
+	if leftNum, leftIsNum := numericAsFloat(existing); leftIsNum {
+		rightNum, rightIsNum := numericAsFloat(value)
+		if !rightIsNum {
+			return nil, false
+		}
+		if leftNum == rightNum {
+			return existing, true
+		}
+		// Unequal ints sum (_merge.py:80-88). JSON decode spells integral
+		// numbers float64 in Go where Python yields int, so the right operand
+		// may be an integral float64 — the same spelling alignment the strict
+		// port applies (core/utils/merge.go coerceNumeric).
+		if leftInt, ok := intLike(existing); ok {
+			if rightInt, ok := intLike(value); ok {
+				if key == "index" || key == "created" || key == "timestamp" {
+					return value, true
+				}
+				return keepIntLike(existing, leftInt+rightInt), true
+			}
+		}
+		return nil, false
+	}
+	return nil, false
+}
+
+// numericAsFloat renders int/int64/float64/json.Number as float64.
+func numericAsFloat(value any) (float64, bool) {
+	switch typed := value.(type) {
+	case int:
+		return float64(typed), true
+	case int64:
+		return float64(typed), true
+	case float64:
+		return typed, true
+	case json.Number:
+		if f, err := typed.Float64(); err == nil {
+			return f, true
+		}
+	}
+	return 0, false
+}
+
+// intLike reports whether the value spells a Python int: Go int, int64, an
+// integral float64 (how JSON decode spells integers) or an integral
+// json.Number. Python's json.loads yields int for integral numbers, so all of
+// these map onto its int-sum rule.
+func intLike(value any) (int64, bool) {
+	switch typed := value.(type) {
+	case int:
+		return int64(typed), true
+	case int64:
+		return typed, true
+	case float64:
+		if typed == float64(int64(typed)) {
+			return int64(typed), true
+		}
+	case json.Number:
+		if n, err := typed.Int64(); err == nil {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+// keepIntLike renders a summed int64 in the left operand's spelling, so the
+// merged value keeps the type the accumulator already carried.
+func keepIntLike(existing any, sum int64) any {
+	switch existing.(type) {
+	case int64:
+		return sum
+	case json.Number:
+		return json.Number(strconv.FormatInt(sum, 10))
+	default:
+		return int(sum)
+	}
+}
+
+// mergeLists merges b into a with Python's merge_lists semantics
+// (langchain_core/utils/_merge.py:98-130), the same rule set as the strict
+// utils.MergeLists port (core/utils/merge.go:93-152; re-implemented here for
+// the one-way core/utils → core/messages dependency): dict elements carrying
+// an "index" (an integral number or an "lc_"-prefixed string) merge into the
+// first existing element with the same index when their ids are not
+// inconsistent (_merge.py:133-156), with the incoming "type" key stripped and
+// non_standard chunks folded (_merge.py:159-176); everything else appends.
+func mergeLists(a, b []any) []any {
+	out := make([]any, 0, len(a)+len(b))
+	out = append(out, a...)
+	for _, element := range b {
+		elementMap, ok := element.(map[string]any)
+		if !ok {
+			out = append(out, element)
+			continue
+		}
+		index, mergeable := mergeableListIndex(elementMap)
+		if !mergeable {
+			out = append(out, element)
+			continue
+		}
+		match := -1
+		for i, existing := range out {
+			existingMap, ok := existing.(map[string]any)
+			if !ok {
+				continue
+			}
+			existingIndex, ok := existingMap["index"]
+			if !ok || !listIndexEqual(existingIndex, index) {
+				continue
+			}
+			// IDs must not be inconsistent (_merge.py:151-155): either side
+			// missing or empty, or both equal.
+			existingID, existingHasID := existingMap["id"]
+			elementID, elementHasID := elementMap["id"]
+			if !existingHasID || !elementHasID || isEmptyListID(existingID) ||
+				isEmptyListID(elementID) || reflect.DeepEqual(existingID, elementID) {
+				match = i
+				break
+			}
+		}
+		if match < 0 {
+			out = append(out, element)
+			continue
+		}
+		existingMap := out[match].(map[string]any)
+		out[match] = MergeDicts(existingMap, mergeListPayload(existingMap, elementMap))
+	}
+	return out
+}
+
+// mergeableListIndex reports whether the element's "index" makes it
+// mergeable (_merge.py:133-142).
+func mergeableListIndex(e map[string]any) (any, bool) {
+	index, ok := e["index"]
+	if !ok {
+		return nil, false
+	}
+	if _, ok := intLike(index); ok {
+		return index, true
+	}
+	if text, ok := index.(string); ok && strings.HasPrefix(text, "lc_") {
+		return index, true
+	}
+	return nil, false
+}
+
+// listIndexEqual compares index values across the numeric Go spellings,
+// matching Python's e_left["index"] == e["index"] (0 == 0.0).
+func listIndexEqual(a, b any) bool {
+	af, aOK := numericAsFloat(a)
+	bf, bOK := numericAsFloat(b)
+	if aOK && bOK {
+		return af == bf
+	}
+	aText, aIsText := a.(string)
+	bText, bIsText := b.(string)
+	return aIsText && bIsText && aText == bText
+}
+
+func isEmptyListID(value any) bool {
+	if value == nil {
+		return true
+	}
+	text, ok := value.(string)
+	return ok && text == ""
+}
+
+// mergeListPayload prepares an incoming indexed dict for merging into an
+// existing entry (_merge.py:159-176): a "non_standard" incoming chunk folds
+// its "value" into "extras" (standard existing entry) or into "value"
+// (non_standard existing entry, keeping the index); otherwise the incoming
+// "type" key is stripped so it does not overwrite the existing one.
+func mergeListPayload(existing map[string]any, incoming map[string]any) map[string]any {
+	existingType, hasExistingType := existing["type"].(string)
+	incomingType, _ := incoming["type"].(string)
+	incomingValue, hasIncomingValue := incoming["value"]
+	if hasExistingType && existingType != "" && incomingType == "non_standard" && hasIncomingValue {
+		valueMap, _ := incomingValue.(map[string]any)
+		if existingType != "non_standard" {
+			// standard + non_standard
+			extras := map[string]any{}
+			for key, value := range valueMap {
+				if key != "type" {
+					extras[key] = value
+				}
+			}
+			return map[string]any{"extras": extras}
+		}
+		// non_standard + non_standard
+		values := map[string]any{}
+		for key, value := range valueMap {
+			if key != "type" {
+				values[key] = value
+			}
+		}
+		newElement := map[string]any{"value": values}
+		if index, ok := incoming["index"]; ok {
+			newElement["index"] = index
+		}
+		return newElement
+	}
+	if _, hasType := incoming["type"]; hasType {
+		newElement := make(map[string]any, len(incoming))
+		for key, value := range incoming {
+			if key != "type" {
+				newElement[key] = value
+			}
+		}
+		return newElement
+	}
+	return incoming
 }
 
 // PreferMessageChunkID applies Python's chunk-id precedence from

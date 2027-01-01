@@ -553,22 +553,70 @@ func TestBindOptionsJSONModeRejectsStrict(t *testing.T) {
 	}
 }
 
-// Models without the JSONMode capability are rejected at bind time. Python's
-// langchain-anthropic instead warns and silently falls back to json_schema;
-// Go surfaces the mismatch loudly (documented divergence).
-func TestBindOptionsJSONModeRequiresJSONModeCapability(t *testing.T) {
+// Models without the JSONMode capability but with StructuredOutput (the
+// anthropic shape) degrade: Python's langchain-anthropic warns and falls back
+// to method="json_schema" (chat_models.py:3366-3368); Go rewrites the method
+// the same way. The rewritten method is then validated like any json_schema
+// request — an empty schema after the degrade is Python's wording error.
+func TestBindOptionsJSONModeDegradesToJSONSchema(t *testing.T) {
+	recorded := &structuredCall{}
 	model := testStructuredModel{
-		capabilities: language.ChatModelCapabilities{StructuredOutput: true},
+		response: messages.AI(`{"name":"Ada","age":37}`),
+		capabilities: language.ChatModelCapabilities{
+			StructuredOutput: true,
+		},
+		recorded: recorded,
 	}
+	runnable, err := BindOptions[testStructuredModel, person](model, Options{
+		Schema: personSchema(),
+		Method: MethodJSONMode,
+	})
+	if err != nil {
+		t.Fatalf("expected degrade to json_schema, got error: %v", err)
+	}
+	got, err := runnable.Invoke(t.Context(), []messages.Message{messages.Human("extract person")})
+	if err != nil {
+		t.Fatalf("invoke after degrade: %v", err)
+	}
+	if got.Name != "Ada" || got.Age != 37 {
+		t.Fatalf("parsed: %+v", got)
+	}
+	if recorded.name != "structured_output" || recorded.strict {
+		// WithStructuredOutput applied => the request ran the json_schema path
+		// (strict=false: the json_mode Options carried no strict hint).
+		t.Fatalf("expected json_schema configuration, recorded: %+v", *recorded)
+	}
+}
+
+// A model supporting neither JSON mode nor structured output is still
+// rejected — the degrade only covers the anthropic shape
+// (StructuredOutput ∧ ¬JSONMode).
+func TestBindOptionsJSONModeRequiresSomeCapability(t *testing.T) {
+	model := testStructuredModel{}
 	_, err := BindOptions[testStructuredModel, person](model, Options{
 		Schema: personSchema(),
 		Method: MethodJSONMode,
 	})
 	if err == nil {
-		t.Fatal("expected error for a model without JSON mode support")
+		t.Fatal("expected error for a model without JSON mode or structured output support")
 	}
 	if !strings.Contains(err.Error(), "JSON mode") {
 		t.Fatalf("error should mention JSON mode: %v", err)
+	}
+}
+
+// After the json_mode → json_schema degrade the unified validation applies:
+// an empty schema is rejected with Python's wording (ollama
+// chat_models.py:1740-1745).
+func TestBindOptionsJSONModeDegradeRequiresSchema(t *testing.T) {
+	model := testStructuredModel{
+		capabilities: language.ChatModelCapabilities{StructuredOutput: true},
+	}
+	_, err := BindOptions[testStructuredModel, person](model, Options{
+		Method: MethodJSONMode,
+	})
+	if err == nil || !strings.Contains(err.Error(), "schema must be specified") {
+		t.Fatalf("expected schema-required error after degrade, got %v", err)
 	}
 }
 
