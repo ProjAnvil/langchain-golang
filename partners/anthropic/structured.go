@@ -220,7 +220,7 @@ func transformSchema(jsonSchema schema.Schema) (schema.Schema, error) {
 		strictSchema["allOf"] = transformed
 	} else if !hasLiterals {
 		if typeValue == nil {
-			return nil, fmt.Errorf(
+			return nil, fmt.Errorf( //nolint:staticcheck // ST1005: message text mirrors the Python SDK verbatim
 				"Schema must have a 'type', 'anyOf', 'oneOf', or 'allOf' field, " +
 					"or a 'const' or non-empty 'enum' of strings, numbers, " +
 					"booleans, or null.")
@@ -871,7 +871,7 @@ func dropUnsupportedRootCompositionTools(
 func allToolsDroppedError(total int, dropped []string) error {
 	sorted := slices.Clone(dropped)
 	slices.Sort(sorted)
-	return fmt.Errorf(
+	return fmt.Errorf( //nolint:staticcheck // ST1005: message text mirrors the Python SDK verbatim
 		"All %d bound tool(s) use a top-level %s in their input_schema, "+
 			"which the Anthropic API rejects: %v. No tool is left for the model "+
 			"to call. If you control the schema, move the combinator under "+
@@ -916,7 +916,7 @@ func reconcileDroppedToolChoice(
 		return nil
 	}
 	if choiceType == "tool" && slices.Contains(dropped, choiceName) {
-		return fmt.Errorf(
+		return fmt.Errorf( //nolint:staticcheck // ST1005: message text mirrors the Python SDK verbatim
 			"tool_choice forces %q, but that tool was dropped because its "+
 				"input_schema uses a top-level %s, which the Anthropic API "+
 				"rejects. Stop forcing it, or -- if you control the schema -- "+
@@ -928,7 +928,7 @@ func reconcileDroppedToolChoice(
 	if choiceType == "any" {
 		sorted := slices.Clone(dropped)
 		slices.Sort(sorted)
-		return fmt.Errorf(
+		return fmt.Errorf( //nolint:staticcheck // ST1005: message text mirrors the Python SDK verbatim
 			"tool_choice='any' forces the model to call a tool, but %v were "+
 				"dropped because their input_schema uses a top-level %s, which "+
 				"the Anthropic API rejects, so the model can no longer call "+

@@ -307,12 +307,8 @@ func TestFunctionalAdapterIdentityAndErrors(t *testing.T) {
 	failing := DynamicPrompt(func(ctx context.Context, request middleware.ModelRequest) (any, error) {
 		return nil, errors.New("prompt exploded")
 	})
-	hook, ok := failing.(WrapModelCallHook)
-	if !ok {
-		t.Fatalf("adapter = %T, want a WrapModelCallHook", failing)
-	}
 	model := &sequenceModel{responses: []messages.Message{messages.AI("done")}}
-	agent, err := CreateAgent(model, nil, WithAgentMiddleware(hook))
+	agent, err := CreateAgent(model, nil, WithAgentMiddleware(failing))
 	if err != nil {
 		t.Fatalf("create agent: %v", err)
 	}

@@ -616,7 +616,7 @@ func validateMethod[M JSONSchemaModel[M]](model M, opts Options) (Options, error
 	switch opts.Method {
 	case "", MethodJSONSchema:
 		if len(opts.Schema) == 0 {
-			return opts, fmt.Errorf(
+			return opts, fmt.Errorf( //nolint:staticcheck // ST1005: message text mirrors the Python SDK verbatim
 				"schema must be specified when method is not 'json_mode'. Received None.")
 		}
 		if !model.Capabilities().StructuredOutput {
@@ -624,7 +624,7 @@ func validateMethod[M JSONSchemaModel[M]](model M, opts Options) (Options, error
 		}
 	case MethodFunctionCalling:
 		if len(opts.Schema) == 0 {
-			return opts, fmt.Errorf(
+			return opts, fmt.Errorf( //nolint:staticcheck // ST1005: message text mirrors the Python SDK verbatim
 				"schema must be specified when method is not 'json_mode'. Received None.")
 		}
 		if !model.Capabilities().ToolCalling {

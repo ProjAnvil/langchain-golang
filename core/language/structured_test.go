@@ -318,7 +318,6 @@ func TestInvokeStructuredTopLevelArray(t *testing.T) {
 type nativeStreamChatModel struct {
 	*FakeChatModel
 	streamStructuredCalled bool
-	streamCalled           bool
 }
 
 func (m *nativeStreamChatModel) StreamStructured(

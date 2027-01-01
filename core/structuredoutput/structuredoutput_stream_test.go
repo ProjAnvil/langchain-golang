@@ -34,9 +34,7 @@ type streamModelRecorder struct {
 	bindToolCounts          []int
 	streamSchemas           []schema.Schema
 	streamOnJSONMode        int
-	streamOnConfigured      int
 	invokeMetadata          []map[string]any
-	parsedKwargs            bool
 }
 
 type recordedStructuredCall struct {
