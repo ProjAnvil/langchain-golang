@@ -19,6 +19,7 @@ var fallbackModelsWithStructuredOutput = []*regexp.Regexp{
 	regexp.MustCompile(`(^|[/:.])gpt-5\.4(-\d{4}-\d{2}-\d{2})?($|[/:])`),
 	regexp.MustCompile(`(^|[/:.])gpt-5\.4-(mini|nano)($|[-/:])`),
 	regexp.MustCompile(`(^|[/:.])gpt-5\.5($|[-/:])`),
+	regexp.MustCompile(`(^|[/:.])gpt-6-(astra|luna|sol)($|[-/:])`),
 	regexp.MustCompile(`(^|[/:.])claude-(fable|mythos)-5(?:-\d{8})?(?:-v\d(?::\d)?)?($|[/:])`),
 	regexp.MustCompile(`(^|[/:.])claude-haiku-4-5(?:-\d{8})?(?:-v\d(?::\d)?)?($|[/:])`),
 	regexp.MustCompile(`(^|[/:.])claude-opus-4-(5|6|7|8)(?:-\d{8})?(?:-v\d(?::\d)?)?($|[/:])`),

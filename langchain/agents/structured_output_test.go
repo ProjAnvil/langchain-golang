@@ -146,18 +146,38 @@ func TestAutoStrategy(t *testing.T) {
 	}
 }
 
-// TestAutoStrategy_SelectsTool covers AutoStrategy.Resolve's capability-based
-// dispatch: ToolCalling models select ToolStrategy, StructuredOutput-only
-// models select ProviderStrategy, and models supporting neither surface a typed
-// *StructuredOutputUnsupportedError. Mirrors the brief's required test name.
-func TestAutoStrategy_SelectsTool(t *testing.T) {
+// TestAutoStrategy_SelectsProviderFirst covers AutoStrategy.Resolve's
+// provider-first dispatch (factory.py:1430-1434): a model whose profile
+// declares structured output selects ProviderStrategy even when it also
+// supports tool calling; a model without the provider path falls back to
+// ToolStrategy unconditionally — never an error, matching Python where a
+// capability-less model only fails later at bind_tools time.
+func TestAutoStrategy_SelectsProviderFirst(t *testing.T) {
 	schemaSpec := weatherSchema()
 
-	t.Run("tool_calling_model_selects_tool_strategy", func(t *testing.T) {
+	t.Run("provider_support_wins_over_tool_calling", func(t *testing.T) {
 		auto := NewAutoStrategy(schemaSpec)
 		model := language.NewFakeChatModel(language.WithCapabilities(language.ChatModelCapabilities{
 			ToolCalling:      true,
 			StructuredOutput: true,
+		}))
+		resolved, err := auto.Resolve(model)
+		if err != nil {
+			t.Fatalf("Resolve: unexpected error: %v", err)
+		}
+		providerStrategy, ok := resolved.(ProviderStrategy)
+		if !ok {
+			t.Fatalf("expected ProviderStrategy (provider-first), got %T", resolved)
+		}
+		if !reflect.DeepEqual(providerStrategy.Schema, schemaSpec) {
+			t.Fatalf("ProviderStrategy schema mismatch: got %#v", providerStrategy.Schema)
+		}
+	})
+
+	t.Run("tool_calling_only_model_selects_tool_strategy", func(t *testing.T) {
+		auto := NewAutoStrategy(schemaSpec)
+		model := language.NewFakeChatModel(language.WithCapabilities(language.ChatModelCapabilities{
+			ToolCalling: true,
 		}))
 		resolved, err := auto.Resolve(model)
 		if err != nil {
@@ -172,66 +192,26 @@ func TestAutoStrategy_SelectsTool(t *testing.T) {
 		}
 	})
 
-	t.Run("tool_calling_takes_precedence_over_structured_output", func(t *testing.T) {
+	t.Run("neither_capability_falls_back_to_tool_strategy", func(t *testing.T) {
 		auto := NewAutoStrategy(schemaSpec)
-		model := language.NewFakeChatModel(language.WithCapabilities(language.ChatModelCapabilities{
-			ToolCalling:      true,
-			StructuredOutput: true,
-		}))
+		model := language.NewFakeChatModel(language.WithCapabilities(language.ChatModelCapabilities{}))
 		resolved, err := auto.Resolve(model)
 		if err != nil {
-			t.Fatalf("Resolve: unexpected error: %v", err)
+			t.Fatalf("Resolve: unexpected error for no-capability model: %v", err)
 		}
 		if _, ok := resolved.(ToolStrategy); !ok {
-			t.Fatalf("expected ToolStrategy to win when both capabilities are set, got %T", resolved)
+			t.Fatalf("expected ToolStrategy fallback, got %T", resolved)
 		}
 	})
 
-	t.Run("structured_output_only_model_selects_provider_strategy", func(t *testing.T) {
-		auto := NewAutoStrategy(schemaSpec)
-		model := language.NewFakeChatModel(language.WithCapabilities(language.ChatModelCapabilities{
-			ToolCalling:      false,
-			StructuredOutput: true,
-		}))
-		resolved, err := auto.Resolve(model)
-		if err != nil {
-			t.Fatalf("Resolve: unexpected error: %v", err)
-		}
-		providerStrategy, ok := resolved.(ProviderStrategy)
-		if !ok {
-			t.Fatalf("expected ProviderStrategy, got %T", resolved)
-		}
-		if !reflect.DeepEqual(providerStrategy.Schema, schemaSpec) {
-			t.Fatalf("ProviderStrategy schema mismatch: got %#v", providerStrategy.Schema)
-		}
-	})
-
-	t.Run("neither_capability_returns_typed_error", func(t *testing.T) {
-		auto := NewAutoStrategy(schemaSpec)
-		model := language.NewFakeChatModel(language.WithCapabilities(language.ChatModelCapabilities{
-			ToolCalling:      false,
-			StructuredOutput: false,
-		}))
-		resolved, err := auto.Resolve(model)
-		if err == nil {
-			t.Fatalf("expected error, got resolved value %T", resolved)
-		}
-		if _, ok := errors.AsType[*StructuredOutputUnsupportedError](err); !ok {
-			t.Fatalf("expected *StructuredOutputUnsupportedError, got %T (%v)", err, err)
-		}
-		if resolved != nil {
-			t.Fatalf("expected nil resolved strategy on error, got %T", resolved)
-		}
-	})
-
-	t.Run("nil_model_returns_typed_error", func(t *testing.T) {
+	t.Run("nil_model_falls_back_to_tool_strategy", func(t *testing.T) {
 		auto := NewAutoStrategy(schemaSpec)
 		resolved, err := auto.Resolve(nil)
-		if err == nil {
-			t.Fatalf("expected error, got resolved value %T", resolved)
+		if err != nil {
+			t.Fatalf("Resolve(nil): unexpected error: %v", err)
 		}
-		if _, ok := errors.AsType[*StructuredOutputUnsupportedError](err); !ok {
-			t.Fatalf("expected *StructuredOutputUnsupportedError, got %T (%v)", err, err)
+		if _, ok := resolved.(ToolStrategy); !ok {
+			t.Fatalf("expected ToolStrategy fallback for nil model, got %T", resolved)
 		}
 	})
 }
@@ -521,24 +501,6 @@ func TestToolStrategyWithHandleErrors(t *testing.T) {
 	}
 }
 
-func TestStructuredOutputUnsupportedErrorMessage(t *testing.T) {
-	nilModelErr := NewStructuredOutputUnsupportedError(nil)
-	if !strings.Contains(nilModelErr.Error(), "neither tool calling nor structured output") {
-		t.Fatalf("unexpected message for nil model: %q", nilModelErr.Error())
-	}
-
-	modelErr := NewStructuredOutputUnsupportedError(language.NewFakeChatModel())
-	if !strings.Contains(modelErr.Error(), "FakeChatModel") {
-		t.Fatalf("expected model type in message, got %q", modelErr.Error())
-	}
-
-	// A nil receiver must not panic and reads like the nil-model case.
-	var nilErr *StructuredOutputUnsupportedError
-	if got := nilErr.Error(); !strings.Contains(got, "neither tool calling nor structured output") {
-		t.Fatalf("unexpected message for nil receiver: %q", got)
-	}
-}
-
 func TestOutputToolBindingFromSchemaSpecEmptyName(t *testing.T) {
 	spec := NewSchemaSpec(weatherSchema(), WithSchemaName(""))
 	if _, err := OutputToolBindingFromSchemaSpec(spec); err == nil {
@@ -580,10 +542,13 @@ func TestSchemaSpecsFromSchemaOneOfMapVariants(t *testing.T) {
 }
 
 func TestSchemaNameFallbackWithoutTitle(t *testing.T) {
-	if got := schemaName(schema.Schema{"type": "object"}); got != "response_format" {
-		t.Fatalf("expected fallback name, got %q", got)
+	// Python structured_output.py:160-167: the fallback name is
+	// response_format_<uuid4[:4]>, so two untitled schemas never collide on
+	// the same "response_format" tool name.
+	if got := schemaName(schema.Schema{"type": "object"}); !strings.HasPrefix(got, "response_format_") || len(got) != len("response_format_")+4 {
+		t.Fatalf("expected response_format_<4-char> fallback name, got %q", got)
 	}
-	if got := schemaName(schema.Schema{"title": ""}); got != "response_format" {
+	if got := schemaName(schema.Schema{"title": ""}); !strings.HasPrefix(got, "response_format_") || len(got) != len("response_format_")+4 {
 		t.Fatalf("expected fallback name for empty title, got %q", got)
 	}
 	if got := schemaName(schema.Schema{"title": "custom"}); got != "custom" {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/projanvil/langchain-golang/core/messages"
@@ -88,13 +89,37 @@ func withJumper(jumper any, chained bool) []any {
 	return []any{jumper}
 }
 
-func newCountingTool(t *testing.T, name string, ran *[]string) coretools.Tool {
+// toolRunLog records the names of executed counting tools. The tools node
+// dispatches the pending calls of one AI message CONCURRENTLY (one goroutine
+// per call, core/runnables parallel execution feeding langchain/tools
+// tool_node), so a log shared by several tools must be mutex-guarded: two
+// unsynchronized appends race, and the lost-update variant (both read the same
+// length, one append is clobbered) would flake the exactly-once assertions —
+// observed as a data race by go test -race in TestJumpToToolsRunsOnlyPendingCalls.
+type toolRunLog struct {
+	mu  sync.Mutex
+	ran []string
+}
+
+func (l *toolRunLog) record(name string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.ran = append(l.ran, name)
+}
+
+func (l *toolRunLog) snapshot() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.ran...)
+}
+
+func newCountingTool(t *testing.T, name string, log *toolRunLog) coretools.Tool {
 	t.Helper()
 	tool, err := coretools.NewFunc(name, name, schema.Schema{
 		"type":       "object",
 		"properties": map[string]any{},
 	}, func(_ context.Context, _ map[string]any) (coretools.Result, error) {
-		*ran = append(*ran, name)
+		log.record(name)
 		return coretools.Result{Content: name}, nil
 	})
 	if err != nil {
@@ -115,7 +140,7 @@ func aiToolCalls(calls ...messages.ToolCall) messages.Message {
 func TestJumpToToolsRunsOnlyPendingCalls(t *testing.T) {
 	for _, chained := range []bool{false, true} {
 		t.Run(fmt.Sprintf("chained=%v", chained), func(t *testing.T) {
-			var ran []string
+			var ran toolRunLog
 			askA := newCountingTool(t, "ask_a", &ran)
 			askB := newCountingTool(t, "ask_b", &ran)
 			model := &sequenceModel{responses: []messages.Message{
@@ -135,8 +160,9 @@ func TestJumpToToolsRunsOnlyPendingCalls(t *testing.T) {
 			if err != nil {
 				t.Fatalf("invoke: %v", err)
 			}
-			if len(ran) != 2 {
-				t.Fatalf("both pending calls must run exactly once, ran=%v out=%#v", ran, out)
+			ranNames := ran.snapshot()
+			if len(ranNames) != 2 {
+				t.Fatalf("both pending calls must run exactly once, ran=%v out=%#v", ranNames, out)
 			}
 			var toolMsgs []messages.Message
 			for _, m := range out {
@@ -160,7 +186,7 @@ func TestJumpToToolsRunsOnlyPendingCalls(t *testing.T) {
 func TestJumpToToolsSkipsAnsweredCalls(t *testing.T) {
 	for _, chained := range []bool{false, true} {
 		t.Run(fmt.Sprintf("chained=%v", chained), func(t *testing.T) {
-			var ran []string
+			var ran toolRunLog
 			toolA := newCountingTool(t, "tool_a", &ran)
 			toolB := newCountingTool(t, "tool_b", &ran)
 			answerA := FuncAfterModelWithConfig(func(_ context.Context, state map[string]any) (map[string]any, error) {
@@ -188,8 +214,9 @@ func TestJumpToToolsSkipsAnsweredCalls(t *testing.T) {
 			if err != nil {
 				t.Fatalf("invoke: %v", err)
 			}
-			if len(ran) != 1 || ran[0] != "tool_b" {
-				t.Fatalf("only the pending call must run, ran=%v", ran)
+			ranNames := ran.snapshot()
+			if len(ranNames) != 1 || ranNames[0] != "tool_b" {
+				t.Fatalf("only the pending call must run, ran=%v", ranNames)
 			}
 			var toolMsgs []messages.Message
 			for _, m := range out {
@@ -213,7 +240,7 @@ func TestJumpToToolsSkipsAnsweredCalls(t *testing.T) {
 func TestJumpToToolsNothingPendingContinuesToModel(t *testing.T) {
 	for _, chained := range []bool{false, true} {
 		t.Run(fmt.Sprintf("chained=%v", chained), func(t *testing.T) {
-			var ran []string
+			var ran toolRunLog
 			toolA := newCountingTool(t, "tool_a", &ran)
 			answerAll := FuncAfterModelWithConfig(func(_ context.Context, state map[string]any) (map[string]any, error) {
 				if !lastAIHasToolCalls(state) {
@@ -237,8 +264,8 @@ func TestJumpToToolsNothingPendingContinuesToModel(t *testing.T) {
 			if err != nil {
 				t.Fatalf("invoke: %v", err)
 			}
-			if len(ran) != 0 {
-				t.Fatalf("no tool may run, ran=%v", ran)
+			if ranNames := ran.snapshot(); len(ranNames) != 0 {
+				t.Fatalf("no tool may run, ran=%v", ranNames)
 			}
 			var aiMsgs []messages.Message
 			for _, m := range out {
@@ -259,7 +286,7 @@ func TestJumpToToolsNothingPendingContinuesToModel(t *testing.T) {
 func TestJumpToToolsExitsOnceStructuredResponseExists(t *testing.T) {
 	for _, chained := range []bool{false, true} {
 		t.Run(fmt.Sprintf("chained=%v", chained), func(t *testing.T) {
-			weather := newCountingTool(t, "get_weather", &[]string{})
+			weather := newCountingTool(t, "get_weather", &toolRunLog{})
 			model := &sequenceModel{responses: []messages.Message{
 				aiToolCalls(messages.ToolCall{
 					ID:   "s",
@@ -359,7 +386,7 @@ func TestJumpToToolsWithoutToolsNodeExitsWithStructuredResponse(t *testing.T) {
 // test_jump_to_tools_from_before_model_with_nothing_pending_runs_the_model: a
 // jump before any AIMessage exists has nothing to dispatch and the model runs.
 func TestJumpToToolsFromBeforeModelWithNothingPendingRunsModel(t *testing.T) {
-	var ran []string
+	var ran toolRunLog
 	toolA := newCountingTool(t, "tool_a", &ran)
 	hookRuns := 0
 	jumpOnce := FuncBeforeModelWithConfig(func(_ context.Context, _ map[string]any) (map[string]any, error) {
@@ -382,8 +409,8 @@ func TestJumpToToolsFromBeforeModelWithNothingPendingRunsModel(t *testing.T) {
 	if hookRuns != 1 {
 		t.Fatalf("before_model hook must run exactly once, runs=%d", hookRuns)
 	}
-	if len(ran) != 0 {
-		t.Fatalf("no tool may run, ran=%v", ran)
+	if ranNames := ran.snapshot(); len(ranNames) != 0 {
+		t.Fatalf("no tool may run, ran=%v", ranNames)
 	}
 	if len(out) != 2 || out[0].Role != messages.RoleHuman || out[1].Role != messages.RoleAI {
 		t.Fatalf("expected [Human AI], got %#v", out)
@@ -395,7 +422,7 @@ func TestJumpToToolsFromBeforeModelWithNothingPendingRunsModel(t *testing.T) {
 // a no-op jump on a follow-up turn must not end the run on the previous turn's
 // stale structured_response.
 func TestJumpToToolsFromBeforeModelLaterTurnStillAnswers(t *testing.T) {
-	weather := newCountingTool(t, "get_weather", &[]string{})
+	weather := newCountingTool(t, "get_weather", &toolRunLog{})
 	jumpEachTurn := FuncBeforeModelWithConfig(func(_ context.Context, state map[string]any) (map[string]any, error) {
 		msgs, _ := state["messages"].([]messages.Message)
 		if len(msgs) > 0 && msgs[len(msgs)-1].Role == messages.RoleHuman {
@@ -461,7 +488,7 @@ func TestJumpToToolsFromBeforeModelLaterTurnStillAnswers(t *testing.T) {
 func TestJumpToToolsAfterFinalAnswerEndsRun(t *testing.T) {
 	for _, chained := range []bool{false, true} {
 		t.Run(fmt.Sprintf("chained=%v", chained), func(t *testing.T) {
-			var ran []string
+			var ran toolRunLog
 			toolA := newCountingTool(t, "tool_a", &ran)
 			model := &sequenceModel{responses: []messages.Message{messages.AI("done")}}
 			agent, err := CreateAgent(model, []coretools.Tool{toolA},
@@ -476,8 +503,8 @@ func TestJumpToToolsAfterFinalAnswerEndsRun(t *testing.T) {
 			if err != nil {
 				t.Fatalf("invoke: %v", err)
 			}
-			if len(ran) != 0 {
-				t.Fatalf("no tool may run, ran=%v", ran)
+			if ranNames := ran.snapshot(); len(ranNames) != 0 {
+				t.Fatalf("no tool may run, ran=%v", ranNames)
 			}
 			out, _ := state["messages"].([]messages.Message)
 			if len(out) != 2 || out[0].Role != messages.RoleHuman || out[1].Role != messages.RoleAI {
@@ -628,7 +655,7 @@ func TestBeforeModelCommandToolsJumpNothingPendingRunsModel(t *testing.T) {
 // replacement copy, promote it to the last AI message, and dispatch the tools
 // node on its (never-committed) unanswered call — burning an extra model call.
 func TestJumpToToolsPendingSetDerivesFromReducedList(t *testing.T) {
-	var ran []string
+	var ran toolRunLog
 	toolA := newCountingTool(t, "tool_a", &ran)
 
 	early := messages.AI("early answer")
@@ -671,8 +698,8 @@ func TestJumpToToolsPendingSetDerivesFromReducedList(t *testing.T) {
 	if len(model.invocations) != 1 {
 		t.Fatalf("the jump must be a no-op against the reduced list (one model call), got %d invocations", len(model.invocations))
 	}
-	if len(ran) != 0 {
-		t.Fatalf("the replacement's in-place call must not dispatch tools, ran=%v", ran)
+	if ranNames := ran.snapshot(); len(ranNames) != 0 {
+		t.Fatalf("the replacement's in-place call must not dispatch tools, ran=%v", ranNames)
 	}
 	msgs, _ := state["messages"].([]messages.Message)
 	// The replacement commits IN PLACE (ID match), the fresh answer appends.
