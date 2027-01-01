@@ -18,8 +18,8 @@
 //     Before/After-agent, and Wrap-model/Wrap-tool-call hooks; see the Hook
 //     interfaces in create_agent.go);
 //   - structured output: WithAgentResponseFormat accepts a ToolStrategy,
-//     ProviderStrategy, or AutoStrategy (AutoStrategy resolves to one of the
-//     former at build time);
+//     ProviderStrategy, or AutoStrategy (an AutoStrategy's concrete strategy
+//     is re-derived per model call, provider-first);
 //   - state schema: WithAgentStateFields, paired with the WithContextValues /
 //     ContextValue context helpers for per-run context (see context_schema.go)
 //     and WithAgentContextSchema to declare its shape;

@@ -2,9 +2,11 @@ package gemini
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/projanvil/langchain-golang/core/callbacks"
@@ -41,6 +43,12 @@ var _ language.StructuredCaller = ChatModel{}
 // capability so agent code can thread bind_tools tool_choice
 // (agents.bindModelTools → BindToolsWithOptions).
 var _ language.ToolBinder = ChatModel{}
+
+// Compile-time guard: ChatModel (value receiver) satisfies the optional
+// language.StructuredStreamer capability so core's structuredRunnable.Stream
+// (language.StreamStructured) uses the native schema-carrying stream instead
+// of the schema-less transparent fallback.
+var _ language.StructuredStreamer = ChatModel{}
 
 // NewChatModel creates a Gemini chat model adapter. Configuration follows the
 // repo convention (modelconfig options): WithAPIKey / WithBaseURL / WithModel
@@ -220,10 +228,13 @@ func (m ChatModel) WithToolConfig(toolConfig *genai.ToolConfig) ChatModel {
 // WithStructuredOutput returns a copy of the model configured for Gemini's
 // native structured output: generationConfig.responseMimeType
 // "application/json" + responseJsonSchema (the standard JSON Schema is passed
-// through untouched — Python's current behavior, chat_models.py:3765-3770
-// "Regardless, we use `response_json_schema` in the request"). The name and
-// strict flags exist for the structuredoutput.BindJSON signature; the Gemini
-// API has no schema name or strictness toggle, so both are ignored.
+// through untouched). 【上游源缺失声明】langchain-google-genai is not present
+// in the local Python clone (no langchain_google under libs/partners), so the
+// upstream schema-passthrough behavior cannot be verified against Python
+// source here; it follows Go-internal consistency (the same schema map the
+// invoke path has always sent) and the anthropic/openai convention. The name
+// and strict flags exist for the structuredoutput.BindJSON signature; the
+// Gemini API has no schema name or strictness toggle, so both are ignored.
 func (m ChatModel) WithStructuredOutput(
 	name string,
 	outputSchema schema.Schema,
@@ -236,19 +247,125 @@ func (m ChatModel) WithStructuredOutput(
 }
 
 // InvokeStructured implements language.StructuredCaller via Gemini's native
-// response_json_schema method — Python's with_structured_output default
-// ("json_schema", chat_models.py:2545-2581). The returned message's text is
-// the model's JSON conforming to sch.
+// response_json_schema method. 【上游源缺失声明】langchain-google-genai is not
+// present in the local Python clone, so the upstream with_structured_output
+// default method cannot be verified against Python source here; json_schema
+// (the only native method this adapter exposes) follows Go-internal
+// consistency and the anthropic/openai convention. The returned message's
+// text is the model's JSON conforming to sch.
 func (m ChatModel) InvokeStructured(
 	ctx context.Context,
 	input []messages.Message,
 	sch schema.Schema,
 ) (messages.Message, error) {
-	name := "response_format"
-	if title, ok := sch["title"].(string); ok && title != "" {
-		name = title
+	return m.WithStructuredOutput(structuredSchemaName(sch), sch, true).Invoke(ctx, input)
+}
+
+// StreamStructured implements language.StructuredStreamer, the streaming
+// counterpart of InvokeStructured: the model is configured exactly the same
+// way (WithStructuredOutput; buildGenerateContentConfig sets
+// responseMimeType + responseJsonSchema for the stream path just as for
+// invoke, stream.go:32) and streamed plainly. Chunks carry the JSON text
+// deltas, which core's CumulativeParser accumulates directly. For
+// len(sch)==0 the request keeps the mime type alone in the nil case (a nil
+// schema maps to a nil ResponseJsonSchema, which the genai `any` field's
+// omitempty drops; an empty non-nil schema map serializes responseJsonSchema
+// as {} — measured) — the same shapes the invoke path produces today.
+//
+// A receiver without a structuredOutput binding is the function_calling
+// shape (the schema arrived as a bound tool — core's generic bind, the same
+// tools + toolConfig the invoke face sends): the receiver is streamed as
+// bound and the tool-call arguments are projected to text. Gemini's stream
+// delivers complete function calls (messages.ToolCall with a map Args,
+// stream.go:184-192 — the API sends whole functionCall parts, not argument
+// slices), so each chunk's args marshal to JSON once and core's cumulative
+// parser reads them; without the projection the message text stays empty
+// and the face would produce no values (the anthropic/openai
+// streamed-function_calling convention, anthropic structured.go:467-471,
+// openai chatmodel.go:958-1021).
+// 【上游源缺失声明】langchain-google-genai is not present in the local Python
+// clone, so upstream streaming defaults cannot be verified against Python
+// source here; the behavior follows Go-internal consistency (invoke/stream
+// share one request builder and one output shape per face) and the
+// anthropic/openai convention.
+func (m ChatModel) StreamStructured(
+	ctx context.Context,
+	input []messages.Message,
+	sch schema.Schema,
+	opts ...runnables.Option,
+) (runnables.Stream[messages.Message], error) {
+	if m.structuredOutput == nil {
+		upstream, err := m.Stream(ctx, input, opts...)
+		if err != nil {
+			return nil, err
+		}
+		return &toolArgsProjectionStream{upstream: upstream}, nil
 	}
-	return m.WithStructuredOutput(name, sch, true).Invoke(ctx, input)
+	return m.WithStructuredOutput(structuredSchemaName(sch), sch, true).Stream(ctx, input, opts...)
+}
+
+// toolArgsProjectionStream is the streamed function_calling face: it
+// consumes the model's chunks and forwards ONLY the tool-call argument text
+// as fresh messages.AI(argsJSON) chunks, so core's cumulative parser reads
+// the same values the invoke face extracts from the first matching tool
+// call (structuredoutput.firstToolCallArgs). Gemini streams complete calls,
+// so each call's args marshal once — progressive partials come from
+// multi-call or text-then-call streams, not argument slices. Text deltas are
+// dropped: mixed into the args they would corrupt the JSON.
+type toolArgsProjectionStream struct {
+	upstream runnables.Stream[messages.Message]
+	ended    bool
+}
+
+func (s *toolArgsProjectionStream) Next(
+	ctx context.Context,
+) (messages.Message, bool, error) {
+	for {
+		if s.ended {
+			return messages.Message{}, false, nil
+		}
+		chunk, ok, err := s.upstream.Next(ctx)
+		if err != nil {
+			s.ended = true
+			return messages.Message{}, false, err
+		}
+		if !ok {
+			// No tool call arrived: nothing to parse, the stream ends
+			// cleanly (the openai projection's None rule,
+			// openai chatmodel.go:989-993).
+			s.ended = true
+			return messages.Message{}, false, nil
+		}
+		var args strings.Builder
+		for _, call := range chunk.ToolCalls {
+			encoded, err := json.Marshal(call.Args)
+			if err != nil {
+				s.ended = true
+				return messages.Message{}, false, fmt.Errorf(
+					"gemini structured output: encode tool args: %w", err)
+			}
+			args.Write(encoded)
+		}
+		if args.Len() == 0 {
+			continue
+		}
+		return messages.AI(args.String()), true, nil
+	}
+}
+
+func (s *toolArgsProjectionStream) Close() error {
+	return s.upstream.Close()
+}
+
+// structuredSchemaName resolves the binding name InvokeStructured and
+// StreamStructured share: the schema's "title" when present, else
+// "response_format". The name never reaches the Gemini wire (the API has no
+// schema-name field); it only feeds the structuredoutput.JSONSchema record.
+func structuredSchemaName(sch schema.Schema) string {
+	if title, ok := sch["title"].(string); ok && title != "" {
+		return title
+	}
+	return "response_format"
 }
 
 // Capabilities returns the adapter capability declaration. Every flag is
@@ -277,7 +394,10 @@ func (m ChatModel) Capabilities() language.ChatModelCapabilities {
 
 // LLMType reports the model's Python "_llm_type" identifier
 // ("chat-google-generative-ai"), mirroring Python's BaseChatModel._llm_type
-// attribute (chat_models.py:3315). Used by middleware (e.g.
+// attribute. 【上游源缺失声明】langchain-google-genai is not present in the
+// local Python clone, so the upstream identifier string cannot be verified
+// against Python source here; the value follows Go-internal consistency (the
+// identifier this adapter has always reported). Used by middleware (e.g.
 // SummarizationMiddleware) to tune provider-specific behavior.
 func (m ChatModel) LLMType() string { return "chat-google-generative-ai" }
 

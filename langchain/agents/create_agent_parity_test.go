@@ -111,6 +111,16 @@ func TestCreateAgentReturnDirectMixedToolsContinueLoop(t *testing.T) {
 // call, so routing loops back to the model instead of dispatching tools or
 // exiting), the model sees the errors, and a corrected single structured call
 // completes the run.
+//
+// The "corrected" calls in these tests MUST satisfy weatherSchema (both
+// required keys, temperature typed number): OutputToolBinding.Parse
+// best-effort-validates args against the schema, so a schema-violating
+// corrected call raises StructuredOutputValidationError on the second
+// invocation instead of completing — for the []string HandleErrors form
+// (TestCreateAgentToolStrategyHandleErrorsTypeList) that error's type name
+// does not match "MultipleStructuredOutputsError" and the run fails. A
+// corrected call missing "temperature" made exactly that failure while this
+// fixture was mid-edit during the structured-output wave.
 func TestCreateAgentToolStrategyHandleErrorsRetryDefault(t *testing.T) {
 	strategy := NewToolStrategy(weatherSchema())
 	toolName := strategy.SchemaSpecs[0].Name
@@ -202,7 +212,7 @@ func TestCreateAgentToolStrategyHandleErrorsCustomMessage(t *testing.T) {
 		{
 			Role: messages.RoleAI,
 			ToolCalls: []messages.ToolCall{
-				{ID: "call_3", Name: toolName, Args: map[string]any{"condition": "sunny"}},
+				{ID: "call_3", Name: toolName, Args: map[string]any{"condition": "sunny", "temperature": 72}},
 			},
 		},
 	}}
@@ -239,7 +249,7 @@ func TestCreateAgentToolStrategyHandleErrorsTypeList(t *testing.T) {
 		strategy := NewToolStrategy(weatherSchema(), WithHandleErrors([]string{"MultipleStructuredOutputsError"}))
 		model := &sequenceModel{responses: append(multipleCall(), messages.Message{
 			Role:      messages.RoleAI,
-			ToolCalls: []messages.ToolCall{{ID: "call_3", Name: "weather_schema", Args: map[string]any{"condition": "sunny"}}},
+			ToolCalls: []messages.ToolCall{{ID: "call_3", Name: "weather_schema", Args: map[string]any{"condition": "sunny", "temperature": 72}}},
 		})}
 		agent, err := CreateAgent(model, nil, WithAgentResponseFormat(strategy))
 		if err != nil {

@@ -8,10 +8,13 @@ import (
 	"testing"
 
 	"github.com/projanvil/langchain-golang/core/callbacks"
+	"github.com/projanvil/langchain-golang/core/language"
 	"github.com/projanvil/langchain-golang/core/messages"
 	"github.com/projanvil/langchain-golang/core/modelconfig"
 	"github.com/projanvil/langchain-golang/core/runnables"
+	"github.com/projanvil/langchain-golang/core/schema"
 	"github.com/projanvil/langchain-golang/core/streamevents"
+	"github.com/projanvil/langchain-golang/core/structuredoutput"
 )
 
 func TestChatModelStreamTextDeltas(t *testing.T) {
@@ -456,5 +459,201 @@ func TestChatModelStreamMalformedChunk(t *testing.T) {
 	events := recorder.Events()
 	if len(events) == 0 || events[len(events)-1].Kind != callbacks.EventChatModelError {
 		t.Fatalf("error event: %+v", events)
+	}
+}
+
+// newStructuredStreamServer captures the /api/chat request and streams the
+// given content fragments as ndjson frames followed by a terminal done frame.
+func newStructuredStreamServer(t *testing.T, got *chatRequest, fragments []string) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(got); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		for _, fragment := range fragments {
+			line, _ := json.Marshal(map[string]any{
+				"model":      "llama3",
+				"created_at": "t1",
+				"message":    map[string]any{"role": "assistant", "content": fragment},
+				"done":       false,
+			})
+			_, _ = w.Write(append(line, '\n'))
+		}
+		_, _ = fmt.Fprint(w, `{"model":"llama3","created_at":"t2","message":{"role":"assistant","content":""},"done":true,"done_reason":"stop","prompt_eval_count":2,"eval_count":1}`+"\n")
+	}))
+}
+
+// TestChatModelStreamStructuredPutsSchemaOnWire asserts the structured
+// streaming face carries the JSON schema in the request format field:
+// language.StreamStructured dispatches to ChatModel.StreamStructured, which
+// configures WithStructuredOutput — the same wire shape as the invoke face
+// (both share buildRequest), mirroring Python's json_schema bind
+// (langchain_ollama/chat_models.py:1770-1776).
+func TestChatModelStreamStructuredPutsSchemaOnWire(t *testing.T) {
+	var got chatRequest
+	server := newStructuredStreamServer(t, &got, []string{`{"answer":"ok"}`})
+	defer server.Close()
+
+	sch := schema.Object(map[string]schema.Schema{"answer": schema.String("the answer")}, "answer")
+	sch["title"] = "Answer"
+
+	model := NewChatModel(modelconfig.WithBaseURL(server.URL))
+	stream, err := language.StreamStructured(
+		t.Context(),
+		model,
+		[]messages.Message{messages.Human("hi")},
+		sch,
+	)
+	if err != nil {
+		t.Fatalf("stream structured: %v", err)
+	}
+	defer stream.Close()
+
+	var content string
+	for {
+		chunk, ok, err := stream.Next(t.Context())
+		if err != nil {
+			t.Fatalf("next: %v", err)
+		}
+		if !ok {
+			break
+		}
+		content += chunk.Content
+	}
+
+	if !got.Stream {
+		t.Fatal("expected streaming request")
+	}
+	format, isMap := got.Format.(map[string]any)
+	if !isMap {
+		t.Fatalf("stream format should be the JSON schema map, got %#v", got.Format)
+	}
+	if format["title"] != "Answer" {
+		t.Fatalf("stream format schema title: got %#v", format["title"])
+	}
+	if _, hasProperties := format["properties"]; !hasProperties {
+		t.Fatalf("stream format is not a JSON schema object: %#v", format)
+	}
+	if content != `{"answer":"ok"}` {
+		t.Fatalf("accumulated content: got %q", content)
+	}
+}
+
+// TestBindOptionsStreamEmitsPartials streams the structured-output runnable
+// over a fragment-streaming fake and asserts the partial-parse progression:
+// more than one partial, each a legal accumulated map, ending in the complete
+// joke (test_base.py:6451-6472 asserts len(outputs) > 1 and outputs[-1] ==
+// the full dict; the fragmenting mirrors test_base.py:6456-6459).
+func TestBindOptionsStreamEmitsPartials(t *testing.T) {
+	var got chatRequest
+	server := newStructuredStreamServer(t, &got, []string{
+		`{"setup":`,
+		`"Why do programmers prefer`,
+		` dark mode?","punchline`,
+		`":"Because light att`,
+		`racts bugs."}`,
+	})
+	defer server.Close()
+
+	model := NewChatModel(modelconfig.WithBaseURL(server.URL))
+	runnable, err := structuredoutput.BindOptions[ChatModel, map[string]any](
+		model,
+		structuredoutput.Options{
+			Name:   "Joke",
+			Schema: conformanceJokeSchema(),
+		},
+	)
+	if err != nil {
+		t.Fatalf("bind options: %v", err)
+	}
+	stream, err := runnable.Stream(t.Context(), []messages.Message{messages.Human("tell me a joke")})
+	if err != nil {
+		t.Fatalf("stream: %v", err)
+	}
+	defer stream.Close()
+
+	var outputs []map[string]any
+	for {
+		partial, ok, err := stream.Next(t.Context())
+		if err != nil {
+			t.Fatalf("next: %v", err)
+		}
+		if !ok {
+			break
+		}
+		if partial == nil {
+			t.Fatalf("nil partial after %d outputs", len(outputs))
+		}
+		outputs = append(outputs, partial)
+	}
+	if len(outputs) <= 1 {
+		t.Fatalf("streaming must emit more than one partial, got %d (%v)", len(outputs), outputs)
+	}
+	final := outputs[len(outputs)-1]
+	if final["setup"] != "Why do programmers prefer dark mode?" ||
+		final["punchline"] != "Because light attracts bugs." {
+		t.Fatalf("final partial incomplete: %#v", final)
+	}
+	// The streaming face keeps the schema on the wire (StreamStructured →
+	// WithStructuredOutput), same as the invoke face.
+	if _, isMap := got.Format.(map[string]any); !isMap {
+		t.Fatalf("stream format should be the JSON schema map, got %#v", got.Format)
+	}
+}
+
+// TestBindOptionsStreamJSONModeWire asserts the json_mode streaming face:
+// structuredoutput.BindOptions(Method=json_mode) streams through
+// WithJSONMode directly (core never routes json_mode through
+// StreamStructured), so the wire format is exactly "json" — never the schema
+// map and never an empty {} object (Python's json_mode bind,
+// langchain_ollama/chat_models.py:1726-1728: format="json", schema not sent).
+func TestBindOptionsStreamJSONModeWire(t *testing.T) {
+	var got chatRequest
+	server := newStructuredStreamServer(t, &got, []string{`{"answer":`, ` "ok"}`})
+	defer server.Close()
+
+	model := NewChatModel(modelconfig.WithBaseURL(server.URL))
+	runnable, err := structuredoutput.BindOptions[ChatModel, map[string]any](
+		model,
+		structuredoutput.Options{
+			Name:   "Joke",
+			Schema: conformanceJokeSchema(),
+			Method: structuredoutput.MethodJSONMode,
+		},
+	)
+	if err != nil {
+		t.Fatalf("bind options: %v", err)
+	}
+	stream, err := runnable.Stream(t.Context(), []messages.Message{messages.Human("tell me a joke")})
+	if err != nil {
+		t.Fatalf("stream: %v", err)
+	}
+	defer stream.Close()
+
+	var outputs []map[string]any
+	for {
+		partial, ok, err := stream.Next(t.Context())
+		if err != nil {
+			t.Fatalf("next: %v", err)
+		}
+		if !ok {
+			break
+		}
+		outputs = append(outputs, partial)
+	}
+
+	if !got.Stream {
+		t.Fatal("expected streaming request")
+	}
+	if got.Format != "json" {
+		t.Fatalf("json_mode stream format must be the string \"json\" (schema not on the wire), got %#v", got.Format)
+	}
+	if len(outputs) == 0 {
+		t.Fatal("json_mode stream emitted no partials")
+	}
+	final := outputs[len(outputs)-1]
+	if final["answer"] != "ok" {
+		t.Fatalf("final partial: %#v", final)
 	}
 }

@@ -1055,8 +1055,8 @@ func TestChatModelInvokeStructured(t *testing.T) {
 		t.Fatalf("format name (must derive from schema \"title\"): got %q want %q",
 			got.Text.Format.Name, "answer_schema")
 	}
-	if got.Text.Format.Strict == nil || !*got.Text.Format.Strict {
-		t.Fatal("expected strict=true")
+	if got.Text.Format.Strict == nil || *got.Text.Format.Strict {
+		t.Fatal("expected explicit strict=false (Python with_structured_output default strict=None → False, base.py:4604-4611)")
 	}
 	// Compare the schema as JSON because the request round-trips through JSON
 	// (so []string required-keys decode back as []any, breaking reflect.DeepEqual).

@@ -138,12 +138,48 @@ func conformanceFunctionCallFrame(name string, args map[string]any) string {
 		name, encoded, conformanceUsage)
 }
 
-// conformanceJokeJSON is the JSON text the fake returns for structured
-// output requests, matching the suite's Joke schema.
-var conformanceJokeJSON = mustJSON("{" +
-	"\"setup\":\"Why do programmers prefer dark mode?\"," +
-	"\"punchline\":\"Because light attracts bugs.\"" +
-	"}")
+// conformanceJokeText is the raw Joke JSON text the fake returns for
+// structured output requests, matching the suite's Joke schema.
+// conformanceJokeJSON is its JSON-string encoding for embedding in payloads.
+const conformanceJokeText = `{"setup":"Why do programmers prefer dark mode?","punchline":"Because light attracts bugs."}`
+
+var conformanceJokeJSON = mustJSON(conformanceJokeText)
+
+// conformanceJokeStreamFrames renders the SSE frames of a structured stream
+// response: the Joke JSON split into fragments the way Python's partial-json
+// fixture chunks its answer ('{"ans', 'wer": "4', '2"}',
+// test_base.py:6456-6459) — every prefix leaves the JSON incomplete, so the
+// cumulative parser emits a growing map per frame. The last frame carries
+// finishReason and usage, the terminal-chunk shape the adapter reports.
+func conformanceJokeStreamFrames(t *testing.T) []string {
+	t.Helper()
+	fragments := []string{
+		`{"setup":"Why do programmers prefer `,
+		`dark mode?","punchline":"Because light `,
+		`attracts bugs."}`,
+	}
+	var joined strings.Builder
+	for _, fragment := range fragments {
+		joined.WriteString(fragment)
+	}
+	if joined.String() != conformanceJokeText {
+		t.Fatalf("conformance joke fragments must concatenate to conformanceJokeText:\n got %q\nwant %q",
+			joined.String(), conformanceJokeText)
+	}
+	frames := make([]string, 0, len(fragments))
+	for i, fragment := range fragments {
+		if i == len(fragments)-1 {
+			frames = append(frames, fmt.Sprintf(
+				`{"candidates":[{"content":{"parts":[{"text":%s}]},"finishReason":"STOP"}],%s}`,
+				mustJSON(fragment), conformanceUsage))
+			continue
+		}
+		frames = append(frames, fmt.Sprintf(
+			`{"candidates":[{"content":{"parts":[{"text":%s}]}}]}`,
+			mustJSON(fragment)))
+	}
+	return frames
+}
 
 func mustJSON(v string) string {
 	encoded, err := json.Marshal(v)
@@ -178,9 +214,14 @@ func newConformanceGeminiServer(t *testing.T) *httptest.Server {
 			case len(req.Tools) > 0:
 				writeFrame(conformanceFunctionCallFrame(conformancePickToolName(req), conformanceArgsFor(t, req)))
 			case structured:
-				writeFrame(fmt.Sprintf(
-					`{"candidates":[{"content":{"parts":[{"text":%s}]},"finishReason":"STOP"}],%s}`,
-					conformanceJokeJSON, conformanceUsage))
+				// Split the Joke JSON across frames so the structured
+				// streaming path yields progressive partial parses (the
+				// standardtests "stream emits partial json" hook asserts
+				// more than one partial, mirroring
+				// test_base.py:6451-6472).
+				for _, frame := range conformanceJokeStreamFrames(t) {
+					writeFrame(frame)
+				}
 			default:
 				writeFrame(fmt.Sprintf(`{"candidates":[{"content":{"parts":[{"text":"Hello"}]}}],%s}`, conformanceUsage))
 				writeFrame(fmt.Sprintf(`{"candidates":[{"content":{"parts":[{"text":" there"}]},"finishReason":"STOP"}],%s}`, conformanceUsage))
@@ -239,6 +280,23 @@ func TestStandardChatModelSuites(t *testing.T) {
 					Schema: jokeSchema(),
 					Method: structuredoutput.MethodJSONSchema,
 					Strict: true,
+				},
+			)
+		},
+		NewStreamRunnable: func(
+			t testing.TB,
+			model language.ChatModel,
+		) (runnables.Runnable[[]messages.Message, map[string]any], error) {
+			concrete, ok := model.(ChatModel)
+			if !ok {
+				t.Fatalf("factory produced %T, not gemini.ChatModel", model)
+			}
+			return structuredoutput.BindOptions[ChatModel, map[string]any](
+				concrete,
+				structuredoutput.Options{
+					Name:   "Joke",
+					Schema: jokeSchema(),
+					Method: structuredoutput.MethodJSONSchema,
 				},
 			)
 		},

@@ -54,7 +54,11 @@ func TestLLMToolEmulatorStructuredParseFailures(t *testing.T) {
 		response messages.Message
 		wantErr  string
 	}{
-		{"invalid json", messages.AI("not json"), "parse structured response"},
+		// Invalid JSON now fails inside language.InvokeStructured's native
+		// path (core hardening: decode + required-key check instead of
+		// silently succeeding), surfacing through the "structured output"
+		// wrap instead of the middleware's own re-parse.
+		{"invalid json", messages.AI("not json"), "structured output"},
 		{"missing output key", messages.AI(`{"other":"x"}`), "missing"},
 		{"output not a string", messages.AI(`{"output":42}`), "is not a string"},
 	}

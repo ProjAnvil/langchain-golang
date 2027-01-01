@@ -100,6 +100,7 @@ import (
 	"github.com/projanvil/langchain-golang/core/language"
 	"github.com/projanvil/langchain-golang/core/messages"
 	"github.com/projanvil/langchain-golang/core/prompts"
+	"github.com/projanvil/langchain-golang/core/runnables"
 	"github.com/projanvil/langchain-golang/core/schema"
 	"github.com/projanvil/langchain-golang/core/streamevents"
 	coretools "github.com/projanvil/langchain-golang/core/tools"
@@ -526,23 +527,33 @@ func WithAgentInterruptAfter(nodes ...string) AgentOption {
 // bound to the model as an extra callable tool, and a matching tool call in
 // the model's response is intercepted (never reaching the tools node),
 // parsed, and surfaces via the final state's "structured_response" key (see
-// Agent.InvokeWithState), ending the run. Multiple structured tool calls in
-// one response raise MultipleStructuredOutputsError — unless the strategy's
-// HandleErrors policy elects retry, in which case error ToolMessages are
-// injected and the loop returns to the model (mirroring Python's
-// _handle_structured_output_error); see handleStructuredOutputError for the
-// accepted HandleErrors forms.
+// Agent.InvokeWithState), ending the run. The parse runs inside the
+// wrap_model_call chain (structuredModelOutput — Python's _handle_model_output
+// in _execute_model_sync, factory.py:1295-1367), so Retry/Fallback/
+// ModelRefusal middleware can catch a parse failure and re-invoke the model
+// (test_structured_output_retry.py), just like for ProviderStrategy. Multiple
+// structured tool calls in one response raise MultipleStructuredOutputsError
+// — unless the strategy's HandleErrors policy elects retry, in which case
+// error ToolMessages are injected and the loop returns to the model (mirroring
+// Python's _handle_structured_output_error); see handleStructuredOutputError
+// for the accepted HandleErrors forms.
 //
-// ProviderStrategy requests provider-native structured output: its kwargs
-// (to_model_kwargs, e.g. OpenAI's response_format json_schema dict) reach the
-// model on EVERY call — streaming and non-streaming — through, in order of
-// capability: the ModelSettingsBinder interface (models that accept per-call
-// bind kwargs), or language.StructuredCaller's InvokeStructured on the
-// non-streaming path. Models with neither capability degrade to a best-effort
-// post-hoc JSON-decode of the model's final text response (the structured
-// response plumbing is identical in all three cases). See ModelSettingsBinder
-// for why shipped partner models currently take the StructuredCaller /
-// post-hoc paths.
+// ProviderStrategy requests provider-native structured output: its schema
+// reaches the model on EVERY call — streaming and non-streaming — through, in
+// order of capability: language.StrictStructuredCaller /
+// language.StructuredCaller on the non-streaming path (InvokeStructuredStrict
+// with a strict=true hint, mirroring factory.py:1470-1473's bind strict=True
+// for OpenAI-compatible models, else InvokeStructured), or
+// language.StreamStructured on the streaming path (native for a
+// StructuredStreamer model, transparent m.Stream otherwise), plus the
+// ModelSettingsBinder interface carrying the response_format kwargs when the
+// model accepts per-call bind kwargs. Models with none of these degrade to a
+// best-effort post-hoc JSON-decode of the model's final text response (the
+// structured response plumbing is identical in all cases). A tool-call-free
+// provider output is parsed inside the wrap_model_call chain, so a parse
+// failure surfaces as *StructuredOutputValidationError where Retry/Fallback/
+// ModelRefusal middleware can intercept it (factory.py:1283-1290) — the same
+// in-chain placement the ToolStrategy tool-call parse has.
 //
 // Middleware may replace the per-call strategy via
 // ModelRequest.Override(WithResponseFormat(...)) — including switching
@@ -550,18 +561,17 @@ func WithAgentInterruptAfter(nodes ...string) AgentOption {
 // ToolStrategy override may only narrow to structured tools declared in the
 // original response format (factory.py:1375-1385).
 //
-// AutoStrategy is resolved eagerly at CreateAgent time against the agent's
-// bound model into a concrete ToolStrategy or ProviderStrategy via its
-// Resolve method (ToolStrategy when Capabilities().ToolCalling, else
-// ProviderStrategy when Capabilities().StructuredOutput, else a
-// *StructuredOutputUnsupportedError) — this fixes the graph wiring
-// (structured-output bindings, routing). On every model call the effective
-// strategy is then re-derived (resolveEffectiveResponseFormat): a
-// ProviderStrategy is chosen when the CURRENT model supports it
-// (SupportsProviderStrategy over the model's profile/name when exposed,
-// else its Capabilities().StructuredOutput flag), so a DynamicModel swap
-// onto a structured-output model switches to the provider path
-// mid-conversation, and middleware overrides apply per call.
+// AutoStrategy is NOT frozen at CreateAgent time: build time only prepares
+// the setup ToolStrategy's structured tools (factory.py:1097-1103) — wiring
+// the graph without deciding on capabilities and without erroring — and the
+// concrete strategy is re-derived on EVERY model call,
+// provider-first (factory.py:1430-1434): a ProviderStrategy when the CURRENT
+// model supports it (SupportsProviderStrategy over the model's profile/name
+// when exposed, else its Capabilities().StructuredOutput flag), else the
+// setup ToolStrategy. A DynamicModel swap onto a structured-output model thus
+// switches to the provider path mid-conversation, middleware overrides apply
+// per call, and a model declaring neither capability only fails later, at
+// bind time — exactly Python's unconditional ToolStrategy fallback.
 func WithAgentResponseFormat(format any) AgentOption {
 	return func(o *AgentOptions) { o.ResponseFormat = format }
 }
@@ -726,7 +736,7 @@ func CreateAgent(model language.ChatModel, toolList []coretools.Tool, opts ...Ag
 	// the model's default bound tools, with no manual append at the call site.
 	toolList = mergeMiddlewareTools(options.Middleware, toolList)
 
-	toolStrategy, providerStrategy, err := resolveResponseFormat(options.ResponseFormat, model)
+	toolStrategy, providerStrategy, err := resolveResponseFormat(options.ResponseFormat)
 	if err != nil {
 		return nil, err
 	}
@@ -2186,6 +2196,36 @@ func buildModelNode(
 				slog.Int("new_messages", len(newMessages)))
 		}
 
+		// A ModelResponse carrying a structured response commits it to state
+		// and ends the run, mirroring _build_commands (factory.py:271-274:
+		// `if model_response.structured_response is not None:
+		// state["structured_response"] = ...`). The value arrives from either
+		// the model call itself (invokeModel/invokeModelStreaming running
+		// structuredModelOutput — Python's _handle_model_output — inside the
+		// wrap_model_call chain, for BOTH strategies) or a middleware that
+		// answered the model call directly with its own ModelResponse —
+		// without this consumption the field would be dead on the middleware
+		// path. Exit semantics match detectStructuredOutput's structuredDone
+		// below (no tools node, no AfterModel hooks).
+		if resp.StructuredResponse != nil {
+			cmd := &types.Command{
+				Update: map[string]any{
+					"messages":            newMessages,
+					"structured_response": resp.StructuredResponse,
+				},
+				Goto: graphpkg.To(finalNode),
+			}
+			for k, v := range baseUpdate {
+				if k != "messages" && k != "structured_response" {
+					cmd.Update[k] = v
+				}
+			}
+			if err := applyModelNodeCommands(cmd.Update, mwCommands); err != nil {
+				return nil, err
+			}
+			return cmd, nil
+		}
+
 		// Structured output detection happens before AfterModel hooks (see
 		// WithAgentResponseFormat's doc comment): a matched structured tool
 		// call, or a ProviderStrategy JSON parse, ends the run immediately
@@ -2197,7 +2237,15 @@ func buildModelNode(
 		// The detection runs under the EFFECTIVE strategy of the model call
 		// (middleware override / AutoStrategy re-resolution included — Python's
 		// _handle_model_output receives effective_response_format from
-		// _get_bound_model, factory.py:1408-1413).
+		// _get_bound_model, factory.py:1408-1413). The primary parse for BOTH
+		// strategies already ran inside the chain (structuredModelOutput —
+		// Python's _handle_model_output in _execute_model_sync), so this call
+		// is the retained fallback: cache hits (which skip the handler) and
+		// middleware responses that short-circuited the chain or dropped the
+		// parsed value. On the in-chain retry path the last message is the
+		// error ToolMessage (not AI), so detection passes through and the
+		// routing loop back to the model is driven by the ordinary
+		// pending-calls rules below.
 		decision, cmd, retryToolMsgs, err := detectStructuredOutput(newMessages, effectiveBindings, effectiveTool, effectiveProvider, finalNode)
 		if err != nil {
 			return nil, err
@@ -2440,17 +2488,20 @@ func applyModelNodeCommands(update map[string]any, mwCommands []*middleware.Comm
 }
 
 // resolveResponseFormat validates and unpacks an AgentOptions.ResponseFormat
-// value into (at most) one of a ToolStrategy or ProviderStrategy. See
-// WithAgentResponseFormat's doc comment for accepted types and behavior.
+// value into the build-time wiring pair (at most) one of a ToolStrategy or
+// ProviderStrategy. See WithAgentResponseFormat's doc comment for accepted
+// types and behavior.
 //
-// An AutoStrategy (or *AutoStrategy) is resolved eagerly at CreateAgent time
-// against model into a concrete ToolStrategy/ProviderStrategy via its Resolve
-// method, then re-dispatched; this keeps AutoStrategy a build-time selection
-// over the agent's bound model rather than a per-Invoke branch, matching how
-// the other strategies are unpacked once up front. model is the agent's bound
-// ChatModel (the positional first arg to CreateAgent); it is required only for
-// the AutoStrategy path and is otherwise ignored.
-func resolveResponseFormat(format any, model language.ChatModel) (*ToolStrategy, *ProviderStrategy, error) {
+// An AutoStrategy (or *AutoStrategy) is NOT resolved to a concrete strategy
+// here: build time only prepares the setup ToolStrategy's structured tools,
+// never deciding on capabilities and never erroring (factory.py:1097-1103);
+// the provider-first decision is deferred to every model call by
+// resolveEffectiveResponseFormat (factory.py:1430-1434). This removes the old
+// eager freeze, which wired the graph for the build-time model's choice while
+// the per-call resolution could pick the other strategy (e.g. tool wiring from
+// a ToolCalling build-time model, provider path per call after the anthropic
+// Capabilities change).
+func resolveResponseFormat(format any) (*ToolStrategy, *ProviderStrategy, error) {
 	switch v := format.(type) {
 	case nil:
 		return nil, nil, nil
@@ -2463,29 +2514,30 @@ func resolveResponseFormat(format any, model language.ChatModel) (*ToolStrategy,
 	case *ProviderStrategy:
 		return nil, v, nil
 	case AutoStrategy:
-		resolved, err := v.Resolve(model)
-		if err != nil {
-			return nil, nil, err
-		}
-		return resolveResponseFormat(resolved, model)
+		// Build-time setup only prepares the ToolStrategy's structured tools
+		// (factory.py:1097-1103: `tool_strategy_for_setup = ToolStrategy(schema=...)`
+		// whenever the initial format is an AutoStrategy) — no capability
+		// decision and no error here. The concrete strategy is chosen per model
+		// call, provider-first (factory.py:1430-1434), by
+		// resolveEffectiveResponseFormat; the returned setup ToolStrategy only
+		// wires the graph (structured bindings, routing) and is reused
+		// as-is when the per-call resolution lands on the tool path.
+		setup := NewToolStrategy(v.Schema)
+		return &setup, nil, nil
 	case *AutoStrategy:
 		if v == nil {
 			return nil, nil, nil
 		}
-		resolved, err := v.Resolve(model)
-		if err != nil {
-			return nil, nil, err
-		}
-		return resolveResponseFormat(resolved, model)
+		setup := NewToolStrategy(v.Schema)
+		return &setup, nil, nil
 	// Raw JSON schema (Python's `response_format: dict` overload): wrap in an
-	// AutoStrategy to preserve auto-detection intent, matching Python, then
-	// resolve against the bound model. Both the plain map spelling and the
-	// schema.Schema spelling (the type the strategy constructors take) are
-	// accepted.
+	// AutoStrategy to preserve auto-detection intent, matching Python
+	// (factory.py:1091-1095). Both the plain map spelling and the schema.Schema
+	// spelling (the type the strategy constructors take) are accepted.
 	case map[string]any:
-		return resolveResponseFormat(NewAutoStrategy(schema.Schema(v)), model)
+		return resolveResponseFormat(NewAutoStrategy(schema.Schema(v)))
 	case schema.Schema:
-		return resolveResponseFormat(NewAutoStrategy(v), model)
+		return resolveResponseFormat(NewAutoStrategy(v))
 	default:
 		return nil, nil, fmt.Errorf("agents: unsupported ResponseFormat type %T (expected ToolStrategy, ProviderStrategy, AutoStrategy, or a raw JSON schema)", format)
 	}
@@ -2547,11 +2599,12 @@ func structuredOutputToolChoice(toolStrategy *ToolStrategy) any {
 // WithThinking/WithToolChoice, but each returns the partner's own concrete
 // type, which cannot be duck-typed generically from the agents layer. When a
 // model does not implement ModelSettingsBinder:
-//   - a ProviderStrategy's response_format still reaches the model through
-//     language.StructuredCaller on the non-streaming path (see invokeModel);
-//   - on the streaming path the settings degrade to the retained post-hoc
-//     detectStructuredOutput JSON parse (see invokeModelStreaming);
-//   - other settings (temperature, ...) are dropped, mirroring how
+//   - a ProviderStrategy's schema still reaches the model through
+//     language.StrictStructuredCaller/language.StructuredCaller on the
+//     non-streaming path (see invokeModel) and through
+//     language.StreamStructured on the streaming path (a StructuredStreamer
+//     model constrains the stream natively; others stream schema-less);
+//   - non-schema settings (temperature, ...) are dropped, mirroring how
 //     bindModelTools drops tool_choice for models without language.ToolBinder.
 type ModelSettingsBinder interface {
 	// BindModelSettings returns a copy of the model carrying settings as
@@ -2734,9 +2787,14 @@ func resolveEffectiveResponseFormat(
 			}
 			return effectiveFormat{tool: &ts}, setupBindings, nil
 		}
-		// Initial AutoStrategy whose build-time resolution declared no
-		// structured tools (eager ProviderStrategy resolution): synthesize the
-		// bindings the ToolStrategy needs for this call.
+		// An AutoStrategy arriving here with no reusable setup bindings: the
+		// build-time format was an explicit ProviderStrategy (or none) and
+		// middleware swapped in an AutoStrategy against a tool-calling model.
+		// Since AutoStrategy build-time now always prepares setup tools
+		// (resolveResponseFormat), this only fires when setupBindings is
+		// empty — synthesize the bindings the ToolStrategy needs for this
+		// call (Python's setup always declares the structured tools for an
+		// AutoStrategy, so its effective ToolStrategy can always reuse them).
 		bindings, _, err := buildStructuredOutputTools(&ts)
 		if err != nil {
 			return effectiveFormat{}, nil, err
@@ -2849,13 +2907,17 @@ func effectiveBindToolChoice(requestChoice, initialChoice any, eff effectiveForm
 }
 
 // preparedModelCall carries the per-call bind result shared by the streaming
-// and non-streaming model invocations: the bound model, the merged settings
-// (and whether the model actually accepted them), and the effective strategy.
+// and non-streaming model invocations: the bound model (settings already
+// applied when the model implements ModelSettingsBinder), the merged settings,
+// the effective strategy, and the structured-output bindings the strategy
+// resolved to (the map the in-chain ToolStrategy parse matches tool calls
+// against — Python's _handle_model_output reads the effective strategy from
+// _get_bound_model, factory.py:1408-1413 + 1532).
 type preparedModelCall struct {
-	model         language.ChatModel
-	eff           effectiveFormat
-	settings      map[string]any
-	settingsBound bool
+	model    language.ChatModel
+	eff      effectiveFormat
+	bindings map[string]OutputToolBinding
+	settings map[string]any
 }
 
 // prepareModelCall binds a (possibly middleware-overridden) ModelRequest for
@@ -2892,11 +2954,14 @@ func prepareModelCall(
 	initialSettings map[string]any,
 ) (*preparedModelCall, error) {
 	settings := mergedBindSettings(eff, req.ModelSettings, initialSettings)
-	prepared := &preparedModelCall{model: model, eff: eff, settings: settings}
+	prepared := &preparedModelCall{model: model, eff: eff, bindings: bindings, settings: settings}
 
 	// Settings bind first: Python threads the kwargs through the single
 	// bind_tools call; Go splits it, and partner-style copy-semantics models
-	// carry the settings field through the subsequent tool bind.
+	// carry the settings field through the subsequent tool bind. The settings
+	// live on prepared.model itself, so both the plain invoke path and the
+	// native structured paths (Strict/StructuredCaller) see them — there is no
+	// "settings were bound, skip the native path" suppression.
 	if len(settings) > 0 {
 		if binder, ok := model.(ModelSettingsBinder); ok {
 			bound, err := binder.BindModelSettings(settings)
@@ -2905,12 +2970,11 @@ func prepareModelCall(
 			}
 			if bound != nil {
 				prepared.model = bound
-				prepared.settingsBound = true
 			}
 		}
 		// No ModelSettingsBinder: capability detection + degrade — see
-		// ModelSettingsBinder's doc comment (StructuredCaller / post-hoc parse
-		// still cover the ProviderStrategy response_format).
+		// ModelSettingsBinder's doc comment (StructuredCaller /
+		// StreamStructured still cover the ProviderStrategy schema).
 	}
 
 	finalTools, err := toolsFromAny(req.Tools)
@@ -3037,16 +3101,24 @@ const (
 // carrying the parsed value under state key "structured_response", ending the
 // run without visiting the tools node or running AfterModel hooks.
 //
-// Failure retry: mirroring Python's model node (factory.py:1204-1270), a
-// multiple-structured-outputs error or a single call's parse failure consults
-// the ToolStrategy's HandleErrors policy (see handleStructuredOutputError).
-// When the policy elects retry, detectStructuredOutput returns structuredRetry
-// with one error ToolMessage per structured call; the model node appends them
-// to the update and the graph routes back to the model (the calls count as
-// answered, so buildRouteAfterModel's step 6 loops instead of dispatching
-// tools or exiting). When the policy elects raise, the error is returned
-// verbatim. ProviderStrategy parse failures always raise (Python does not
-// retry them either).
+// Both branches are the RETAINED post-hoc fallback: the primary parse for
+// BOTH strategies runs inside the wrap_model_call chain (structuredModelOutput
+// — the mirror of Python's _handle_model_output in _execute_model_sync), so
+// this function only fires for responses that skipped it — cache hits (which
+// bypass the handler) and middleware ModelResponses that short-circuited the
+// chain or dropped the parsed value.
+//
+// Failure retry: mirroring Python's _handle_model_output (factory.py:1295-1367),
+// a multiple-structured-outputs error or a single call's parse failure
+// consults the ToolStrategy's HandleErrors policy (see
+// handleStructuredOutputError). When the policy elects retry,
+// detectStructuredOutput returns structuredRetry with one error ToolMessage
+// per structured call; the model node appends them to the update and the
+// graph routes back to the model (the calls count as answered, so
+// buildRouteAfterModel's step 6 loops instead of dispatching tools or
+// exiting). When the policy elects raise, the error is returned verbatim.
+// ProviderStrategy parse failures always raise (Python does not retry them
+// either).
 func detectStructuredOutput(
 	newMessages []messages.Message,
 	structuredBindings map[string]OutputToolBinding,
@@ -3099,11 +3171,10 @@ func detectStructuredOutput(
 				}
 				return structuredPass, nil, nil, exc
 			}
-			content := ""
-			if toolStrategy != nil {
-				content = toolStrategy.ToolMessageContent
-			}
-			content = cmp.Or(content, fmt.Sprintf("Returned structured response via %s.", call.Name))
+			// Python: `effective_response_format.tool_message_content or
+			// f"Returning structured response: {structured_response}"`
+			// (factory.py:1334-1337).
+			content := cmp.Or(toolStrategy.ToolMessageContent, fmt.Sprintf("Returning structured response: %v", parsed))
 			toolMsg := messages.Tool(call.ID, content)
 			toolMsg.Name = call.Name
 			updatedMessages := append(append([]messages.Message(nil), newMessages...), toolMsg)
@@ -3121,7 +3192,11 @@ func detectStructuredOutput(
 		binding := ProviderStrategyBindingFromSchemaSpec(providerStrategy.SchemaSpec)
 		parsed, err := binding.Parse(last)
 		if err != nil {
-			return structuredPass, nil, nil, err
+			// Same wrap as the in-chain parse (factory.py:1283-1290: a dict
+			// schema has no __name__, so the name is the "response_format"
+			// fallback), so a cache-hit parse failure surfaces the same
+			// *StructuredOutputValidationError type the handler path raises.
+			return structuredPass, nil, nil, NewStructuredOutputValidationError("response_format", err, last)
 		}
 		return structuredDone, &types.Command{
 			Update: map[string]any{
@@ -3167,31 +3242,37 @@ func applyAgentName(msgs []messages.Message, agentName string) {
 // prepareModelCall (tools + tool_choice + model settings already applied; see
 // preparedModelCall).
 //
-// When the effective strategy is a ProviderStrategy whose response_format
-// kwargs were NOT already bound via ModelSettingsBinder AND the (possibly
-// tool-bound) model implements language.StructuredCaller, the call routes
-// through language.InvokeStructured — the provider-native structured-output
-// path (e.g. OpenAI's response_format). The native path produces JSON text
-// that detectStructuredOutput's post-hoc parse still handles, so the
-// structured_response plumbing is unchanged. Models that do NOT implement
-// StructuredCaller fall through to plain model.Invoke, preserving the existing
-// post-hoc JSON-decode behavior. (When the kwargs WERE bound via
-// ModelSettingsBinder the bound model already carries the provider-native
-// response_format, so plain Invoke is used — Python parity, where the kwargs
-// travel through bind_tools and model_.invoke is called directly.)
+// When the effective strategy is a ProviderStrategy, the call takes the
+// provider-native structured-output path, in interface order:
 //
-// Tool binding (if any) runs BEFORE the StructuredCaller check, so a model
-// whose bound form implements StructuredCaller still takes the native path —
-// the bound value (not the original) is what gets passed to InvokeStructured.
+//   - language.StrictStructuredCaller: InvokeStructuredStrict with a
+//     strict=true hint — the Go channel for Python redundantly setting
+//     strict=True on the bind for OpenAI-compatible chat-completions models
+//     (factory.py:1470-1473); the model serializes the hint per its own
+//     CC/Responses gating, and non-strict-aware models never see it;
+//   - language.StructuredCaller: language.InvokeStructured (no hint —
+//     Python passes no strict for non-OpenAI models either);
+//   - neither: plain model.Invoke, and the schema guarantee falls to the
+//     in-chain parse in structuredModelOutput below (and the model node's
+//     detectStructuredOutput post-hoc fallback).
+//
+// Both native paths run regardless of whether ModelSettingsBinder already
+// bound the response_format kwargs: settings live on prepared.model (the
+// bound copy), so the native path cannot lose them.
+//
+// Tool binding (if any) runs BEFORE these interface checks (inside
+// prepareModelCall), so a model whose bound form implements the interfaces
+// still takes the native path — the bound value is what gets invoked.
+//
+// The output is then parsed by structuredModelOutput INSIDE the
+// wrap_model_call chain (factory.py:1531-1539: Python parses in
+// _execute_model_sync via _handle_model_output and raises
+// StructuredOutputValidationError there), so Retry/Fallback/ModelRefusal
+// middleware can intercept a parse failure of EITHER strategy — the
+// ToolStrategy tool-call parse included (test_structured_output_retry.py).
 //
 // agentName, when non-empty, is stamped onto the resulting AI message(s) (see
 // applyAgentName).
-//
-// The streaming sibling (invokeModelStreaming) shares the same prepared bind,
-// so a ProviderStrategy's response_format reaches the model on both paths
-// when it implements ModelSettingsBinder; streaming additionally keeps the
-// post-hoc detectStructuredOutput parse as the fallback for models that only
-// implement StructuredCaller (or neither).
 func invokeModel(ctx context.Context, req middleware.ModelRequest, prepared *preparedModelCall, agentName string) (middleware.ModelResponse, error) {
 	model := prepared.model
 
@@ -3201,22 +3282,28 @@ func invokeModel(ctx context.Context, req middleware.ModelRequest, prepared *pre
 	}
 
 	// ProviderStrategy native path: when the caller supplied a schema and
-	// the (possibly bound) model implements StructuredCaller, route the call
-	// through language.InvokeStructured, which prefers the native path. The
-	// up-front interface check is intentional: language.InvokeStructured
-	// would otherwise fall back to its own Invoke + JSON-validate path for
-	// non-StructuredCaller models, which would surface schema-violation
-	// errors here rather than letting the existing detectStructuredOutput
-	// post-hoc parse own that behavior (preserving backward compatibility).
-	if structuredSchema := providerStrategySchema(prepared.eff.provider); len(structuredSchema) > 0 && !prepared.settingsBound {
+	// the (possibly bound) model implements one of the structured-output
+	// interfaces, route the call through it so the schema reaches the wire
+	// natively. The up-front interface check is intentional:
+	// language.InvokeStructured would otherwise fall back to its own Invoke +
+	// JSON-validate path for non-StructuredCaller models, which would surface
+	// schema-violation errors here rather than letting the existing
+	// detectStructuredOutput post-hoc parse own that behavior (preserving
+	// backward compatibility).
+	if structuredSchema := providerStrategySchema(prepared.eff.provider); len(structuredSchema) > 0 {
+		if strictCaller, ok := model.(language.StrictStructuredCaller); ok {
+			result, err := strictCaller.InvokeStructuredStrict(ctx, invokeMessages, structuredSchema, &structuredStrictHint)
+			if err != nil {
+				return middleware.ModelResponse{}, err
+			}
+			return structuredModelOutput(prepared.eff, prepared.bindings, result, agentName)
+		}
 		if _, ok := model.(language.StructuredCaller); ok {
 			result, err := language.InvokeStructured(ctx, model, invokeMessages, structuredSchema)
 			if err != nil {
 				return middleware.ModelResponse{}, err
 			}
-			resultMsgs := []messages.Message{result}
-			applyAgentName(resultMsgs, agentName)
-			return middleware.ModelResponse{Result: resultMsgs}, nil
+			return structuredModelOutput(prepared.eff, prepared.bindings, result, agentName)
 		}
 	}
 
@@ -3224,8 +3311,152 @@ func invokeModel(ctx context.Context, req middleware.ModelRequest, prepared *pre
 	if err != nil {
 		return middleware.ModelResponse{}, err
 	}
+	return structuredModelOutput(prepared.eff, prepared.bindings, result, agentName)
+}
+
+// structuredStrictHint is the strict hint invokeModel passes to
+// StrictStructuredCaller models: Python binds strict=True for OpenAI-
+// compatible chat-completions models under a ProviderStrategy
+// (factory.py:1470-1473), and the interface's implementers gate the CC/
+// Responses serialization themselves; models not implementing the interface
+// fall back to InvokeStructured without a hint, matching Python where
+// non-OpenAI models never receive strict.
+var structuredStrictHint = true
+
+// providerStructuredModelOutput finishes a model call made under an effective
+// ProviderStrategy, mirroring Python's _handle_model_output provider branch
+// as it runs inside _execute_model_sync (factory.py:1283-1290, invoked at
+// :1532-1545): a tool-call-free output is parsed as the structured response
+// HERE — inside the wrap_model_call chain — so a parse failure surfaces as
+// *StructuredOutputValidationError for Retry/Fallback/ModelRefusal
+// middleware (test_model_refusal.py:139-154: unguarded raises
+// StructuredOutputValidationError; ModelRefusalMiddleware converts a refusing
+// message's error into ModelRefusalError). The parsed value rides the
+// returned ModelResponse, which the model node commits to state
+// "structured_response" and ends the run with (factory.py:271-274). A nil
+// strategy or a tool-carrying output passes through untouched (Python returns
+// {"messages": [output]} there — tool calls route on, and detection falls to
+// detectStructuredOutput as the retained post-hoc fallback, e.g. cache hits).
+func providerStructuredModelOutput(providerStrategy *ProviderStrategy, result messages.Message, agentName string) (middleware.ModelResponse, error) {
 	resultMsgs := []messages.Message{result}
 	applyAgentName(resultMsgs, agentName)
+	if providerStrategy == nil || len(result.ToolCalls) > 0 {
+		return middleware.ModelResponse{Result: resultMsgs}, nil
+	}
+	binding := ProviderStrategyBindingFromSchemaSpec(providerStrategy.SchemaSpec)
+	parsed, err := binding.Parse(result)
+	if err != nil {
+		// Python: StructuredOutputValidationError(schema_name, exc, output)
+		// with schema_name = getattr(schema, "__name__", "response_format")
+		// (factory.py:1283-1290) — every Go schema is a dict, which has no
+		// __name__, so the name is always the "response_format" fallback.
+		return middleware.ModelResponse{}, NewStructuredOutputValidationError("response_format", err, result)
+	}
+	return middleware.ModelResponse{Result: resultMsgs, StructuredResponse: parsed}, nil
+}
+
+// structuredModelOutput finishes a model call made under an effective
+// structured-output strategy — the Go mirror of Python's `_handle_model_output`
+// (factory.py:1267-1369) as it runs inside `_execute_model_sync`
+// (factory.py:1531-1539), i.e. INSIDE the wrap_model_call chain. Both of the
+// function's branches therefore surface structured-output failures to
+// Retry/Fallback/ModelRefusal middleware, which may catch the error and
+// re-invoke the handler (test_structured_output_retry.py: every variant there
+// relies on the ToolStrategy parse raising StructuredOutputError from inside
+// the chain — this port previously kept the Tool branch in the model node's
+// post-hoc detectStructuredOutput, so middleware could not intercept it).
+//
+//   - Provider branch (factory.py:1277-1293): a tool-call-free output parses
+//     as the structured response (providerStructuredModelOutput); a
+//     tool-carrying output routes on.
+//   - Tool branch (factory.py:1295-1367): tool calls matching the effective
+//     bindings are the structured output. Multiple matches raise
+//     MultipleStructuredOutputsError unless the strategy's HandleErrors policy
+//     elects retry (then one error ToolMessage per call is appended and the
+//     response carries NO structured response, so the model node's stale-clear
+//     writes None and routing loops back to the model). A single match parses;
+//     success appends the structured-output ToolMessage and sets
+//     StructuredResponse (the model node commits it and ends the run —
+//     factory.py:271-274); failure raises StructuredOutputValidationError
+//     unless HandleErrors elects retry.
+//
+// A nil strategy (no structured output) passes the result through with the
+// agent name stamped. The model node's detectStructuredOutput remains the
+// retained post-hoc fallback for responses that skipped this function — cache
+// hits and middleware ModelResponses that bypassed or dropped the in-chain
+// parse.
+func structuredModelOutput(
+	eff effectiveFormat,
+	bindings map[string]OutputToolBinding,
+	result messages.Message,
+	agentName string,
+) (middleware.ModelResponse, error) {
+	// Provider branch and the no-strategy pass-through both live in
+	// providerStructuredModelOutput (its nil-strategy pass-through is Python's
+	// `return {"messages": [output]}` fallback at factory.py:1369).
+	if eff.provider != nil || eff.tool == nil {
+		return providerStructuredModelOutput(eff.provider, result, agentName)
+	}
+
+	resultMsgs := []messages.Message{result}
+	applyAgentName(resultMsgs, agentName)
+
+	// Tool branch (factory.py:1295-1367): only tool calls whose name matches a
+	// structured-output binding participate.
+	matched := make([]messages.ToolCall, 0, 1)
+	for _, call := range result.ToolCalls {
+		if _, ok := bindings[call.Name]; ok {
+			matched = append(matched, call)
+		}
+	}
+	if len(matched) > 1 {
+		// factory.py:1307-1326: multiple structured outputs -> error, then
+		// either one error ToolMessage per call (retry) or raise.
+		names := make([]string, len(matched))
+		for i, call := range matched {
+			names[i] = call.Name
+		}
+		exc := NewMultipleStructuredOutputsError(names, result)
+		if shouldRetry, message := handleStructuredOutputError(eff.tool, exc); shouldRetry {
+			retry := make([]messages.Message, 0, len(matched))
+			for _, call := range matched {
+				m := messages.Tool(call.ID, message)
+				m.Name = call.Name
+				retry = append(retry, m)
+			}
+			return middleware.ModelResponse{Result: append(resultMsgs, retry...)}, nil
+		}
+		return middleware.ModelResponse{}, exc
+	}
+	if len(matched) == 1 {
+		// factory.py:1328-1367: single structured output -> parse, then either
+		// the structured-output ToolMessage + structured_response (success) or
+		// an error ToolMessage (retry) / raise.
+		call := matched[0]
+		binding := bindings[call.Name]
+		parsed, err := binding.Parse(call.Args)
+		if err != nil {
+			exc := NewStructuredOutputValidationError(call.Name, err, result)
+			if shouldRetry, message := handleStructuredOutputError(eff.tool, exc); shouldRetry {
+				m := messages.Tool(call.ID, message)
+				m.Name = call.Name
+				return middleware.ModelResponse{Result: append(resultMsgs, m)}, nil
+			}
+			return middleware.ModelResponse{}, exc
+		}
+		// Python: `effective_response_format.tool_message_content or
+		// f"Returning structured response: {structured_response}"`
+		// (factory.py:1334-1337).
+		content := cmp.Or(eff.tool.ToolMessageContent, fmt.Sprintf("Returning structured response: %v", parsed))
+		toolMsg := messages.Tool(call.ID, content)
+		toolMsg.Name = call.Name
+		return middleware.ModelResponse{
+			Result:             append(resultMsgs, toolMsg),
+			StructuredResponse: parsed,
+		}, nil
+	}
+	// No structured call in the output: Python returns {"messages": [output]}
+	// (factory.py:1369) — the tool calls (if any) route on to the tools node.
 	return middleware.ModelResponse{Result: resultMsgs}, nil
 }
 
@@ -3319,18 +3550,28 @@ func hashToolsAndSettings(tools []any, settings map[string]any, toolChoice any) 
 // an event sink is active (see buildModelNode's handler). It uses the same
 // prepared bind (prepareModelCall): tools + tool_choice + model settings —
 // including a ProviderStrategy's response_format kwargs when the model
-// implements ModelSettingsBinder — are applied before model.Stream, so the
-// effective per-call strategy reaches the streaming path exactly like the
-// non-streaming one (Python binds once and the bound model serves both invoke
-// and stream). For models without ModelSettingsBinder the ProviderStrategy
-// degrades to the retained post-hoc detectStructuredOutput parse of the
-// assembled message (language.StructuredCaller has no streaming form).
+// implements ModelSettingsBinder — are applied before the stream is opened,
+// so the effective per-call strategy reaches the streaming path exactly like
+// the non-streaming one (Python binds once and the bound model serves both
+// invoke and stream). A ProviderStrategy additionally routes the stream
+// through language.StreamStructured: a model implementing
+// language.StructuredStreamer constrains the streamed output to the schema
+// natively (the schema reaches the wire), while every other model falls back
+// inside StreamStructured to a plain m.Stream — schema-less, the streaming
+// symmetric of invokeModel's non-StructuredCaller degrade. The chunk type is
+// identical either way, so the streamChunkBridge/projection consumption loop
+// below is unchanged, and the assembled output is parsed by
+// structuredModelOutput exactly like the non-streaming path (parse failures
+// of either strategy raise *StructuredOutputValidationError inside the
+// wrap_model_call chain).
 //
 // The assembled message is returned in a ModelResponse exactly like
 // invokeModel, so the rest of the model node (structured-output detection,
 // AfterModel hooks, state update) is identical between the streaming and
 // non-streaming paths — state semantics are unchanged (see the design spec's
-// Step 2).
+// Step 2). Python's agent-level response_format does not stream through a
+// progressive parser: the structured_response is still written to state in
+// one shot from the assembled output.
 //
 // mws is the agent's full middleware list. Any middleware implementing
 // middleware.WrapModelStreamHook is composed (in WrapModelCall order,
@@ -3346,7 +3587,19 @@ func invokeModelStreaming(ctx context.Context, req middleware.ModelRequest, prep
 		invokeMessages = append([]messages.Message{*req.SystemMessage}, req.Messages...)
 	}
 
-	stream, err := model.Stream(ctx, invokeMessages)
+	// ProviderStrategy streaming: route through language.StreamStructured so
+	// a StructuredStreamer model carries the schema on the wire (the native
+	// structured stream); models not implementing it degrade inside
+	// StreamStructured to a verbatim m.Stream. Either way the resulting chunk
+	// stream has the same shape a bare m.Stream produces, so the bridge loop
+	// below consumes it unchanged.
+	var stream runnables.Stream[messages.Message]
+	var err error
+	if structuredSchema := providerStrategySchema(prepared.eff.provider); len(structuredSchema) > 0 {
+		stream, err = language.StreamStructured(ctx, model, invokeMessages, structuredSchema)
+	} else {
+		stream, err = model.Stream(ctx, invokeMessages)
+	}
 	if err != nil {
 		return middleware.ModelResponse{}, err
 	}
@@ -3491,7 +3744,11 @@ func invokeModelStreaming(ctx context.Context, req middleware.ModelRequest, prep
 		if !streamHidden {
 			sink.emitModelEnd(resultMsgs[0])
 		}
-		return middleware.ModelResponse{Result: resultMsgs}, nil
+		// Structured-output parse runs after model_end: Python's stream has
+		// already surfaced every token by the time _handle_model_output
+		// parses, and a parse failure still surfaces to wrap_model_call
+		// middleware as *StructuredOutputValidationError.
+		return structuredModelOutput(prepared.eff, prepared.bindings, out, agentName)
 	}
 	// Stream ended without an explicit message-finish (provider quirk): fall
 	// back to a non-streaming Invoke so the caller still gets a well-formed
@@ -3508,7 +3765,7 @@ func invokeModelStreaming(ctx context.Context, req middleware.ModelRequest, prep
 	if !streamHidden {
 		sink.emitModelEnd(resultMsgs[0])
 	}
-	return middleware.ModelResponse{Result: resultMsgs}, nil
+	return structuredModelOutput(prepared.eff, prepared.bindings, result, agentName)
 }
 
 // newToolsNode builds the "tools" graph node backed by a

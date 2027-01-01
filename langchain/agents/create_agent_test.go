@@ -655,12 +655,14 @@ func TestCreateAgentSchemaResponseFormat(t *testing.T) {
 }
 
 // TestCreateAgentAutoStrategyResolution proves the WithAgentResponseFormat
-// dispatch resolves an AutoStrategy eagerly at CreateAgent time against the
-// agent's bound model: ToolCalling models end up with a ToolStrategy-wired
-// agent (structured tool call surfaces as structured_response), StructuredOutput-
-// only models end up with a ProviderStrategy-wired agent (JSON text surfaces as
-// structured_response), and a model declaring neither capability yields a typed
-// *StructuredOutputUnsupportedError from CreateAgent itself.
+// wiring under an AutoStrategy: build time only prepares the setup
+// ToolStrategy's tools (factory.py:1097-1103) — no eager freeze, no error —
+// and the concrete strategy is picked provider-first on every model call
+// (factory.py:1430-1434). A ToolCalling-only model lands on the tool path
+// (structured tool call surfaces as structured_response), a StructuredOutput
+// model lands on the provider path (JSON text surfaces as
+// structured_response), and a model declaring neither capability still builds
+// — the ToolStrategy fallback fails later, at bind time (Python parity).
 func TestCreateAgentAutoStrategyResolution(t *testing.T) {
 	t.Run("tool_calling_model_resolves_to_tool_strategy", func(t *testing.T) {
 		toolName := NewToolStrategy(answerSchema()).SchemaSpecs[0].Name
@@ -710,16 +712,21 @@ func TestCreateAgentAutoStrategyResolution(t *testing.T) {
 		}
 	})
 
-	t.Run("neither_capability_returns_typed_error_from_create_agent", func(t *testing.T) {
+	t.Run("neither_capability_builds_and_fails_at_bind_time", func(t *testing.T) {
 		model := language.NewFakeChatModel(
 			language.WithCapabilities(language.ChatModelCapabilities{}),
 		)
-		_, err := CreateAgent(model, nil, WithAgentResponseFormat(NewAutoStrategy(answerSchema())))
-		if err == nil {
-			t.Fatal("expected error from CreateAgent for model with neither capability")
+		// Build-time no longer freezes an AutoStrategy resolution, so a
+		// capability-less model constructs fine (factory.py:1097-1103 setup
+		// declares the tools without deciding); the unconditional
+		// ToolStrategy fallback then fails on the model call itself, at
+		// bind_tools time — Python parity.
+		agent, err := CreateAgent(model, nil, WithAgentResponseFormat(NewAutoStrategy(answerSchema())))
+		if err != nil {
+			t.Fatalf("create agent: expected build to succeed, got %v", err)
 		}
-		if _, ok := errors.AsType[*StructuredOutputUnsupportedError](err); !ok {
-			t.Fatalf("expected *StructuredOutputUnsupportedError from CreateAgent, got %T (%v)", err, err)
+		if _, err := agent.Invoke(t.Context(), []messages.Message{messages.Human("hi")}); err == nil {
+			t.Fatal("expected bind-time failure on invoke for model with neither capability")
 		}
 	})
 
@@ -1937,15 +1944,15 @@ func TestResponseFormatPointerVariants(t *testing.T) {
 		t.Fatalf("*AutoStrategy with tool-calling model: %v", err)
 	}
 
-	// A model with neither tool calling nor structured output cannot resolve
-	// an AutoStrategy (nil *AutoStrategy is a no-op, non-nil errors).
+	// A model with neither capability builds (no eager AutoStrategy freeze);
+	// its unconditional ToolStrategy fallback fails later, at bind time.
 	noCaps := language.NewFakeChatModel(language.WithCapabilities(language.ChatModelCapabilities{}))
-	_, err := CreateAgent(noCaps, nil, WithAgentResponseFormat(&auto))
-	if err == nil {
-		t.Fatal("expected StructuredOutputUnsupportedError for a no-capability model")
+	noCapsAgent, err := CreateAgent(noCaps, nil, WithAgentResponseFormat(&auto))
+	if err != nil {
+		t.Fatalf("*AutoStrategy with no-capability model: %v", err)
 	}
-	if _, ok := errors.AsType[*StructuredOutputUnsupportedError](err); !ok {
-		t.Fatalf("expected *StructuredOutputUnsupportedError, got %T: %v", err, err)
+	if _, err := noCapsAgent.Invoke(t.Context(), []messages.Message{messages.Human("hi")}); err == nil {
+		t.Fatal("expected bind-time failure for a no-capability model")
 	}
 }
 

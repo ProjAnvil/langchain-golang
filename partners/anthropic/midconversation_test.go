@@ -180,6 +180,67 @@ func TestMidConversationSystemTrailingInPlace(t *testing.T) {
 	}
 }
 
+// TestMidConversationSystemCitationsPreservedInPlace ports
+// test__format_messages_system_citations_preserved_in_place: an in-place
+// system text block keeps its citations on the wire while the LangChain
+// block id is dropped and each citation's null file_id is cleaned
+// (_format_text_block, chat_models.py:537-557).
+func TestMidConversationSystemCitationsPreservedInPlace(t *testing.T) {
+	logs := captureAnthropicWarnings(t)
+	sys := messages.System("")
+	sys.ContentBlocks = []messages.ContentBlock{
+		messages.ParseContentBlock(map[string]any{
+			"type": "text",
+			"text": "Be concise.",
+			"id":   "lc_abc123",
+			"citations": []any{
+				map[string]any{"type": "char_location", "cited_text": "foo", "file_id": nil},
+			},
+		}),
+	}
+	request := midConvInvoke(t, "claude-opus-5", []messages.Message{
+		messages.Human("Review foo()"),
+		sys,
+	})
+
+	roles := midConvRoles(t, request)
+	if len(roles) != 2 || roles[0] != "user" || roles[1] != "system" {
+		t.Fatalf("roles: %v, want the system run in place", roles)
+	}
+	rawContent, ok := midConvMessage(t, request, 1)["content"].([]any)
+	if !ok || len(rawContent) != 1 {
+		t.Fatalf("system content: %#v, want one formatted block",
+			midConvMessage(t, request, 1)["content"])
+	}
+	block, ok := rawContent[0].(map[string]any)
+	if !ok {
+		t.Fatalf("system block not an object: %#v", rawContent[0])
+	}
+	if block["type"] != "text" || block["text"] != "Be concise." {
+		t.Fatalf("system text block: %#v", block)
+	}
+	if _, has := block["id"]; has {
+		t.Fatalf("LangChain block id must not reach the wire: %#v", block)
+	}
+	citations, ok := block["citations"].([]any)
+	if !ok || len(citations) != 1 {
+		t.Fatalf("citations = %#v, want them preserved", block["citations"])
+	}
+	citation, ok := citations[0].(map[string]any)
+	if !ok {
+		t.Fatalf("citation not an object: %#v", citations[0])
+	}
+	if _, has := citation["file_id"]; has {
+		t.Fatalf("null file_id must be cleaned: %#v", citation)
+	}
+	if citation["type"] != "char_location" || citation["cited_text"] != "foo" {
+		t.Fatalf("citation fields: %#v", citation)
+	}
+	if logs.Len() > 0 {
+		t.Fatalf("in-place placement must not warn, got: %s", logs.String())
+	}
+}
+
 // TestMidConversationSystemBeforeAITurnInPlace mirrors Python
 // test__format_messages_system_between_user_and_ai_sent_in_place: a system
 // run immediately before an assistant turn is a legal in-place position.

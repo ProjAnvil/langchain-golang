@@ -26,10 +26,17 @@ type ChatModel struct {
 	options    map[string]any
 }
 
-// Compile-time guard: ChatModel (value receiver) satisfies
+// Compile-time guards: ChatModel (value receiver) satisfies
 // language.StructuredCaller so the agent's ProviderStrategy native path can
-// use it.
-var _ language.StructuredCaller = ChatModel{}
+// use it, and language.StructuredStreamer so core structured streaming
+// reaches the native implementation. WithJSONMode additionally satisfies
+// structuredoutput.JSONModeModel[ChatModel] (asserted by the BindOptions
+// json_mode tests) so the core paths reach native implementations instead of
+// their fallbacks.
+var (
+	_ language.StructuredCaller   = ChatModel{}
+	_ language.StructuredStreamer = ChatModel{}
+)
 
 // NewChatModel creates an Ollama chat model adapter.
 func NewChatModel(opts ...modelconfig.Option) ChatModel {
@@ -152,7 +159,14 @@ func (m ChatModel) BindTools(boundTools []tools.Tool) (language.ChatModel, error
 
 // WithStructuredOutput returns a copy of the model configured for Ollama
 // structured output. Ollama accepts the raw JSON schema directly in the
-// request format field; the name and strict flag are not used by the API.
+// request format field; the name and strict flag are not used by the API
+// (Python drops the strict kwarg outright, chat_models.py:1695).
+//
+// The schema is sent verbatim and is the caller's full responsibility:
+// Python normalizes TypedDict schemas by injecting a "required" list of all
+// properties (chat_models.py:1761-1766); Go performs no such normalization,
+// so a schema without its own "required" list constrains nothing at parse
+// time.
 func (m ChatModel) WithStructuredOutput(
 	name string,
 	outputSchema schema.Schema,
@@ -163,6 +177,32 @@ func (m ChatModel) WithStructuredOutput(
 	return next
 }
 
+// WithJSONMode returns a copy of the model constrained to emit valid JSON:
+// the request format field is the string "json", the same request form as the
+// construction-time WithJSONMode option (options.go:33-35). It is the Go form
+// of Python's json_mode binding (`self.bind(format="json")`,
+// langchain_ollama/chat_models.py:1726-1728) and satisfies
+// structuredoutput.JSONModeModel, so structuredoutput.BindOptions with
+// MethodJSONMode can configure the model instead of failing at the
+// "requires a model with a WithJSONMode method" assertion — closing the gap
+// left by declaring Capabilities().JSONMode without the method. The schema,
+// if any, is never sent on the wire in this mode.
+func (m ChatModel) WithJSONMode() ChatModel {
+	next := m
+	next.format = "json"
+	return next
+}
+
+// structuredFormatName resolves the name accompanying a structured schema:
+// the schema "title" when present, else "response_format". The Ollama API
+// ignores the name (only the raw JSON schema in the format field matters).
+func structuredFormatName(sch schema.Schema) string {
+	if title, ok := sch["title"].(string); ok && title != "" {
+		return title
+	}
+	return "response_format"
+}
+
 // InvokeStructured implements language.StructuredCaller via Ollama's native
 // json_schema format — Python's DEFAULT for with_structured_output
 // (langchain_ollama/chat_models.py:1448,1751 `format=response_format`). It
@@ -170,16 +210,41 @@ func (m ChatModel) WithStructuredOutput(
 // request `format` field to the JSON schema; name/strict are unused by the
 // Ollama API) and delegates to Invoke. The model returns JSON text conforming
 // to sch, matching language.InvokeStructured's "returned text is JSON" contract.
+// Unlike the core structuredoutput.BindOptions path (which threads the
+// ls_structured_output_format run metadata into the model call), this native
+// path attaches no such metadata.
 func (m ChatModel) InvokeStructured(
 	ctx context.Context,
 	input []messages.Message,
 	sch schema.Schema,
 ) (messages.Message, error) {
-	name := "response_format"
-	if title, ok := sch["title"].(string); ok && title != "" {
-		name = title
+	return m.WithStructuredOutput(structuredFormatName(sch), sch, true).Invoke(ctx, input)
+}
+
+// StreamStructured implements language.StructuredStreamer, the streaming
+// counterpart of InvokeStructured. Dispatch by schema presence:
+//
+//   - len(sch) > 0 streams with the JSON schema in the request format field
+//     (WithStructuredOutput), the same wire shape as the invoke face — invoke
+//     and stream share buildRequest (stream.go), so both put the identical
+//     schema map on the wire (Python's json_schema bind, chat_models.py:1770-1776).
+//   - len(sch) == 0 is a defensive branch for callers reaching
+//     language.StreamStructured directly with no schema: the closest Ollama
+//     behavior is JSON mode (format="json", chat_models.py:1726-1728). The
+//     core structuredoutput path never routes here — it rejects an empty
+//     schema for json_schema up front (validateMethod) and dispatches
+//     json_mode straight to WithJSONMode().Stream without StreamStructured,
+//     so both faces of one Options stay on a single wire contract.
+func (m ChatModel) StreamStructured(
+	ctx context.Context,
+	input []messages.Message,
+	sch schema.Schema,
+	opts ...runnables.Option,
+) (runnables.Stream[messages.Message], error) {
+	if len(sch) == 0 {
+		return m.WithJSONMode().Stream(ctx, input, opts...)
 	}
-	return m.WithStructuredOutput(name, sch, true).Invoke(ctx, input)
+	return m.WithStructuredOutput(structuredFormatName(sch), sch, true).Stream(ctx, input, opts...)
 }
 
 // Capabilities returns the adapter capability declaration.

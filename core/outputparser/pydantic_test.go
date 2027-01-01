@@ -487,14 +487,14 @@ func TestNumberFloatTypes(t *testing.T) {
 	}
 }
 
-func TestRequiredKeysAndAnySlice(t *testing.T) {
-	if got := requiredKeys([]string{"a", "b"}); len(got) != 2 || got[0] != "a" {
+func TestRequiredKeysAndAnySlice(t *testing.T) { // uses exported RequiredKeys (was requiredKeys)
+	if got := RequiredKeys([]string{"a", "b"}); len(got) != 2 || got[0] != "a" {
 		t.Fatalf("[]string: %#v", got)
 	}
-	if got := requiredKeys([]any{"a", 1, "b"}); len(got) != 2 || got[1] != "b" {
+	if got := RequiredKeys([]any{"a", 1, "b"}); len(got) != 2 || got[1] != "b" {
 		t.Fatalf("[]any filters non-strings: %#v", got)
 	}
-	if got := requiredKeys("x"); got != nil {
+	if got := RequiredKeys("x"); got != nil {
 		t.Fatalf("default: %#v", got)
 	}
 	if got := anySlice([]string{"a"}); len(got) != 1 || got[0] != "a" {

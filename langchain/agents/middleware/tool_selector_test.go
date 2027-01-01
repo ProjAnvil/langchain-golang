@@ -98,7 +98,11 @@ func TestToolSelectorStructuredParseFailures(t *testing.T) {
 		response messages.Message
 		wantErr  string
 	}{
-		{"invalid json", messages.AI("not json"), "parse structured response"},
+		// Invalid JSON now fails inside language.InvokeStructured's native
+		// path (core hardening: decode + required-key check), surfacing
+		// through the "structured output" wrap instead of the selector's own
+		// re-parse.
+		{"invalid json", messages.AI("not json"), "structured output"},
 		{"missing tools key", messages.AI(`{"other":["search"]}`), "missing"},
 		{"tools not array", messages.AI(`{"tools":"search"}`), "is not an array"},
 		{"item not string", messages.AI(`{"tools":[42]}`), "is not a string"},

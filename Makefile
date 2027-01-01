@@ -11,6 +11,8 @@ COVERAGE_PKGS := \
 	core/messages \
 	core/streamevents \
 	core/language \
+	core/structuredoutput \
+	core/outputparser \
 	partners/openai \
 	partners/anthropic \
 	standardtests \
@@ -20,7 +22,9 @@ COVERAGE_PKGS := \
 	partners/jina \
 	partners/mcp \
 	partners/gemini \
+	partners/ollama \
 	langchain/toolkits/sqltoolkit \
+	langchain/agents \
 	langgraph/graph \
 	deepagents \
 	deepagents/backends \

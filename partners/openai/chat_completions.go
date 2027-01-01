@@ -412,11 +412,21 @@ func (m ChatModel) buildChatCompletionsRequest(input []messages.Message) (chatCo
 	// structuredOutput binding (InvokeStructured / WithStructuredOutput) wins
 	// over a raw responseFormat dict. On the wire the json_schema config takes
 	// the CC-native nested form
-	// {"type":"json_schema","json_schema":{name,schema,strict}}; strict is
-	// omitted when false and name is omitted when empty (an explicit "name":""
-	// is rejected by the API), mirroring the Responses path's omitempty
-	// serialization. json_mode / raw dicts ({"type":"json_object"}, ...) pass
-	// through verbatim.
+	// {"type":"json_schema","json_schema":{name,schema,strict}}. Strict
+	// serialization splits by channel, mirroring
+	// _convert_to_openai_response_format (base.py:4595-4611) over
+	// convert_to_openai_function (function_calling.py:480-488):
+	//
+	//   - the legacy WithStructuredOutput(bool) channel keeps the historical
+	//     shape — strict:true written, false omitted;
+	//   - the tri-state WithStructuredOutputStrict channel serializes every
+	//     state explicitly: a non-nil StrictExplicit as-is, a nil hint
+	//     (Python strict=None) as strict:false — Python resolves None →
+	//     False before building the response_format (base.py:4604-4611).
+	//
+	// name is omitted when empty (an explicit "name":"" is rejected by the
+	// API). json_mode / raw dicts ({"type":"json_object"}, ...) pass through
+	// verbatim.
 	if m.structuredOutput != nil {
 		jsonSchema := map[string]any{
 			"schema": m.structuredOutput.Schema,
@@ -424,7 +434,13 @@ func (m ChatModel) buildChatCompletionsRequest(input []messages.Message) (chatCo
 		if m.structuredOutput.Name != "" {
 			jsonSchema["name"] = m.structuredOutput.Name
 		}
-		if m.structuredOutput.Strict {
+		if m.structuredOutput.StrictFromConfigurer {
+			explicit := false
+			if m.structuredOutput.StrictExplicit != nil {
+				explicit = *m.structuredOutput.StrictExplicit
+			}
+			jsonSchema["strict"] = explicit
+		} else if m.structuredOutput.Strict {
 			jsonSchema["strict"] = true
 		}
 		payload.ResponseFormat = map[string]any{
@@ -547,7 +563,15 @@ func (m ChatModel) buildChatCompletionsRequest(input []messages.Message) (chatCo
 			Description: tool.Description(),
 			Parameters:  tool.ArgsSchema(),
 		}
-		if forcedStrict {
+		if m.toolStrict != nil {
+			// The bind_tools strict tri-state (BindToolsWithOptions):
+			// convert_to_openai_tool writes strict only when the hint is not
+			// None (function_calling.py:480-488), so nil keeps the field
+			// omitted and a non-nil hint lands verbatim — including beating
+			// the response_format forcing below (base.py:2716-2718 skips the
+			// forcing when strict is explicitly False).
+			spec.Strict = m.toolStrict
+		} else if forcedStrict {
 			spec.Strict = ptr(true)
 		}
 		payload.Tools = append(payload.Tools, chatToolDef{

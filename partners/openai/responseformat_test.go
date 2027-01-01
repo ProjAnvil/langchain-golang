@@ -187,7 +187,8 @@ func TestStructuredOutputChatCompletionsOmitsEmptyName(t *testing.T) {
 // TestInvokeStructuredChatCompletionsRequest drives the
 // language.StructuredCaller native path in Chat Completions mode:
 // InvokeStructured's json_schema binding (name derived from the schema
-// "title", strict=true) must serialize into the CC request payload, matching
+// "title", strict=None → an explicit strict=false on the wire,
+// base.py:4604-4611) must serialize into the CC request payload, matching
 // the Responses-API behavior pinned by TestChatModelInvokeStructured.
 func TestInvokeStructuredChatCompletionsRequest(t *testing.T) {
 	server, got := toolChoiceServer(t, toolChoiceChatBody)
@@ -211,8 +212,8 @@ func TestInvokeStructuredChatCompletionsRequest(t *testing.T) {
 	if !ok || format["type"] != "json_schema" {
 		t.Fatalf("response_format = %v, want {type:json_schema json_schema:{name,schema,strict}}", format)
 	}
-	if nested["name"] != "answer_schema" || nested["strict"] != true {
-		t.Fatalf("json_schema = %v, want {name:answer_schema strict:true}", nested)
+	if nested["name"] != "answer_schema" || nested["strict"] != false {
+		t.Fatalf("json_schema = %v, want {name:answer_schema strict:false (explicit, strict=None → False)}", nested)
 	}
 	// Compare the schema as JSON because the request round-trips through JSON
 	// (so []string required-keys decode back as []any, breaking reflect.DeepEqual).

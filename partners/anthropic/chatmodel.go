@@ -42,6 +42,19 @@ type ChatModel struct {
 	inferenceGeo      string
 	userProfileID     string
 	outputConfig      map[string]any
+	// structuredErr carries a structured-output schema WithStructuredOutput
+	// could not transform: a Go copy method cannot fail, so the error rides
+	// the model and surfaces at request-build time (Python's transform_schema
+	// raises at with_structured_output time instead).
+	structuredErr error
+	// admonitionWarned records that bindStructuredModel already warned the
+	// thinking admonition on this derivation chain, keeping the Go per-call
+	// resolution at ONE warning per call like Python's with_structured_output
+	// (chat_models.py:3022-3030 warns once at configuration time; the Go
+	// streaming face binds twice — FunctionCallingBinder.BindStructuredTool
+	// then StreamStructured's re-bind — and without the flag would warn
+	// twice within a single call).
+	admonitionWarned bool
 }
 
 // Compile-time guard: ChatModel (value receiver) satisfies
@@ -235,10 +248,7 @@ func (m ChatModel) OutputSchema() schema.Schema {
 // BindTools returns a copy of the model with Anthropic tools bound.
 // It is equivalent to BindToolsWithOptions(tools, language.BindToolsOptions{}).
 func (m ChatModel) BindTools(boundTools []tools.Tool) (language.ChatModel, error) {
-	next := m
-	next.boundTools = append([]tools.Tool(nil), boundTools...)
-	next.toolStrict = nil
-	return next, nil
+	return m.BindToolsWithOptions(boundTools, language.BindToolsOptions{})
 }
 
 // BindToolsWithOptions implements language.ToolBinder, mapping the core
@@ -253,22 +263,66 @@ func (m ChatModel) BindTools(boundTools []tools.Tool) (language.ChatModel, error
 // disable_parallel_tool_use inside tool_choice (inverted semantics,
 // langchain-anthropic's payload assembly): when set, a missing tool_choice
 // is synthesized as {"type":"auto"} so the flag always reaches the wire;
-// nil leaves tool_choice exactly as bound.
+// nil leaves tool_choice exactly as bound. Strict is threaded into each tool
+// definition (Python convert_to_anthropic_tool writes strict when it is a
+// bool, chat_models.py:3632-3633); nil leaves the provider default.
+//
+// Before binding, tools whose root input_schema uses a top-level oneOf/anyOf
+// are dropped with a warning (chat_models.py:3136-3158, 3544-3581) — the API
+// rejects the entire request over them, and the dropped-tool names would
+// otherwise surface only as an opaque 400. When nothing usable survives, or
+// the requested tool_choice depends on a dropped tool, binding fails with
+// the migration guidance instead (chat_models.py:3145-3158, 3165-3204).
 func (m ChatModel) BindToolsWithOptions(boundTools []tools.Tool, opts language.BindToolsOptions) (language.ChatModel, error) {
+	kept, dropped := dropUnsupportedRootCompositionTools(m.config.Model, boundTools)
+	if len(boundTools) > 0 && len(kept) == 0 {
+		return nil, allToolsDroppedError(len(boundTools), dropped)
+	}
+	if err := reconcileDroppedToolChoice(opts.ToolChoice, dropped, m.thinking); err != nil {
+		return nil, err
+	}
 	next := m
-	next.boundTools = append([]tools.Tool(nil), boundTools...)
+	next.boundTools = append([]tools.Tool(nil), kept...)
 	next.toolStrict = nil
+	if opts.Strict != nil {
+		next.toolStrict = cloneBoolPtr(opts.Strict)
+	}
 	if opts.ToolChoice != "" {
 		choice, err := toolChoiceFromCore(opts.ToolChoice)
 		if err != nil {
 			return nil, err
 		}
-		next.toolChoice = choice
+		// Python's bind_tools drops a forced tool_choice (any/tool) when
+		// thinking is enabled, with this warning, BEFORE the choice is
+		// stored (chat_models.py:3225-3239): the API rejects forced tool use
+		// with thinking. "auto" stays. The request-level drop in buildRequest
+		// remains as the backstop for constructor-level WithToolChoice
+		// values, which Python's bind kwargs gate never sees.
+		if t, _ := choice["type"].(string); (t == "any" || t == "tool") && thinkingActive(m) {
+			slog.Warn("anthropic: tool_choice is forced but thinking is enabled. "+
+				"The Anthropic API does not support forced tool use with thinking. "+
+				"Dropping tool_choice to avoid an API error. Tool calls are not "+
+				"guaranteed. Consider disabling thinking or adjusting your prompt "+
+				"to ensure the tool is called.", slog.String("model", m.config.Model))
+		} else {
+			next.toolChoice = choice
+		}
 	}
 	if opts.ParallelToolCalls != nil {
 		next.parallelToolCalls = opts.ParallelToolCalls
 	}
 	return next, nil
+}
+
+// thinkingActive reports whether extended thinking is enabled or adaptive —
+// the two types Python's bind_tools and with_structured_output gates test
+// (chat_models.py:3032-3036, 3231-3239).
+func thinkingActive(m ChatModel) bool {
+	if m.thinking == nil {
+		return false
+	}
+	t, _ := m.thinking["type"].(string)
+	return t == "enabled" || t == "adaptive"
 }
 
 // toolChoiceFromCore translates a language.ToolChoice into the Anthropic
@@ -548,15 +602,19 @@ func (m ChatModel) WithOutputConfig(outputConfig map[string]any) ChatModel {
 	return next
 }
 
-// Capabilities returns the adapter capability declaration.
+// Capabilities returns the adapter capability declaration. StructuredOutput
+// is declared for both faces Python supports (chat_models.py:3361-3416):
+// function_calling (InvokeStructured, the default method) and the native
+// json_schema output_config.format (WithStructuredOutput).
 func (m ChatModel) Capabilities() language.ChatModelCapabilities {
 	return language.ChatModelCapabilities{
-		ToolCalling:   true,
-		ToolChoice:    true,
-		ImageInputs:   true,
-		ImageURLs:     true,
-		UsageMetadata: true,
-		Streaming:     true,
+		ToolCalling:      true,
+		ToolChoice:       true,
+		StructuredOutput: true,
+		ImageInputs:      true,
+		ImageURLs:        true,
+		UsageMetadata:    true,
+		Streaming:        true,
 	}
 }
 
@@ -607,33 +665,9 @@ func (m ChatModel) InvokeStructured(
 	input []messages.Message,
 	sch schema.Schema,
 ) (messages.Message, error) {
-	name := "response_format"
-	if title, ok := sch["title"].(string); ok && title != "" {
-		name = title
-	}
-	desc, _ := sch["description"].(string)
-	tool := structuredTool{name: name, desc: desc, inputs: sch}
-
-	boundAny, err := m.BindTools([]tools.Tool{tool})
+	caller, forceToolChoice, err := m.bindStructuredModel(structuredOutputToolName(sch), sch)
 	if err != nil {
-		return messages.Message{}, fmt.Errorf("anthropic structured output: bind tool: %w", err)
-	}
-	bound, ok := boundAny.(ChatModel)
-	if !ok {
-		return messages.Message{}, fmt.Errorf("anthropic structured output: bound model is %T, not ChatModel", boundAny)
-	}
-	thinkingType := ""
-	if m.thinking != nil {
-		thinkingType, _ = m.thinking["type"].(string)
-	}
-	thinkingActive := thinkingType == "enabled" || thinkingType == "adaptive"
-	forceToolChoice := supportsForcedToolChoice(m.config.Model) && !thinkingActive
-	caller := bound
-	if forceToolChoice {
-		caller = bound.WithToolChoice(map[string]any{"type": "tool", "name": name})
-	} else {
-		slog.Warn("anthropic: "+thinkingAdmonition(m.config.Model),
-			slog.String("model", m.config.Model))
+		return messages.Message{}, err
 	}
 
 	response, err := caller.Invoke(ctx, input)
@@ -641,7 +675,7 @@ func (m ChatModel) InvokeStructured(
 		return messages.Message{}, fmt.Errorf("anthropic structured output: invoke: %w", err)
 	}
 	if sr, _ := response.ResponseMetadata["stop_reason"].(string); sr == "schema_enforcement_failed" {
-		return messages.Message{}, schemaEnforcementError()
+		return messages.Message{}, schemaEnforcementError(messages.Text(response))
 	}
 	if len(response.ToolCalls) == 0 {
 		if !forceToolChoice {
@@ -682,42 +716,45 @@ func thinkingAdmonition(model string) string {
 }
 
 // schemaEnforcementError is Python's _raise_if_schema_enforcement_failed
-// message verbatim (output_parsers.py, #42592): Claude Opus 5.6 and Sonnet
-// 5.6 can end a structured output or strict tool response with
+// message verbatim (output_parsers.py:117-123, #42592): Claude Opus 5.6 and
+// Sonnet 5.6 can end a structured output or strict tool response with
 // stop_reason="schema_enforcement_failed" whose JSON or tool calls still
 // parse — the response must be discarded, and retrying can succeed.
-func schemaEnforcementError() error {
-	return lcerrors.NewOutputParserException(
+// llmOutput carries the accumulated text, Python's OutputParserException
+// llm_output (message.text; the streaming path's partial-JSON projection).
+func schemaEnforcementError(llmOutput string) error {
+	err := lcerrors.NewOutputParserException(
 		"The model's output did not match the requested schema " +
 			"(`stop_reason='schema_enforcement_failed'`). Discard this response; " +
 			"retrying the request can succeed.")
+	err.LLMOutput = llmOutput
+	return err
 }
 
 // noToolCallError builds the structured-output failure for a response
-// without tool calls on the FORCED path. A refusal surfaces as
-// ModelRefusalError instead of the generic "no tool_call" parse error
-// (anthropic #41715: refusal semantics win over schema enforcement). The
-// non-forced path raises the thinking admonition instead (see
-// InvokeStructured).
+// without tool calls on the FORCED path, as an OutputParserException — the
+// parse-stage failure Python's tool parsers raise. A refusal surfaces as
+// ModelRefusalError instead (anthropic #41715: refusal semantics win over
+// schema enforcement). The non-forced path raises the thinking admonition
+// instead (see InvokeStructured).
 func noToolCallError(response messages.Message) error {
 	if err := refusalErrorOf(response); err != nil {
 		return err
 	}
-	return fmt.Errorf(
+	return lcerrors.NewOutputParserException(fmt.Sprintf(
 		"anthropic structured output: model returned no tool_call (stop_reason=%v)",
-		response.ResponseMetadata["stop_reason"])
+		response.ResponseMetadata["stop_reason"]))
 }
 
 // refusalErrorOf returns a *lcerrors.ModelRefusalError when the message
-// carries a refusal block or stop_reason="refusal", else nil.
+// carries a refusal content block, else nil. Like Python's raise_if_refused
+// (langchain_core/output_parsers/_refusal.py:7-13) it scans content blocks
+// only: the adapter's toMessage derives the RefusalBlock from a
+// stop_reason="refusal" response, and the streaming wrapper has its own
+// final-chunk backstop — a bare stop_reason never carries category or
+// explanation text to report.
 func refusalErrorOf(msg messages.Message) error {
-	if err := outputparser.RaiseIfRefused(msg); err != nil {
-		return err
-	}
-	if msg.ResponseMetadata["stop_reason"] == "refusal" {
-		return lcerrors.ModelRefusalFromBlock(messages.RefusalBlock{}, msg)
-	}
-	return nil
+	return outputparser.RaiseIfRefused(msg)
 }
 
 // messagesEndpoint is the Messages API endpoint a request posts to. When the
@@ -924,6 +961,12 @@ func (m ChatModel) createMessage(
 }
 
 func (m ChatModel) buildRequest(input []messages.Message) (requestPayload, error) {
+	// A schema WithStructuredOutput could not transform fails here: Python's
+	// transform_schema raises at with_structured_output time, which a Go copy
+	// method cannot do (the same deferral WithEffort uses).
+	if m.structuredErr != nil {
+		return requestPayload{}, m.structuredErr
+	}
 	if err := m.assertValidModelConfiguration(); err != nil {
 		return requestPayload{}, err
 	}
@@ -1149,9 +1192,18 @@ func (m ChatModel) buildRequest(input []messages.Message) (requestPayload, error
 		payload.TopK = nil
 	}
 	if payload.Thinking != nil && m.toolChoice != nil {
-		// Python drops a forced tool_choice (any/tool) when thinking is
-		// enabled (ANT chat_models.py:3166-3184); "auto" stays.
-		if t, _ := m.toolChoice["type"].(string); t == "any" || t == "tool" {
+		// Python never drops tool_choice at payload-assembly time — its only
+		// gate is bind_tools' (chat_models.py:3231-3243), which fires for
+		// the enabled/adaptive types alone (_thinking_in_params,
+		// chat_models.py:3655-3661: "disabled" and empty dicts report
+		// false). The Go request-level drop is the backstop for
+		// constructor-level WithToolChoice values, which Python's bind kwargs
+		// gate never sees, so it applies the same type gate: "any"/"tool"
+		// drop while thinking is enabled or adaptive; "auto" and every other
+		// thinking type stay (test_bind_tools_keeps_forced_tool_choice_when_
+		// thinking_disabled, test_chat_models.py:6189-6214).
+		if t, _ := m.toolChoice["type"].(string); (t == "any" || t == "tool") &&
+			thinkingActive(m) {
 			m.toolChoice = nil
 		}
 	}

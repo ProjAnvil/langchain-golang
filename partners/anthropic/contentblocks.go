@@ -3,6 +3,7 @@ package anthropic
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 
 	"github.com/projanvil/langchain-golang/core/messages"
@@ -66,15 +67,19 @@ func formatContentBlock(block messages.ContentBlock) (contentBlock, error) {
 		if err != nil {
 			return contentBlock{}, err
 		}
-		return contentBlock{Type: "image", Source: source, CacheControl: cacheControl}, nil
+		out := contentBlock{Type: "image", Source: source, CacheControl: cacheControl}
+		forwardDataBlockExtras(m, &out)
+		return out, nil
 	case "file":
 		source, err := documentSource(m)
 		if err != nil {
 			return contentBlock{}, err
 		}
-		return contentBlock{Type: "document", Source: source, CacheControl: cacheControl}, nil
+		out := contentBlock{Type: "document", Source: source, CacheControl: cacheControl}
+		forwardDataBlockExtras(m, &out)
+		return out, nil
 	case "text-plain":
-		return contentBlock{
+		out := contentBlock{
 			Type: "document",
 			Source: map[string]any{
 				"type":       "text",
@@ -82,14 +87,16 @@ func formatContentBlock(block messages.ContentBlock) (contentBlock, error) {
 				"data":       stringValue(m["text"], ""),
 			},
 			CacheControl: cacheControl,
-		}, nil
+		}
+		forwardDataBlockExtras(m, &out)
+		return out, nil
 	case "text":
 		text, _ := m["text"].(string)
 		out := contentBlock{Type: "text", Text: text, CacheControl: cacheControl}
 		// Python round-trips a text block's citations (chat_models.py:537-557);
 		// toMessage stores them in Extras, send them back on the wire.
 		if citations, ok := m["citations"].([]any); ok && len(citations) > 0 {
-			out.Raw = map[string]any{"citations": citations}
+			out.Raw = map[string]any{"citations": cleanCitations(citations)}
 		}
 		return out, nil
 	case "refusal":
@@ -115,6 +122,58 @@ func formatContentBlock(block messages.ContentBlock) (contentBlock, error) {
 		return out, nil
 	default:
 		return passthroughBlock(m), nil
+	}
+}
+
+// cleanCitations strips the null file_id keys Python drops when a text
+// block's citations go back on the wire (_format_text_block,
+// chat_models.py:545-556): a citation dict with "file_id": None loses the
+// key — None is the SDK block default, not a wire value — while every other
+// key passes through untouched (test__format_messages_system_citations_
+// preserved_in_place, tests/unit_tests/test_chat_models.py:2669-2688).
+// Builds new dicts like Python's comprehension, so the caller's block map
+// is never mutated.
+func cleanCitations(citations []any) []any {
+	out := make([]any, 0, len(citations))
+	for _, citation := range citations {
+		c, ok := citation.(map[string]any)
+		if !ok {
+			out = append(out, citation)
+			continue
+		}
+		cleaned := make(map[string]any, len(c))
+		maps.Copy(cleaned, c)
+		if fileID, has := cleaned["file_id"]; has && fileID == nil {
+			delete(cleaned, "file_id")
+		}
+		out = append(out, cleaned)
+	}
+	return out
+}
+
+// forwardDataBlockExtras copies the provider keys Python back-fills onto
+// every formatted image/document block after constructing it
+// (_format_data_content_block's trailing loop, chat_models.py:530-535):
+// citations, title, and context ride from the input block onto the wire
+// block — a file block's citations:{"enabled":true} survives into the
+// document (test__format_messages_with_citations,
+// tests/unit_tests/test_chat_models.py:1885-1905). Python looks the key up
+// on the block, then its "extras", then "metadata" for backward compat;
+// Go's BlockToMap already flattens Extras into the top-level map, so the
+// three-step chain collapses to one map read here. cache_control is handled
+// separately at each call site because it feeds the typed field rather
+// than Raw.
+func forwardDataBlockExtras(m map[string]any, out *contentBlock) {
+	if out.Raw == nil {
+		out.Raw = map[string]any{}
+	}
+	for _, key := range []string{"citations", "title", "context"} {
+		if value, ok := m[key]; ok {
+			out.Raw[key] = value
+		}
+	}
+	if len(out.Raw) == 0 {
+		out.Raw = nil
 	}
 }
 

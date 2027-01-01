@@ -7,8 +7,11 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/google/uuid"
+
 	"github.com/projanvil/langchain-golang/core/language"
 	"github.com/projanvil/langchain-golang/core/messages"
+	"github.com/projanvil/langchain-golang/core/outputparser"
 	"github.com/projanvil/langchain-golang/core/schema"
 	"github.com/projanvil/langchain-golang/core/tools"
 )
@@ -103,9 +106,9 @@ type SchemaSpec struct {
 }
 
 // NewSchemaSpec builds a spec for jsonSchema with defaults matching Python:
-// Name falls back to the schema's "title" (or "response_format" when absent),
-// Description to the schema's "description", and SchemaKind/JSONSchema mirror
-// the input.
+// Name falls back to the schema's "title" (or a response_format_<uuid4[:4]>
+// name when absent, structured_output.py:160-167), Description to the
+// schema's "description", and SchemaKind/JSONSchema mirror the input.
 func NewSchemaSpec(jsonSchema schema.Schema, opts ...SchemaSpecOption) SchemaSpec {
 	spec := SchemaSpec{
 		Schema:     jsonSchema,
@@ -336,10 +339,34 @@ func OutputToolBindingFromSchemaSpec(spec SchemaSpec) (OutputToolBinding, error)
 	}, nil
 }
 
-// Parse returns the tool-call arguments as the structured output unchanged:
-// raw JSON schemas are not validated (matching Python's json_schema path in
-// _parse_with_schema).
+// Parse validates the tool-call arguments against the raw JSON schema
+// (best-effort) and returns them as the structured output.
+//
+// Divergence from Python: Python's raw-dict schemas are NOT validated — the
+// ToolStrategy docstring warns that with a dict schema "the model's tool-call
+// arguments are returned as-is without validation" and handle_errors is
+// "effectively inert for dict schemas" (structured_output.py:225-232; its
+// json_schema path in _parse_with_schema just returns data,
+// structured_output.py:79-81). The Go port validates anyway, so a
+// schema-violating single call actually reaches the HandleErrors retry/raise
+// path (factory.py:1350-1367: StructuredOutputValidationError ->
+// corrective ToolMessage or raise) — with only dict schemas expressible in
+// Go, skipping validation would leave that whole path dead. Validation is
+// best-effort: it reuses core's outputparser schema validation (the same
+// validateSchema the PydanticParser runs) and returns its
+// *lcerrors.OutputParserException verbatim; the ORIGINAL args map (not the
+// parser's re-decoded copy) is what surfaces as structured_response.
 func (b OutputToolBinding) Parse(toolArgs map[string]any) (map[string]any, error) {
+	if len(b.Schema) > 0 {
+		if data, err := json.Marshal(toolArgs); err == nil {
+			parser := outputparser.NewPydanticParser[map[string]any](b.Schema)
+			if _, perr := parser.Parse(context.Background(), string(data)); perr != nil {
+				return nil, perr
+			}
+		}
+		// A marshal failure leaves the args unvalidated: validation is
+		// best-effort and must not invent a failure Python would not have.
+	}
 	return toolArgs, nil
 }
 
@@ -417,31 +444,8 @@ func extractLastTextBlock(message messages.Message) *string {
 	return nil
 }
 
-// StructuredOutputUnsupportedError is returned by AutoStrategy.Resolve when the
-// agent's model supports neither tool calling nor native structured output, so
-// no concrete strategy can be selected. It is a typed error so callers (and
-// CreateAgent's option-validation path) can distinguish "model can't do
-// structured output" from a generic configuration error via errors.As.
-type StructuredOutputUnsupportedError struct {
-	Model language.ChatModel
-}
-
-// NewStructuredOutputUnsupportedError constructs a *StructuredOutputUnsupportedError
-// for model. model may be nil when Resolve is called without a model.
-func NewStructuredOutputUnsupportedError(model language.ChatModel) *StructuredOutputUnsupportedError {
-	return &StructuredOutputUnsupportedError{Model: model}
-}
-
-// Error reports that the model supports neither structured-output mechanism.
-func (e *StructuredOutputUnsupportedError) Error() string {
-	if e == nil || e.Model == nil {
-		return "agents: model supports neither tool calling nor structured output; cannot resolve AutoStrategy"
-	}
-	return fmt.Sprintf("agents: model %T supports neither tool calling nor structured output; cannot resolve AutoStrategy", e.Model)
-}
-
 // AutoStrategy lets the agent pick a structured-output strategy from the
-// model's declared capabilities at build time; see Resolve
+// model's declared capabilities; see Resolve
 // (Python langchain/agents/structured_output.py, AutoStrategy).
 type AutoStrategy struct {
 	Schema schema.Schema
@@ -452,57 +456,66 @@ func NewAutoStrategy(jsonSchema schema.Schema) AutoStrategy {
 	return AutoStrategy{Schema: jsonSchema}
 }
 
-// Resolve selects a concrete structured-output strategy based on the agent
-// model's declared capabilities, mirroring Python's auto-mode selection in
-// `_select_response_format`: ToolStrategy is selected when the model supports
-// tool calling (the more capable path, since it parses a structured tool-call
-// rather than free-form text); otherwise ProviderStrategy when the model
-// supports native structured output; otherwise a *StructuredOutputUnsupportedError.
+// Resolve selects a concrete structured-output strategy provider-first,
+// mirroring Python's auto-mode selection in `_get_bound_model`
+// (factory.py:1430-1434): ProviderStrategy when the model supports the
+// provider-native path, else ToolStrategy — never an error, since Python's
+// ToolStrategy fallback is unconditional (a model without tool support only
+// fails later, at bind_tools time).
 //
-// The returned value is always a non-nil ToolStrategy or ProviderStrategy value
-// (value, not pointer) of the same shape WithAgentResponseFormat accepts, so
-// the result re-enters CreateAgent's existing dispatch unchanged. Resolution is
-// deterministic and side-effect-free; CreateAgent calls it eagerly at build time
-// against the agent's bound model (see resolveResponseFormat).
-//
-// ToolCalling is preferred over StructuredOutput when both are present, matching
-// Python's preference order.
+// The returned value is a non-nil ToolStrategy or ProviderStrategy value of
+// the same shape WithAgentResponseFormat accepts. Resolution is deterministic
+// and side-effect-free. Note that Resolve cannot see the call's tools, so the
+// Gemini<3-with-tools exception inside modelSupportsProviderStrategy cannot
+// apply here; CreateAgent therefore does NOT resolve an AutoStrategy through
+// this method — it only prepares the setup ToolStrategy tools at build time
+// (factory.py:1097-1103) and defers the real, tools-aware decision to every
+// model call (see resolveEffectiveResponseFormat). Resolve remains the
+// standalone, tools-less mirror of that per-call decision.
 func (s AutoStrategy) Resolve(model language.ChatModel) (any, error) {
-	if model == nil {
-		return nil, NewStructuredOutputUnsupportedError(nil)
-	}
-	caps := model.Capabilities()
-	if caps.ToolCalling {
-		return NewToolStrategy(s.Schema), nil
-	}
-	if caps.StructuredOutput {
+	if modelSupportsProviderStrategy(model, nil) {
 		return NewProviderStrategy(s.Schema), nil
 	}
-	return nil, NewStructuredOutputUnsupportedError(model)
+	return NewToolStrategy(s.Schema), nil
 }
 
+// schemaSpecsFromSchema expands jsonSchema into one SchemaSpec per leaf
+// variant, recursing through nested oneOf the way Python's `_iter_variants`
+// does (structured_output.py:255-267: a dict carrying "oneOf" yields its
+// sub-variants' leaves, never itself; Python additionally recurses through
+// typing.Union origins, which have no runtime Go representation). Non-map
+// variants are skipped, matching the previous behavior.
 func schemaSpecsFromSchema(jsonSchema schema.Schema) []SchemaSpec {
-	if variants, ok := jsonSchema["oneOf"].([]any); ok {
-		specs := make([]SchemaSpec, 0, len(variants))
-		for _, variant := range variants {
-			if variantSchema, ok := variant.(schema.Schema); ok {
-				specs = append(specs, NewSchemaSpec(variantSchema))
-				continue
+	var specs []SchemaSpec
+	var add func(s schema.Schema)
+	add = func(s schema.Schema) {
+		if variants, ok := s["oneOf"].([]any); ok {
+			for _, variant := range variants {
+				switch v := variant.(type) {
+				case schema.Schema:
+					add(v)
+				case map[string]any:
+					add(schema.Schema(v))
+				}
 			}
-			if variantMap, ok := variant.(map[string]any); ok {
-				specs = append(specs, NewSchemaSpec(schema.Schema(variantMap)))
-			}
+			return
 		}
-		return specs
+		specs = append(specs, NewSchemaSpec(s))
 	}
-	return []SchemaSpec{NewSchemaSpec(jsonSchema)}
+	add(jsonSchema)
+	return specs
 }
 
+// schemaName returns the schema's "title" or, when absent/empty, a
+// response_format_<uuid4[:4]> fallback (Python structured_output.py:160-167:
+// `str(schema.get("title", f"response_format_{str(uuid.uuid4())[:4]}"))`).
+// The per-call random suffix prevents two untitled schemas from colliding on
+// the same "response_format" tool name.
 func schemaName(jsonSchema schema.Schema) string {
 	if title, ok := jsonSchema["title"].(string); ok && title != "" {
 		return title
 	}
-	return "response_format"
+	return "response_format_" + uuid.NewString()[:4]
 }
 
 func extractTextContent(message messages.Message) string {
