@@ -4,6 +4,50 @@ All notable changes to this project. Format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [0.21.0] - 2027-01-01
+
+The streaming structured output wave. Python's `with_structured_output`
+returns `llm | parser` where every parser subclasses
+`BaseCumulativeTransformOutputParser`: stream accumulates message chunks,
+parses partial JSON, and yields progressive values, with stop reasons
+checked only at stream end. The Go port had invoke-only structured output
+(a `StructuredCaller` interface with a lone `InvokeStructured`) across
+every provider. This wave closes that gap end to end — core gains the
+cumulative parsing foundation, all four structured-capable partners
+stream both methods (`function_calling` and `json_schema`), and agents
+parse structured output inside the `wrap_model_call` chain where
+middleware can retry failures. The behavior was audited line-by-line
+against the Python sources with probes run on both sides; seven audited
+divergences (each language-forced or a measured contract choice) are
+registered in DIVERGENCES.md.
+
+### Added
+
+- core/language: `StructuredStreamer` — `StreamStructured` streams progressive partial structured values, with `language.StreamStructured` as the dispatch point and a transparent fallback to `ChatModel.Stream` for models that do not implement it; `StrictStructuredCaller` and `DisabledParamsFilterer` optional interfaces plus `BindToolsOptions.Strict` carry the strict tri-state; invoke-face native validation is strengthened (decode, dual-form required keys, top-level arrays dispatched by schema type).
+- core/messages: `MergeChunk`, the `AIMessageChunk.__add__` counterpart — merge_dicts (same-key string concat, nested dict merge, None handling), merge_lists (plain append; index-keyed dicts merge into the first matching entry, `type` stripped), integer ops (unequal sum, `created`/`timestamp` last-wins), usage add behind the both-empty gate, tool calls merged by id with a same-name fallback for empty ids. `ToolArgsFilter` is the wire-side key_name filter shared by the tool-args projections.
+- core/outputparser: `ParsePartialJSON` — langchain_core.utils.json's partial-JSON repair (escape handling, unterminated-tail trimming, decode-error-position retries), with Go's positionless `io.ErrUnexpectedEOF` mapped through tracked open-quote positions so per-chunk decode counts match CPython's; and `CumulativeParser` — accumulate, partial parse, emit-on-change, per-chunk refusal check, stream-end stop checks. The counting test from test_json.py:270-294 is ported behind a `decodeJSONLoads` seam.
+- core/structuredoutput: streamed assembly for the structured runnable — json_mode streams via `WithJSONMode().Stream` (schema off the wire), everything else via `StreamStructured`; the `RefusalRaiser` and `FunctionCallingBinder` partner hooks; the folded include_raw stream (exactly one final envelope, refusal-family errors land in `ParsingError` — the invoke-face contract extended to streaming; Python's stream face propagates them after the first `{raw}` fragment, see DIVERGENCES); invoke-face refusal and stop_reason checks; the strict tri-state; and `ls_structured_output_format` metadata on both faces.
+- partners/anthropic: `WithStructuredOutput` gains the `json_schema` method (an `output_config` format binding); `StreamStructured` with tool-args projection, key_name filtering and stream-end finish checks; the thinking/forced-choice gate shared across the invoke, stream and bind faces (the seven rejection prefixes never receive a forced tool_choice); the last-text-block parse projection.
+- partners/openai: `StreamStructured` — tool-args projection for function_calling (progressive partial JSON from tool-call argument deltas) and the `[None]` stand-in for schema-bound streams that call a tool instead (struct targets emit exactly one zero value, dict targets emit nothing, matching Python); per-chunk refusal checks; `OpenAIRefusalError` threaded through the core runnable layer (chat-completions `finish_reason=content_filter` and Responses `incomplete_details`), reported as the ParsingError subclass under include_raw; the strict tri-state with dual-marker serialization; response_format model-settings binding.
+- partners/ollama: `WithJSONMode` (`format=json`), `StreamStructured` splitting on empty/non-empty schema, and the conformance suite wired to the include_raw and stream hooks.
+- partners/gemini: `StreamStructured` via the `WithStructuredOutput` stream, sharing the invoke-side generate-content config; json_mode downgrades with a warning (capabilities JSONMode=false, StructuredOutput=true).
+- langchain/agents: structured output parsing moved into the `wrap_model_call` chain — `structuredModelOutput` mirrors Python's `_handle_model_output` as the innermost model-call step on all five exits, so middleware can capture and retry ToolStrategy parse failures; test_structured_output_retry.py is ported in full (six variants plus the multiple-structured-calls middleware retry).
+- standardtests: a `NewStreamRunnable` hook and a stream-emits-partial-json conformance subtest (progressive partials, complete final value).
+
+### Fixed
+
+- partners/openai: structured-output streaming over function_calling produced zero values — chat-completions tool deltas live in `ToolCallChunkBlock`, which the text projection never reads; the tool-args projection feeds the cumulative parser (14 progressive partials on the ported fixture, matching Python's `EXPECTED_STREAMED_JSON`).
+- partners/anthropic: the with_structured_output invoke face forced tool_choice unconditionally, which the seven rejection-prefix models answer with a 400; the gate now covers invoke, stream and the bind face alike.
+- partners/anthropic: thinking-enabled function_calling aligned on all three points — the wire carries no tool_choice, both upstream warnings fire verbatim (once per call), and a no-tool-call response raises Python's admonition as an `OutputParserException`.
+- langchain/agents: a data race in the jump-to-tools tests (an unsynchronized shared tool-run log under ToolNode's parallel execution) made full-suite runs fail intermittently; the log is mutex-protected now.
+- core/outputparser: per-chunk decode counts grew linearly with accumulated text on truncated JSON (Go's positionless unexpected-EOF forced character-by-character backoff); open-quote position tracking restores CPython's pos-based jumps.
+
+### Changed
+
+- partners/openai: `InvokeStructured`'s default strict drops from hardcoded true to explicit false (Python's default), configurable via the strict tri-state.
+- Makefile: the coverage gate widens from 22 to 26 packages (core/structuredoutput, core/outputparser, langchain/agents, partners/ollama), all at or above the 95% floor, merged total 96.0%.
+- DIVERGENCES.md: seven audited entries from this wave — the include_raw stream contract, the `[None]` stand-in, MergeChunk name retention, the tool-call merge key (id vs index), the key_name filter position (wire-side vs parse-side), per-call admonition warnings, and CPython-version-sensitive decode counts.
+
 ## [0.20.0] - 2026-12-26
 
 The Python SDK catch-up wave: langchain 1.7.0 → 1.7.1, langchain-core
