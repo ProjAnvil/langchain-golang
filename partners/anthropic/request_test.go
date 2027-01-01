@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -349,5 +350,122 @@ func TestInvokeStructuredInvokeErrorPropagates(t *testing.T) {
 	}, map[string]any{"type": "object", "title": "schema"})
 	if err == nil || !strings.Contains(err.Error(), "structured output") {
 		t.Fatalf("InvokeStructured should wrap the invoke error: %v", err)
+	}
+}
+
+// TestRequestFileBlockCitationsPreserved ports
+// test__format_messages_with_citations (test_chat_models.py:1885-1905): a
+// file block with a text source and citations formats into a document block
+// that keeps both the source and the citations dict on the wire
+// (_format_data_content_block's back-fill loop, chat_models.py:530-535).
+func TestRequestFileBlockCitationsPreserved(t *testing.T) {
+	var request map[string]any
+	server := newTestServer(t, &request)
+	defer server.Close()
+
+	human := messages.Human("")
+	human.ContentBlocks = []messages.ContentBlock{
+		messages.ParseContentBlock(map[string]any{
+			"type":        "file",
+			"source_type": "text",
+			"text":        "The grass is green. The sky is blue.",
+			"mime_type":   "text/plain",
+			"citations":   map[string]any{"enabled": true},
+		}),
+		messages.ParseContentBlock(map[string]any{
+			"type": "text",
+			"text": "What color is the grass and sky?",
+		}),
+	}
+
+	model := NewChatModel(modelconfig.WithBaseURL(server.URL), modelconfig.WithModel("m"))
+	if _, err := model.Invoke(t.Context(), []messages.Message{human}); err != nil {
+		t.Fatalf("invoke: %v", err)
+	}
+
+	rawMessages := request["messages"].([]any)
+	user := rawMessages[0].(map[string]any)
+	if user["role"] != "user" {
+		t.Fatalf("user role: %v", user)
+	}
+	content := user["content"].([]any)
+	if len(content) != 2 {
+		t.Fatalf("user content: %v", content)
+	}
+	document := content[0].(map[string]any)
+	if document["type"] != "document" {
+		t.Fatalf("file block must format as a document: %v", document)
+	}
+	source := document["source"].(map[string]any)
+	if source["type"] != "text" || source["media_type"] != "text/plain" ||
+		source["data"] != "The grass is green. The sky is blue." {
+		t.Fatalf("document source: %v", source)
+	}
+	if !reflect.DeepEqual(document["citations"], map[string]any{"enabled": true}) {
+		t.Fatalf("citations = %#v, want the enabled dict preserved", document["citations"])
+	}
+	text := content[1].(map[string]any)
+	if text["type"] != "text" || text["text"] != "What color is the grass and sky?" {
+		t.Fatalf("text block: %v", text)
+	}
+}
+
+// TestRequestAITextCitationsRoundTrip pins the assistant-side half of the
+// citations rules: an AI text block carrying citations goes back on the wire
+// with them (Go stores them in Extras, mirroring Python's model_extra,
+// chat_models.py:537-557), and each citation's null file_id is dropped
+// (:545-556) — the cleanup test__format_messages_system_citations_
+// preserved_in_place asserts (test_chat_models.py:2669-2688).
+func TestRequestAITextCitationsRoundTrip(t *testing.T) {
+	var request map[string]any
+	server := newTestServer(t, &request)
+	defer server.Close()
+
+	ai := messages.AI("")
+	ai.ContentBlocks = []messages.ContentBlock{messages.TextBlock{
+		Text: "see docs",
+		Extras: map[string]any{
+			"citations": []any{
+				map[string]any{"type": "char_location", "cited_text": "foo", "file_id": nil},
+				map[string]any{"type": "char_location", "cited_text": "bar", "file_id": "file_123"},
+			},
+		},
+	}}
+
+	model := NewChatModel(modelconfig.WithBaseURL(server.URL), modelconfig.WithModel("m"))
+	if _, err := model.Invoke(t.Context(), []messages.Message{
+		ai,
+		messages.Human("next"),
+	}); err != nil {
+		t.Fatalf("invoke: %v", err)
+	}
+
+	rawMessages := request["messages"].([]any)
+	assistant := rawMessages[0].(map[string]any)
+	if assistant["role"] != "assistant" {
+		t.Fatalf("assistant role: %v", assistant)
+	}
+	content := assistant["content"].([]any)
+	if len(content) != 1 {
+		t.Fatalf("assistant content: %v", content)
+	}
+	text := content[0].(map[string]any)
+	if text["type"] != "text" || text["text"] != "see docs" {
+		t.Fatalf("assistant text block: %v", text)
+	}
+	citations, ok := text["citations"].([]any)
+	if !ok || len(citations) != 2 {
+		t.Fatalf("citations = %#v, want both preserved", text["citations"])
+	}
+	first := citations[0].(map[string]any)
+	if _, has := first["file_id"]; has {
+		t.Fatalf("null file_id must be dropped: %#v", first)
+	}
+	if first["cited_text"] != "foo" {
+		t.Fatalf("citation text: %#v", first)
+	}
+	second := citations[1].(map[string]any)
+	if second["file_id"] != "file_123" {
+		t.Fatalf("non-null file_id must be kept: %#v", second)
 	}
 }

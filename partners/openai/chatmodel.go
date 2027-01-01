@@ -15,7 +15,6 @@ import (
 	"github.com/projanvil/langchain-golang/core/language"
 	"github.com/projanvil/langchain-golang/core/messages"
 	"github.com/projanvil/langchain-golang/core/modelconfig"
-	"github.com/projanvil/langchain-golang/core/outputparser"
 	"github.com/projanvil/langchain-golang/core/runnables"
 	"github.com/projanvil/langchain-golang/core/schema"
 	"github.com/projanvil/langchain-golang/core/structuredoutput"
@@ -105,6 +104,18 @@ type ChatModel struct {
 	n                *int
 	logprobs         *bool
 	topLogprobs      *int
+	// toolStrict carries the strict tri-state received through
+	// BindToolsWithOptions (Python bind_tools' strict kwarg, base.py:2673-
+	// 2677): nil leaves the tool definition's strict unset on the Chat
+	// Completions path and to the #42311 default on the Responses path; a
+	// non-nil value serializes explicitly on both request builders.
+	toolStrict *bool
+	// disabledParams mirrors Python's disabled_params field (base.py:1263-
+	// 1274): {"param": nil | []any} — a nil value disables the parameter
+	// entirely, a list disables the listed values. Consumed by
+	// FilterDisabledParams at the structured-output assembly site
+	// (base.py:2964, applied by core's function_calling bind).
+	disabledParams map[string]any
 }
 
 // Compile-time guard: ChatModel (value receiver) satisfies
@@ -123,6 +134,19 @@ var _ language.ToolBinder = ChatModel{}
 // consults the same require_finish_signal resolution the adapter applies at
 // its own stream ends (#42351).
 var _ language.FinishSignalChecker = ChatModel{}
+
+// Compile-time guards for the structured-output capability interfaces:
+// language.StructuredStreamer (core's StreamStructured native route),
+// language.StrictStructuredCaller (the agents ProviderStrategy strict=True
+// channel, factory.py:1470-1473), structuredoutput.StrictConfigurer (the
+// with_structured_output strict tri-state, base.py:2840-2852), and
+// language.DisabledParamsFilterer (base.py:3055-3068).
+var (
+	_ language.StructuredStreamer                  = ChatModel{}
+	_ language.StrictStructuredCaller              = ChatModel{}
+	_ structuredoutput.StrictConfigurer[ChatModel] = ChatModel{}
+	_ language.DisabledParamsFilterer              = ChatModel{}
+)
 
 // NewChatModel creates an OpenAI chat model adapter.
 func NewChatModel(opts ...modelconfig.Option) ChatModel {
@@ -282,6 +306,17 @@ func (m ChatModel) BindTools(boundTools []tools.Tool) (language.ChatModel, error
 // `parallel_tool_calls` on both the Responses and Chat Completions paths
 // (Python BaseChatOpenAI default_params, chat_models/base.py:1340-1350
 // exclude_if_none family); nil keeps the provider default (field omitted).
+//
+// Strict mirrors Python bind_tools' strict kwarg (base.py:2673-2677 →
+// convert_to_openai_tool(tool, strict=strict), function_calling.py:480-488):
+// nil writes no strict into the tool definition — Chat Completions omits the
+// field and the Responses path falls to its #42311 strict:false default
+// (Go's stand-in for Python's _LEAVE_STRICT_UNSET_KWARG channel, base.py:
+// 2976-2977, which leaves the Responses tool to the API's implicit mode; the
+// pinned Go default differs by design, see defaultResponsesStrictOff); a
+// non-nil value serializes explicitly on both request builders. This method
+// does NOT apply disabled_params filtering — Python's bind_tools does not
+// filter either (only with_structured_output's assembly does, base.py:2964).
 func (m ChatModel) BindToolsWithOptions(boundTools []tools.Tool, opts language.BindToolsOptions) (language.ChatModel, error) {
 	next := m
 	next.boundTools = append([]tools.Tool(nil), boundTools...)
@@ -291,6 +326,7 @@ func (m ChatModel) BindToolsWithOptions(boundTools []tools.Tool, opts language.B
 	if opts.ParallelToolCalls != nil {
 		next.parallelToolCalls = opts.ParallelToolCalls
 	}
+	next.toolStrict = opts.Strict
 	return next, nil
 }
 
@@ -591,15 +627,148 @@ func (m ChatModel) SupportsPromptCacheKey() bool {
 // provider kwargs overlaid by middleware model_settings — on every call,
 // streaming included; factory.py:1361). This adapter consumes
 // "prompt_cache_key" (PR #42415: the OpenAIPromptCachingMiddleware supplies
-// it via model_settings); other keys degrade silently, matching the
-// capability's documented degradation for settings without a Go option
-// equivalent.
+// it via model_settings) and "response_format" (a ProviderStrategy's schema
+// reaching the model, the Go stand-in for bind_tools' response_format kwarg
+// → _convert_to_openai_response_format, base.py:2766-2779 and 4595-4611);
+// other keys degrade silently, matching the capability's documented
+// degradation for settings without a Go option equivalent.
 func (m ChatModel) BindModelSettings(settings map[string]any) (language.ChatModel, error) {
 	next := m
 	if key, ok := settings["prompt_cache_key"].(string); ok {
 		next.promptCacheKey = &key
 	}
+	if raw, ok := settings["response_format"].(map[string]any); ok && len(raw) > 0 {
+		name, sch, strict := responseFormatSettings(raw)
+		next = next.WithStructuredOutputStrict(name, sch, strict)
+	}
 	return next, nil
+}
+
+// responseFormatSettings derives the structured-output binding from a
+// "response_format" model setting, mirroring the two shapes Python's
+// bind_tools accepts (base.py:2766-2779): the OpenAI-style wrapper
+// {"type":"json_schema","json_schema":{name,schema,strict?}} (what the agents
+// ProviderStrategy's to_model_kwargs produces, unwrapped with its strict
+// read) or a bare JSON-schema dict (Python's response_format overload, named
+// from its "title"). strict resolves per _convert_to_openai_response_format
+// (base.py:4604-4611): an explicit bool wins (the wrapper's "strict" or the
+// schema's own), otherwise nil — Python strict=None, which serializes as an
+// explicit false.
+func responseFormatSettings(raw map[string]any) (string, schema.Schema, *bool) {
+	src := raw
+	if nested, ok := raw["json_schema"].(map[string]any); ok &&
+		raw["type"] == "json_schema" {
+		if _, hasSchema := nested["schema"]; hasSchema {
+			src = nested
+		}
+	}
+	sch, _ := src["schema"].(map[string]any)
+	if sch == nil {
+		// Bare JSON-schema dict: the whole map is the schema.
+		sch = raw
+	}
+	name, _ := src["name"].(string)
+	if name == "" {
+		if title, ok := sch["title"].(string); ok {
+			name = title
+		}
+	}
+	var strict *bool
+	if value, ok := src["strict"].(bool); ok {
+		strict = &value
+	} else if value, ok := sch["strict"].(bool); ok {
+		strict = &value
+	}
+	return name, schema.Schema(sch), strict
+}
+
+// ModelName reports the configured model identifier — the Go stand-in for
+// Python's model_name field, read by BindStructuredOutput's incompatible-
+// model check (base.py:2935-2945).
+func (m ChatModel) ModelName() string { return m.config.Model }
+
+// WithDisabledParams returns a copy of the model with parameters of the
+// OpenAI client / chat.completions endpoint disabled, mirroring Python
+// ChatOpenAI(disabled_params=...) (base.py:1263-1274): the map is shaped
+// {"param": nil | ["val1", "val2"]} — nil disables the parameter entirely, a
+// list disables the listed values. The filter is applied where Python
+// applies it: the structured-output function_calling assembly
+// (language.DisabledParamsFilterer, consumed by core's
+// bindStructuredSchemaTool, base.py:2964 + 3055-3068), not bind_tools
+// itself.
+func (m ChatModel) WithDisabledParams(params map[string]any) ChatModel {
+	next := m
+	next.disabledParams = params
+	return next
+}
+
+// FilterDisabledParams implements language.DisabledParamsFilterer, porting
+// BaseChatOpenAI._filter_disabled_params (base.py:3055-3068): a parameter
+// named in disabledParams is dropped when its configured value is nil (never
+// use it) or when the value list contains the pending value. Go applies it
+// to the two bind options with payload semantics — ToolChoice (the pending
+// value is the choice string, Python's tool_choice) and ParallelToolCalls
+// (the pending value is the bool, Python's parallel_tool_calls=False).
+func (m ChatModel) FilterDisabledParams(opts language.BindToolsOptions) language.BindToolsOptions {
+	if len(m.disabledParams) == 0 {
+		return opts
+	}
+	if disabledParam(m.disabledParams, "tool_choice", string(opts.ToolChoice)) && opts.ToolChoice != "" {
+		opts.ToolChoice = ""
+	}
+	if opts.ParallelToolCalls != nil &&
+		disabledParamBool(m.disabledParams, "parallel_tool_calls", *opts.ParallelToolCalls) {
+		opts.ParallelToolCalls = nil
+	}
+	return opts
+}
+
+// disabledParam reports whether a string-valued parameter is disabled: the
+// configured value is nil (disable entirely) or a list containing value
+// (Python's `self.disabled_params[k] is None or v in self.disabled_params[k]`,
+// base.py:3063-3065).
+func disabledParam(params map[string]any, key, value string) bool {
+	configured, ok := params[key]
+	if !ok {
+		return false
+	}
+	if configured == nil {
+		return true
+	}
+	values, ok := configured.([]any)
+	if !ok {
+		return false
+	}
+	for _, member := range values {
+		if member == value {
+			return true
+		}
+	}
+	return false
+}
+
+// disabledParamBool is disabledParam for bool-valued parameters
+// (parallel_tool_calls): the value set matches on bool equality so a
+// {"parallel_tool_calls": [false]} configuration drops the false the
+// structured-output assembly passes.
+func disabledParamBool(params map[string]any, key string, value bool) bool {
+	configured, ok := params[key]
+	if !ok {
+		return false
+	}
+	if configured == nil {
+		return true
+	}
+	values, ok := configured.([]any)
+	if !ok {
+		return false
+	}
+	for _, member := range values {
+		if member == value {
+			return true
+		}
+	}
+	return false
 }
 
 // WithVerbosity returns a copy of the model with the verbosity field set,
@@ -693,29 +862,268 @@ func (m ChatModel) WithStructuredOutput(
 	return next
 }
 
+// WithStructuredOutputStrict implements structuredoutput.StrictConfigurer,
+// the tri-state channel for Python's with_structured_output(strict=...)
+// (base.py:2840-2852): nil is Python's strict=None, a non-nil pointer an
+// explicit hint. The request builders serialize the tri-state per API — see
+// buildChatCompletionsRequest (Chat Completions) and buildRequest (Responses):
+// through this channel every state reaches the wire explicitly (None →
+// strict:false on both paths, base.py:4604-4611), while the legacy
+// WithStructuredOutput(bool) path keeps its previous shapes unchanged.
+func (m ChatModel) WithStructuredOutputStrict(
+	name string,
+	outputSchema schema.Schema,
+	strict *bool,
+) ChatModel {
+	next := m
+	cfg := structuredoutput.NewJSONSchemaStrict(name, outputSchema, strict)
+	next.structuredOutput = &cfg
+	return next
+}
+
 // InvokeStructured implements language.StructuredCaller, producing a message
 // whose text is JSON conforming to sch via OpenAI's native json_schema
 // response_format. Used by the agent's ProviderStrategy native path
 // (agents.invokeModel → language.InvokeStructured). It configures the model
 // for structured output (deriving a name from sch's "title" if present, else
-// "response_format"; strict=true) and delegates to Invoke.
+// "response_format") and delegates to InvokeStructuredStrict with a nil hint
+// — Python's with_structured_output default (strict=None → serialized as an
+// explicit strict:false, base.py:4604-4611), replacing the former hardcoded
+// strict=true.
 func (m ChatModel) InvokeStructured(
 	ctx context.Context,
 	input []messages.Message,
 	sch schema.Schema,
 ) (messages.Message, error) {
+	return m.InvokeStructuredStrict(ctx, input, sch, nil)
+}
+
+// InvokeStructuredStrict implements language.StrictStructuredCaller: the
+// strict tri-state hint rides alongside the schema the way Python's agents
+// ProviderStrategy passes bind strict=True for OpenAI-compatible Chat
+// Completions models (factory.py:1470-1473). The gate mirrors Python's
+// `isinstance(request.model, ChatOpenAI) and not use_responses_api`:
+//
+//   - Chat Completions path: the hint is honored verbatim — agents passing
+//     &true serializes wire strict:true, matching Python's strict=True bind.
+//   - Responses path: the hint is ignored and downgraded to nil (Python's
+//     Responses OpenAI never receives the agents' strict=True; the
+//     json_schema response_format's own default resolves None → False,
+//     base.py:4604-4611), so the wire carries an explicit strict:false.
+//
+// Refusals and content-filter stops raise OpenAIRefusalError (see
+// raiseOnRefusal); the parse itself stays the caller's job.
+func (m ChatModel) InvokeStructuredStrict(
+	ctx context.Context,
+	input []messages.Message,
+	sch schema.Schema,
+	strict *bool,
+) (messages.Message, error) {
 	name := "response_format"
 	if title, ok := sch["title"].(string); ok && title != "" {
 		name = title
 	}
-	msg, err := m.WithStructuredOutput(name, sch, true).Invoke(ctx, input)
+	if !m.chatCompletions {
+		// Responses OpenAI does not receive the agents' strict hint —
+		// Python's factory.py:1470-1473 gates it on the CC API — so the
+		// json_schema binding resolves strict=None → explicit false.
+		strict = nil
+	}
+	msg, err := m.WithStructuredOutputStrict(name, sch, strict).Invoke(ctx, input)
 	if err != nil {
 		return messages.Message{}, err
 	}
-	if err := outputparser.RaiseIfRefused(msg); err != nil {
+	if err := raiseOnRefusal(msg); err != nil {
 		return messages.Message{}, err
 	}
 	return msg, nil
+}
+
+// StreamStructured implements language.StructuredStreamer: the json_schema
+// response_format is already bound on the receiver (WithStructuredOutput /
+// WithStructuredOutputStrict configure it) and Stream shares the request
+// construction on both APIs (chatmodel.go Stream → createChatCompletionsStream
+// / createResponseStream), so the model's own stream is forwarded verbatim.
+//
+// json_schema + tools, model calls a tool instead: the wrapper aborts the
+// structured stream with a single zero-value chunk and then ends normally —
+// no error (the Go stand-in for Python's RunnableLambda streaming
+// degradation, whose _oai_structured_outputs_parser returns None on
+// tool_calls and streams as [None], base.py:4637-4638). Once any chunk shows
+// tool-call evidence the wrapper stops forwarding model chunks and, at the
+// stream end, emits one zero-value messages.Message. A refusal or a
+// content_filter finish surfaces as OpenAIRefusalError per chunk, matching
+// _RefusalCheckedParser.transform's per-chunk check (base.py:4732-4745).
+//
+// A receiver without a structuredOutput binding is the function_calling
+// shape (the schema is bound as a tool — Python's bind_tools route): tool
+// calls there are the EXPECTED output, not a deviation. Python parses them
+// progressively out of the accumulated AIMessageChunk.tool_calls
+// (JsonOutputKeyToolsParser / PydanticToolsParser over
+// BaseCumulativeTransformOutputParser, openai_tools.py:141, 230-303), so the
+// stream is projected to the tool-args text only (toolArgsProjectionStream
+// below): the Chat Completions and Responses streams carry the args as
+// ToolCallChunkBlock partial-JSON slices while the message text stays empty,
+// so forwarding the chunks plainly would leave core's cumulative parser with
+// nothing to parse.
+func (m ChatModel) StreamStructured(
+	ctx context.Context,
+	input []messages.Message,
+	_ schema.Schema,
+	opts ...runnables.Option,
+) (runnables.Stream[messages.Message], error) {
+	upstream, err := m.Stream(ctx, input, opts...)
+	if err != nil {
+		return nil, err
+	}
+	if m.structuredOutput == nil {
+		return &toolArgsProjectionStream{
+			upstream: upstream,
+			filter:   messages.NewToolArgsFilter(m.structuredToolName()),
+		}, nil
+	}
+	return &toolCallAbortStream{upstream: upstream}, nil
+}
+
+// structuredToolName names the schema tool the function_calling bind put on
+// the wire — Python derives the same name from the schema
+// (convert_to_openai_tool(schema)["function"]["name"], chat_models.py:2804-2807)
+// and hands it to JsonOutputKeyToolsParser(key_name=...) as the filter
+// (openai_tools.py:305-312). Core's resolver binds exactly one tool for this
+// face (bindStructuredSchemaTool), so its Name is the expected tool; the
+// forced tool-choice name is the fallback shape of the same bind. Neither
+// resolvable → "" disables the filter (every slice projects).
+func (m ChatModel) structuredToolName() string {
+	if len(m.boundTools) == 1 {
+		return m.boundTools[0].Name()
+	}
+	if tc, ok := toolChoiceToolName(m.toolChoice); ok {
+		return tc
+	}
+	return ""
+}
+
+// toolArgsProjectionStream is the streamed function_calling face: it
+// consumes the model's chunks and forwards ONLY the structured tool's
+// tool-call argument text — the partial-JSON slices in ToolCallChunkBlock —
+// as fresh messages.AI(argsDelta) chunks, so core's cumulative parser
+// accumulates the same progressive args Python's tools parsers extract from
+// AIMessageChunk.tool_calls (openai_tools.py:230-303). The ToolArgsFilter
+// applies Python's key_name filter on the wire (openai_tools.py:305-312):
+// slices of any OTHER tool call are skipped, where Python's key_name filter
+// drops them at parse. Plain text deltas are dropped: the tools parsers read
+// tool_calls only, and mixed-in text would corrupt the accumulated JSON. A
+// refusal block or a content_filter finish surfaces as OpenAIRefusalError
+// per chunk, matching _RefusalCheckedParser.transform's per-chunk check
+// (base.py:4732-4745). The stream ends cleanly when no matching tool call
+// arrived: Python's JsonOutputKeyToolsParser returns None for a
+// no-tool-call (or wrong-tool-only) message and the cumulative transform
+// never yields None (transform.py:143-148).
+type toolArgsProjectionStream struct {
+	upstream runnables.Stream[messages.Message]
+	filter   *messages.ToolArgsFilter
+	ended    bool
+}
+
+func (s *toolArgsProjectionStream) Next(
+	ctx context.Context,
+) (messages.Message, bool, error) {
+	for {
+		if s.ended {
+			return messages.Message{}, false, nil
+		}
+		chunk, ok, err := s.upstream.Next(ctx)
+		if err != nil {
+			s.ended = true
+			return messages.Message{}, false, err
+		}
+		if !ok {
+			s.ended = true
+			return messages.Message{}, false, nil
+		}
+		if err := raiseOnRefusal(chunk); err != nil {
+			s.ended = true
+			return messages.Message{}, false, err
+		}
+		delta, _ := s.filter.Delta(chunk)
+		if delta == "" {
+			continue
+		}
+		return messages.AI(delta), true, nil
+	}
+}
+
+func (s *toolArgsProjectionStream) Close() error {
+	return s.upstream.Close()
+}
+
+// toolCallAbortStream wraps a message stream for structured output: chunks
+// pass through while no tool call has been seen; the first tool-call
+// evidence flips the wrapper into its aborted state, suppressing the
+// remaining model chunks; at the end an aborted wrapper emits exactly one
+// zero-value messages.Message chunk and closes normally.
+type toolCallAbortStream struct {
+	upstream runnables.Stream[messages.Message]
+	aborted  bool
+	ended    bool
+}
+
+// Next forwards the upstream chunk unless the model switched to tool calls.
+func (s *toolCallAbortStream) Next(ctx context.Context) (messages.Message, bool, error) {
+	if s.ended {
+		return messages.Message{}, false, nil
+	}
+	for {
+		chunk, ok, err := s.upstream.Next(ctx)
+		if err != nil {
+			s.ended = true
+			return messages.Message{}, false, err
+		}
+		if !ok {
+			s.ended = true
+			if s.aborted {
+				// Python streams the parser's None result as [None]; Go has
+				// no nil chunk at the message layer, so the zero value is
+				// the T-agnostic stand-in (base.py:4637-4638).
+				return messages.Message{}, true, nil
+			}
+			return messages.Message{}, false, nil
+		}
+		if err := raiseOnRefusal(chunk); err != nil {
+			s.ended = true
+			return messages.Message{}, false, err
+		}
+		if chunkHasToolCalls(chunk) {
+			s.aborted = true
+			continue
+		}
+		if s.aborted {
+			continue
+		}
+		return chunk, true, nil
+	}
+}
+
+func (s *toolCallAbortStream) Close() error {
+	return s.upstream.Close()
+}
+
+// chunkHasToolCalls reports whether a streamed chunk carries tool-call
+// evidence: parsed ToolCalls/InvalidToolCalls (the non-stream and
+// already-assembled shapes) or ToolCallChunkBlock content blocks (the
+// wire-delta shape both API streams emit for function calls). The Go
+// accumulation layer does not fold chunk blocks into ToolCalls (messages
+// chunk.go divergence note), so both shapes must be recognized.
+func chunkHasToolCalls(chunk messages.Message) bool {
+	if len(chunk.ToolCalls) > 0 || len(chunk.InvalidToolCalls) > 0 {
+		return true
+	}
+	for _, block := range chunk.ContentBlocks {
+		if _, ok := block.(messages.ToolCallChunkBlock); ok {
+			return true
+		}
+	}
+	return false
 }
 
 // Capabilities returns the adapter capability declaration. Every flag is
@@ -1006,12 +1414,27 @@ func (m ChatModel) buildRequest(input []messages.Message) (requestPayload, error
 		payload.Reasoning = &reasoningConfig{Effort: m.reasoningEffort}
 	}
 	if m.structuredOutput != nil {
+		// Strict serialization is always explicit here (a *bool, false
+		// included). The legacy WithStructuredOutput(bool) channel keeps its
+		// historical shape — Strict: ptr(bool) — and the tri-state
+		// WithStructuredOutputStrict channel resolves the same way (nil hint
+		// → NewJSONSchemaStrict already collapsed it to Strict=false):
+		// Explicit wins when set, else an explicit false — Python's
+		// json_schema None → False (base.py:4604-4611). The two rules are
+		// written separately to keep the contract readable.
+		strict := ptr(m.structuredOutput.Strict)
+		if m.structuredOutput.StrictFromConfigurer {
+			strict = ptr(false)
+			if m.structuredOutput.StrictExplicit != nil {
+				strict = m.structuredOutput.StrictExplicit
+			}
+		}
 		payload.Text = &textConfig{
 			Format: responseFormat{
 				Type:   "json_schema",
 				Name:   m.structuredOutput.Name,
 				Schema: m.structuredOutput.Schema,
-				Strict: ptr(m.structuredOutput.Strict),
+				Strict: strict,
 			},
 			Verbosity: m.verbosity,
 		}
@@ -1273,6 +1696,13 @@ func (m ChatModel) buildRequest(input []messages.Message) (requestPayload, error
 			Name:        tool.Name(),
 			Description: tool.Description(),
 			Parameters:  tool.ArgsSchema(),
+			// The bind_tools strict tri-state (BindToolsWithOptions): a
+			// non-nil hint serializes explicitly (function_calling.py:480-
+			// 488); nil leaves the spec's strict unset so the #42311 default
+			// below applies (Python's _LEAVE_STRICT_UNSET_KWARG leaves the
+			// Responses tool to the API's implicit strict mode instead —
+			// Go's pinned default differs by design).
+			Strict: m.toolStrict,
 			// Passthrough extras (defer_loading, async) ride the spec; the
 			// responses flattening puts them next to the function fields
 			// (base.py:4892-4894).
@@ -1559,6 +1989,13 @@ type contentOutput struct {
 	// Refusal is the text of a Responses API refusal content part; the part
 	// carries no id (id/phase live at the message-item level).
 	Refusal string `json:"refusal,omitempty"`
+	// Parsed carries the structured-output object the client.responses.parse
+	// endpoint attaches to an output_text part (Python reads it via
+	// `hasattr(content, "parsed")`, base.py:5558-5559; the plain endpoint
+	// never sends it). Decoded as any so objects arrive as map[string]any
+	// for AdditionalKwargs["parsed"] (base.py:2302-2303 is the Chat
+	// Completions twin).
+	Parsed any `json:"parsed,omitempty"`
 }
 
 type usagePayload struct {
@@ -1587,6 +2024,7 @@ func (r responsePayload) toMessage() messages.Message {
 	var contentBlocks []messages.ContentBlock
 	var refusalText string
 	var refusalSeen bool
+	var parsed any
 	for i, output := range r.Output {
 		switch output.Type {
 		case "message":
@@ -1596,6 +2034,14 @@ func (r responsePayload) toMessage() messages.Message {
 			for _, content := range output.Content {
 				if content.Type == "output_text" && content.Text != "" {
 					parts = append(parts, content.Text)
+				}
+				// Structured-output parsed object: collected into
+				// additional_kwargs so the validating parser can skip text
+				// parsing (base.py:5558-5559 collects, base.py:4629-4643
+				// reads). Only the first part wins, like Python's single
+				// assignment.
+				if content.Parsed != nil && parsed == nil {
+					parsed = content.Parsed
 				}
 				if content.Type == "refusal" {
 					// Presence of a refusal block drives the finish
@@ -1661,6 +2107,12 @@ func (r responsePayload) toMessage() messages.Message {
 	message.ToolCalls = toolCalls
 	message.InvalidToolCalls = invalidToolCalls
 	message.ContentBlocks = contentBlocks
+	if parsed != nil {
+		if message.AdditionalKwargs == nil {
+			message.AdditionalKwargs = map[string]any{}
+		}
+		message.AdditionalKwargs["parsed"] = parsed
+	}
 	if refusalText != "" {
 		if message.AdditionalKwargs == nil {
 			message.AdditionalKwargs = map[string]any{}

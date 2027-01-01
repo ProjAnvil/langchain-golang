@@ -11,7 +11,11 @@ import (
 
 	"github.com/projanvil/langchain-golang/core/embeddings"
 	"github.com/projanvil/langchain-golang/core/language"
+	"github.com/projanvil/langchain-golang/core/messages"
 	"github.com/projanvil/langchain-golang/core/modelconfig"
+	"github.com/projanvil/langchain-golang/core/runnables"
+	"github.com/projanvil/langchain-golang/core/schema"
+	"github.com/projanvil/langchain-golang/core/structuredoutput"
 	"github.com/projanvil/langchain-golang/standardtests"
 )
 
@@ -103,6 +107,18 @@ func conformanceToolArgs(name string) (any, bool) {
 }
 
 const conformanceJokeJSON = `{"setup":"Why do programmers prefer dark mode?","punchline":"Because light attracts bugs."}`
+
+// conformanceJokeSchema mirrors standardtests' chatSuiteJokeSchema (unexported
+// there, so re-declared here): title "Joke", setup/punchline required.
+func conformanceJokeSchema() schema.Schema {
+	sch := schema.Object(map[string]schema.Schema{
+		"setup":     schema.String("question to set up a joke"),
+		"punchline": schema.String("answer to resolve the joke"),
+	}, "setup", "punchline")
+	sch["title"] = "Joke"
+	sch["description"] = "Joke to tell user."
+	return sch
+}
 
 type conformanceChatPlan struct {
 	toolName   string
@@ -200,7 +216,21 @@ func writeConformanceChatStream(w http.ResponseWriter, plan conformanceChatPlan)
 			}},
 		}, true)
 	case plan.structured:
-		writeConformanceChatLine(w, plan, map[string]any{"content": conformanceJokeJSON}, true)
+		// Stream the joke JSON in fragments the way Python's partial-json
+		// fixtures chunk an answer (test_base.py:6456-6459): every prefix
+		// leaves the JSON incomplete, so the cumulative parser emits a
+		// growing partial per fragment (chatRequest.Format already carried
+		// the schema map on the wire).
+		for _, fragment := range []string{
+			`{"setup":`,
+			`"Why do programmers prefer`,
+			` dark mode?","punchline`,
+			`":"Because light att`,
+			`racts bugs."}`,
+		} {
+			writeConformanceChatLine(w, plan, map[string]any{"content": fragment}, false)
+		}
+		writeConformanceChatLine(w, plan, nil, true)
 	default:
 		writeConformanceChatLine(w, plan, map[string]any{"content": "Hello"}, false)
 		writeConformanceChatLine(w, plan, map[string]any{"content": " world"}, false)
@@ -233,11 +263,55 @@ func newConformanceChatServer(t *testing.T) *httptest.Server {
 
 // TestStandardChatModelSuites wires the layered standardtests suites against
 // the /api/chat fake transport. Capability flags mirror the adapter's
-// surface: tool choice, audio inputs, and streaming-chunk usage are not
-// declared (no BindToolsWithOptions; images only; usage arrives on the
-// terminal frame's metadata, not on a message chunk), so those subtests skip
-// with a recorded reason.
+// surface: JSONMode is declared now that WithJSONMode exists (the
+// capability/implementation pair must not diverge), while tool choice, audio
+// inputs, and streaming-chunk usage stay undeclared (no BindToolsWithOptions;
+// images only; usage arrives on the terminal frame's metadata, not on a
+// message chunk), so those subtests skip with a recorded reason.
 func TestStandardChatModelSuites(t *testing.T) {
+	hooks := standardtests.StructuredOutputSuiteHooks{
+		// include_raw envelope (with_structured_output(include_raw=True)):
+		// BindOptionsWithRaw on the concrete ChatModel type, the gemini
+		// conformance wiring pattern.
+		NewRawEnvelope: func(
+			t testing.TB,
+			model language.ChatModel,
+		) (runnables.Runnable[[]messages.Message, structuredoutput.StructuredResult[map[string]any]], error) {
+			concrete, ok := model.(ChatModel)
+			if !ok {
+				t.Fatalf("factory produced %T, not ollama.ChatModel", model)
+			}
+			return structuredoutput.BindOptionsWithRaw[ChatModel, map[string]any](
+				concrete,
+				structuredoutput.Options{
+					Name:   "Joke",
+					Schema: conformanceJokeSchema(),
+					Method: structuredoutput.MethodJSONSchema,
+				},
+			)
+		},
+		// Streaming partial-JSON progression: BindOptions streams through
+		// language.StreamStructured → ChatModel.StreamStructured, which puts
+		// the schema map in the request format field; the fake then streams
+		// the joke in fragments so the cumulative parser emits partials.
+		NewStreamRunnable: func(
+			t testing.TB,
+			model language.ChatModel,
+		) (runnables.Runnable[[]messages.Message, map[string]any], error) {
+			concrete, ok := model.(ChatModel)
+			if !ok {
+				t.Fatalf("factory produced %T, not ollama.ChatModel", model)
+			}
+			return structuredoutput.BindOptions[ChatModel, map[string]any](
+				concrete,
+				structuredoutput.Options{
+					Name:   "Joke",
+					Schema: conformanceJokeSchema(),
+					Method: structuredoutput.MethodJSONSchema,
+				},
+			)
+		},
+	}
 	standardtests.RunChatModelStandardSuites(
 		t,
 		func(t testing.TB) language.ChatModel {
@@ -248,11 +322,12 @@ func TestStandardChatModelSuites(t *testing.T) {
 		standardtests.ChatModelCapabilities{
 			ToolCalling:      true,
 			StructuredOutput: true,
+			JSONMode:         true,
 			ImageInputs:      true,
 			ImageURLs:        true,
 			UsageMetadata:    true,
 			Streaming:        true,
 		},
-		standardtests.StructuredOutputSuiteHooks{},
+		hooks,
 	)
 }

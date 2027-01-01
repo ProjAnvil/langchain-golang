@@ -32,6 +32,25 @@ func ToolChoiceFunction(name string) ToolChoice {
 	}}
 }
 
+// toolChoiceToolName extracts the forced tool's name from a named-function
+// tool_choice (ToolChoiceFunction's shape); ok is false for the mode strings
+// and raw passthrough objects.
+func toolChoiceToolName(tc *ToolChoice) (string, bool) {
+	if tc == nil {
+		return "", false
+	}
+	dict, ok := tc.value.(map[string]any)
+	if !ok {
+		return "", false
+	}
+	fn, ok := dict["function"].(map[string]any)
+	if !ok {
+		return "", false
+	}
+	name, ok := fn["name"].(string)
+	return name, ok && name != ""
+}
+
 // ToolChoiceRaw passes a provider-native tool_choice object through verbatim
 // (Python's dict form), e.g. {"type": "file_search"} for well-known tools.
 func ToolChoiceRaw(raw map[string]any) ToolChoice { return ToolChoice{value: raw} }

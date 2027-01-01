@@ -3,6 +3,7 @@ package ollama
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -586,6 +587,111 @@ func TestChatModelFormatOptions(t *testing.T) {
 	}
 	if got.Format != "json" {
 		t.Fatalf("json mode format: got %#v want %q", got.Format, "json")
+	}
+}
+
+// TestBindOptionsJSONModeEndToEnd drives WithJSONMode through the core
+// structuredoutput path (BindOptions with Method=json_mode) end to end:
+// the empty-schema decode-only branch (Python's JsonOutputParser,
+// langchain_ollama/chat_models.py:1734-1738), and wire parity between the
+// invoke and stream faces — both must send format="json" with the schema
+// never on the wire (chat_models.py:1726-1728).
+func TestBindOptionsJSONModeEndToEnd(t *testing.T) {
+	var invokeReq, streamReq chatRequest
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req chatRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		if req.Stream {
+			streamReq = req
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			_, _ = fmt.Fprint(w, `{"model":"llama3","created_at":"t1","message":{"role":"assistant","content":"{\"answer\":"},"done":false}`+"\n")
+			_, _ = fmt.Fprint(w, `{"model":"llama3","created_at":"t2","message":{"role":"assistant","content":" \"ok\"}"},"done":false}`+"\n")
+			_, _ = fmt.Fprint(w, `{"model":"llama3","created_at":"t3","message":{"role":"assistant","content":""},"done":true,"done_reason":"stop","prompt_eval_count":2,"eval_count":1}`+"\n")
+			return
+		}
+		invokeReq = req
+		_, _ = w.Write([]byte(`{"model":"llama3","message":{"role":"assistant","content":"{\"answer\":\"ok\"}"},"done":true,"done_reason":"stop"}`))
+	}))
+	defer server.Close()
+
+	model := NewChatModel(modelconfig.WithBaseURL(server.URL))
+	// Empty schema: json_mode's decode-only branch — no schema validation,
+	// the output is only decoded as JSON.
+	runnable, err := structuredoutput.BindOptions[ChatModel, map[string]any](
+		model,
+		structuredoutput.Options{Method: structuredoutput.MethodJSONMode},
+	)
+	if err != nil {
+		t.Fatalf("bind options: %v", err)
+	}
+
+	parsed, err := runnable.Invoke(t.Context(), []messages.Message{messages.Human("hi")})
+	if err != nil {
+		t.Fatalf("invoke json_mode: %v", err)
+	}
+	if parsed["answer"] != "ok" {
+		t.Fatalf("json_mode parsed output: %#v", parsed)
+	}
+	if invokeReq.Format != "json" {
+		t.Fatalf("json_mode invoke wire format: got %#v want %q", invokeReq.Format, "json")
+	}
+
+	stream, err := runnable.Stream(t.Context(), []messages.Message{messages.Human("hi")})
+	if err != nil {
+		t.Fatalf("stream json_mode: %v", err)
+	}
+	defer stream.Close()
+	var lastPartial map[string]any
+	for {
+		partial, ok, err := stream.Next(t.Context())
+		if err != nil {
+			t.Fatalf("next: %v", err)
+		}
+		if !ok {
+			break
+		}
+		lastPartial = partial
+	}
+	if lastPartial["answer"] != "ok" {
+		t.Fatalf("json_mode streamed output: %#v", lastPartial)
+	}
+	if streamReq.Format != "json" {
+		t.Fatalf("json_mode stream wire format: got %#v want %q", streamReq.Format, "json")
+	}
+}
+
+// TestBindOptionsJSONModeWithSchemaKeepsSchemaOffWire covers json_mode with a
+// non-empty schema (Python's PydanticOutputParser branch,
+// langchain_ollama/chat_models.py:1734-1738): the schema is carried only for
+// output parsing — the wire stays format="json" — and a schema-violating
+// response fails at parse time.
+func TestBindOptionsJSONModeWithSchemaKeepsSchemaOffWire(t *testing.T) {
+	var got chatRequest
+	server := newChatServer(t, &got, `{"model":"llama3","message":{"role":"assistant","content":"{\"setup\":\"only setup\"}"},"done":true,"done_reason":"stop"}`)
+	defer server.Close()
+
+	sch := schema.Object(map[string]schema.Schema{
+		"setup":     schema.String("question to set up a joke"),
+		"punchline": schema.String("answer to resolve the joke"),
+	}, "setup", "punchline")
+	sch["title"] = "Joke"
+
+	model := NewChatModel(modelconfig.WithBaseURL(server.URL))
+	runnable, err := structuredoutput.BindOptions[ChatModel, map[string]any](
+		model,
+		structuredoutput.Options{Schema: sch, Method: structuredoutput.MethodJSONMode},
+	)
+	if err != nil {
+		t.Fatalf("bind options: %v", err)
+	}
+	_, err = runnable.Invoke(t.Context(), []messages.Message{messages.Human("tell me a joke")})
+	if err == nil {
+		t.Fatal("expected schema violation error (missing required punchline)")
+	}
+	if got.Format != "json" {
+		t.Fatalf("json_mode wire format with schema: got %#v want %q", got.Format, "json")
 	}
 }
 

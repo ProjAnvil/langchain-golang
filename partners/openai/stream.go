@@ -830,13 +830,15 @@ func (s *responseStream) consumeEvent(ctx context.Context) (messages.Message, bo
 		}
 		// Python's final chunk is unconditional (base.py:5865-5889 →
 		// 6070-6078): empty content plus the recovered argument tails, the
-		// usage, and the assembled message's response_metadata minus the id.
-		// (Python also carries structured-output `parsed`; Go's streaming
-		// structured output runs through a separate path.) This is the
-		// stream's terminal chunk.
+		// usage, the assembled message's structured-output `parsed`, and
+		// its response_metadata minus the id. This is the stream's terminal
+		// chunk.
 		chunk := messages.AI("")
 		chunk.ContentBlocks = tailBlocks
 		chunk.UsageMetadata = output.UsageMetadata
+		if parsed, ok := output.AdditionalKwargs["parsed"]; ok {
+			chunk.AdditionalKwargs = map[string]any{"parsed": parsed}
+		}
 		finalMetadata := make(map[string]any, len(output.ResponseMetadata))
 		maps.Copy(finalMetadata, output.ResponseMetadata)
 		delete(finalMetadata, "id")
