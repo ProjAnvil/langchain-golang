@@ -3,7 +3,7 @@
 [![CI](https://github.com/ProjAnvil/langchain-golang/actions/workflows/ci.yml/badge.svg)](https://github.com/ProjAnvil/langchain-golang/actions/workflows/ci.yml)
 [![Go Version](https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go)](https://go.dev/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-5197%20passing-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-5405%20passing-brightgreen)]()
 [![Packages](https://img.shields.io/badge/packages-86-blue)]()
 
 **Languages:** English | [简体中文](README.zh-CN.md)
@@ -14,15 +14,16 @@ A community **Go port** of [LangChain](https://github.com/langchain-ai/langchain
 
 ## What's New
 
-**v0.20.0** — Python SDK catch-up (langchain 1.7.1, langchain-core 1.9.6, langchain-anthropic 1.9.3, langgraph 1.3.6):
+**v0.21.0** — streaming structured output, aligned with Python's `with_structured_output`:
 
-- **partners/anthropic**: Claude Opus 5.6 and Sonnet 5.6 support — model profiles for both; the always-on-thinking family widens from Fable/Mythos, rejecting non-default sampling and disabled thinking before the request is sent and stripping the sampling trio from the payload; structured output skips the forced tool_choice on models that reject it; a `schema_enforcement_failed` stop reason discards the response with an `OutputParserException`, refusals still taking precedence.
-- **langchain/agents**: native structured output parses from the last text block when the joined text is not valid JSON — server-tool models write text or stale JSON ahead of the final JSON block.
-- **langgraph/channels**: `TranscriptChannel` entries carry per-entry search text (default: a human or AI message's text; custom picker via `NewTranscriptChannelWithSearchText`; nil searches nothing).
-- **langgraph/graph**: a thread whose `messages` channel changes to or from `TranscriptChannel` keeps its messages — all four switch directions, on both the run and read paths.
-- **core/tracers**: end-of-run LangSmith patches no longer resend inputs (`LANGSMITH_EXCLUDE_INPUTS_ON_PATCH=false` restores the old behavior).
+- **Streaming structured output everywhere**: both methods — `function_calling` tool forcing and `json_schema` native — stream with cumulative partial parsing: progressive values as chunks arrive, stop reasons and refusals checked at stream end. Covers anthropic, openai, gemini and ollama, with `language.StructuredStreamer` as the dispatch point and a transparent fallback to plain `Stream`.
+- **Refusal semantics end to end**: `OpenAIRefusalError` (a `ModelRefusalError`) is raised from the invoke, stream and include_raw faces on refusals and `content_filter` finishes, on both OpenAI APIs.
+- **partners/anthropic**: the `json_schema` method via `output_config`; forced tool_choice withheld on the models that reject it, on every face; thinking-enabled structured output matches Python wire-for-wire (no tool_choice, verbatim warnings, the admonition on missing tool calls).
+- **langchain/agents**: structured output parsing runs inside the `wrap_model_call` chain (Python's `_handle_model_output` mirrored), so middleware can capture and retry ToolStrategy parse failures — Python's structured-output retry tests ported in full.
+- **include_raw streaming** folds to exactly one final envelope with errors in `ParsingError`, audited against Python's actual stream behavior (a registered divergence).
+- The coverage gate widens to 26 packages (all ≥95%, merged total 96.0%), and seven audited divergences are registered in DIVERGENCES.md.
 
-See the [CHANGELOG](CHANGELOG.md) for the full history. Earlier milestones: v0.19.0 mainstream patterns (rate limiting, global cache, cached embeddings, self-query translators), v0.18.0 typed `StateGraph` facade, v0.15.0 deepagents MVP port.
+See the [CHANGELOG](CHANGELOG.md) for the full history. Earlier milestones: v0.20.0 Python SDK catch-up (Opus 5.6 / Sonnet 5.6, transcript search text), v0.19.0 mainstream patterns (rate limiting, global cache, cached embeddings, self-query translators), v0.18.0 typed `StateGraph` facade, v0.15.0 deepagents MVP port.
 
 ---
 

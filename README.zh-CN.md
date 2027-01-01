@@ -3,7 +3,7 @@
 [![CI](https://github.com/ProjAnvil/langchain-golang/actions/workflows/ci.yml/badge.svg)](https://github.com/ProjAnvil/langchain-golang/actions/workflows/ci.yml)
 [![Go Version](https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go)](https://go.dev/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-5197%20passing-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-5405%20passing-brightgreen)]()
 [![Packages](https://img.shields.io/badge/packages-86-blue)]()
 
 **语言:** [English](README.md) | 简体中文
@@ -14,15 +14,16 @@
 
 ## 最新动态
 
-**v0.20.0** — Python SDK 追齐（langchain 1.7.1、langchain-core 1.9.6、langchain-anthropic 1.9.3、langgraph 1.3.6）：
+**v0.21.0** —— 流式结构化输出，对齐 Python 的 `with_structured_output`：
 
-- **partners/anthropic**：支持 Claude Opus 5.6 与 Sonnet 5.6——两个模型的 profile 数据；always-on-thinking 家族从 Fable/Mythos 扩展，请求发出前拒绝非默认采样参数与 disabled thinking，并从 payload 剥离采样三元组；结构化输出在不支持 forced tool_choice 的模型上跳过强制；`schema_enforcement_failed` 停止原因丢弃响应并抛 `OutputParserException`，refusal 仍然优先。
-- **langchain/agents**：原生结构化输出在拼接文本不是合法 JSON 时改从最后一个 text block 解析——带 server tool 的模型会在最终 JSON 块之前写入文本或过期 JSON。
-- **langgraph/channels**：`TranscriptChannel` 的每个 entry 携带各自的搜索文本（默认取 human/AI 消息的文本；可用 `NewTranscriptChannelWithSearchText` 自定义选取；传 nil 表示不参与搜索）。
-- **langgraph/graph**：`messages` 通道在切换到或切换出 `TranscriptChannel` 时保留线程的消息——四个切换方向、运行与读取两条路径均覆盖。
-- **core/tracers**：run 结束时的 LangSmith patch 默认不再重发 inputs（设置 `LANGSMITH_EXCLUDE_INPUTS_ON_PATCH=false` 可恢复旧行为）。
+- **流式结构化输出全面落地**：两种 method——`function_calling` 工具强制与 `json_schema` 原生——都走累积 partial 解析的流式路径：chunk 到达即渐进产出，stop reason 与 refusal 只在流末校验。覆盖 anthropic、openai、gemini、ollama，以 `language.StructuredStreamer` 为分发点，未实现的模型透明回落到普通 `Stream`。
+- **refusal 语义端到端**：`OpenAIRefusalError`（`ModelRefusalError` 子类）在 invoke、stream、include_raw 三个面、OpenAI 两套 API 上，对 refusal 与 `content_filter` 结束都会抛出。
+- **partners/anthropic**：`json_schema` method 走 `output_config`；在拒绝 forced tool_choice 的模型上三个面都正确不发强制；thinking 启用时的结构化输出与 Python 逐字一致（不发 tool_choice、警告逐字、无工具调用抛 admonition）。
+- **langchain/agents**：结构化输出解析进入 `wrap_model_call` 链（镜像 Python 的 `_handle_model_output`），中间件可捕获并重试 ToolStrategy 解析失败——Python 的结构化输出重试测试全部 port。
+- **include_raw 流式**折叠为恰一个最终 envelope，错误进 `ParsingError`；已对照 Python 实际流行为审计（登记为分歧）。
+- 覆盖率门禁扩到 26 包（全部 ≥95%，合并 96.0%），七条经审计的分歧登记进 DIVERGENCES.md。
 
-完整历史见 [CHANGELOG](CHANGELOG.md)。早期里程碑：v0.19.0 主流模式（限速、全局缓存、缓存嵌入、自查询翻译器）、v0.18.0 泛型 `StateGraph` 门面、v0.15.0 deepagents MVP 移植。
+完整历史见 [CHANGELOG](CHANGELOG.md)。早期里程碑：v0.20.0 Python SDK 追齐（Opus 5.6 / Sonnet 5.6、transcript 搜索文本）、v0.19.0 主流模式（限速、全局缓存、缓存嵌入、自查询翻译器）、v0.18.0 泛型 `StateGraph` 门面、v0.15.0 deepagents MVP 移植。
 
 ---
 
