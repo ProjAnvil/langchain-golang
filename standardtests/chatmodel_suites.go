@@ -532,14 +532,23 @@ type StructuredOutputSuiteHooks struct {
 		t testing.TB,
 		model language.ChatModel,
 	) (runnables.Runnable[[]messages.Message, structuredoutput.StructuredResult[map[string]any]], error)
+	// NewStreamRunnable builds a map-emitting structured-output runnable for
+	// the Joke schema whose Stream yields the partial parses, given the model
+	// produced by the suite's factory. Partners wire it to
+	// structuredoutput.BindOptions with their concrete model type and
+	// T=map[string]any; the zero value skips the streaming subtest.
+	NewStreamRunnable func(
+		t testing.TB,
+		model language.ChatModel,
+	) (runnables.Runnable[[]messages.Message, map[string]any], error)
 }
 
 // RunChatModelStructuredOutputSuite verifies structured output for models
 // that declare StructuredOutput, mirroring Python's test_structured_output
 // (schema-conforming JSON on invoke), the function_calling method (bound
 // schema tool whose call arguments conform), and — when hooks wire it — the
-// include_raw envelope. A model that declares the capability but returns
-// non-conforming output fails.
+// include_raw envelope and the streaming partial-JSON progression. A model
+// that declares the capability but returns non-conforming output fails.
 func RunChatModelStructuredOutputSuite(
 	t *testing.T,
 	factory ChatModelFactory,
@@ -589,6 +598,58 @@ func RunChatModelStructuredOutputSuite(
 		}
 		if result.Parsed["setup"] == "" || result.Parsed["punchline"] == "" {
 			t.Fatalf("include_raw parsed joke incomplete: %#v", result.Parsed)
+		}
+	})
+
+	t.Run("stream emits partial json", func(t *testing.T) { // test_with_structured_output_still_streams_partial_json
+		if hooks.NewStreamRunnable == nil {
+			t.Skip("no structured stream hook wired for this model")
+		}
+		runnable, err := hooks.NewStreamRunnable(t, factory(t))
+		requireNoErr(t, "build structured stream runnable", err)
+		stream, err := runnable.Stream(context.Background(), jokePrompt)
+		requireNoErr(t, "stream structured output", err)
+		defer func() { _ = stream.Close() }()
+
+		// Emit-on-change progression: every chunk that advances the partial
+		// parse yields the accumulated value (transform.py:126-148 accumulates
+		// and emits only when parsed != prev), so a model streaming its joke
+		// JSON in pieces must produce several maps ending in the complete one
+		// (test_base.py:6451-6472 asserts len(outputs) > 1 and
+		// outputs[-1] == the full dict; anthropic test_chat_models.py:7010-7035
+		// the same). There is no finish signal and no end-of-stream schema
+		// validation — the stream ends when the model's does, so the last
+		// partial IS the final value.
+		var outputs []map[string]any
+		for {
+			partial, ok, err := stream.Next(context.Background())
+			if err != nil {
+				t.Fatalf("structured stream next: %v", err)
+			}
+			if !ok {
+				break
+			}
+			// No jumps: each emitted value must itself be a legal (non-nil)
+			// map — the parser only ever emits the accumulated partial value,
+			// never a fragment of one.
+			if partial == nil {
+				t.Fatalf("structured stream emitted a nil partial after %d outputs", len(outputs))
+			}
+			outputs = append(outputs, partial)
+		}
+		if len(outputs) <= 1 {
+			t.Fatalf("structured stream must emit more than one partial, got %d (%v)",
+				len(outputs), outputs)
+		}
+		final := outputs[len(outputs)-1]
+		for _, key := range []string{"setup", "punchline"} {
+			value, ok := final[key].(string)
+			if !ok {
+				t.Fatalf("final streamed partial %q is not a string: %#v", key, final[key])
+			}
+			if value == "" {
+				t.Fatalf("final streamed partial %q is empty: %#v", key, final)
+			}
 		}
 	})
 }

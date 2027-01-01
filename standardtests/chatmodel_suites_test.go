@@ -113,6 +113,36 @@ func (m fakeStructuredChatModel) WithStructuredOutput(
 	return m
 }
 
+// chatSuiteJokeStreamChunks splits the Joke JSON into fragments the way
+// Python's partial-json fixture chunks its answer ('{"ans', 'wer": "4', '2"}',
+// test_base.py:6456-6459; anthropic's _stream_chunks(refuse=False) is the
+// token-level equivalent): every prefix leaves the JSON incomplete, so the
+// cumulative parser emits a growing map per fragment.
+func chatSuiteJokeStreamChunks(t testing.TB) []messages.Message {
+	t.Helper()
+	joke := chatSuiteJokeJSON()
+	fragments := []string{
+		`{"punchline":`,
+		`"Because light att`,
+		`racts bugs.","setup`,
+		`":"Why do programmers prefer de`,
+		` dark mode?"}`,
+	}
+	var joined strings.Builder
+	for _, fragment := range fragments {
+		joined.WriteString(fragment)
+	}
+	if joined.String() != joke {
+		t.Fatalf("joke stream fragments must concatenate to chatSuiteJokeJSON():\n got %q\nwant %q",
+			joined.String(), joke)
+	}
+	chunks := make([]messages.Message, 0, len(fragments))
+	for _, fragment := range fragments {
+		chunks = append(chunks, messages.AI(fragment))
+	}
+	return chunks
+}
+
 func TestRunChatModelStructuredOutputSuiteWithFakeModel(t *testing.T) {
 	hooks := StructuredOutputSuiteHooks{
 		NewRawEnvelope: func(t testing.TB, model language.ChatModel) (runnables.Runnable[[]messages.Message, structuredoutput.StructuredResult[map[string]any]], error) {
@@ -129,6 +159,20 @@ func TestRunChatModelStructuredOutputSuiteWithFakeModel(t *testing.T) {
 				},
 			)
 		},
+		NewStreamRunnable: func(t testing.TB, model language.ChatModel) (runnables.Runnable[[]messages.Message, map[string]any], error) {
+			t.Helper()
+			concrete, ok := model.(fakeStructuredChatModel)
+			if !ok {
+				t.Fatalf("factory produced %T, not fakeStructuredChatModel", model)
+			}
+			return structuredoutput.BindOptions[fakeStructuredChatModel, map[string]any](
+				concrete,
+				structuredoutput.Options{
+					Schema: chatSuiteJokeSchema(),
+					Method: structuredoutput.MethodJSONSchema,
+				},
+			)
+		},
 	}
 
 	factory := func(t testing.TB) language.ChatModel {
@@ -137,6 +181,8 @@ func TestRunChatModelStructuredOutputSuiteWithFakeModel(t *testing.T) {
 			switch {
 			case strings.Contains(leaf, "function_calling"):
 				return []messages.Message{fakeToolCallMessage("Joke", chatSuiteJokeArgs())}, nil
+			case strings.Contains(leaf, "partial json"):
+				return nil, chatSuiteJokeStreamChunks(t)
 			default:
 				return []messages.Message{messages.AI(chatSuiteJokeJSON())}, nil
 			}
@@ -240,6 +286,28 @@ func TestRunChatModelSuitesFailures(t *testing.T) {
 	})
 	expectConformanceFailure(t, "structured output claimed but non-json response", func(t *testing.T) {
 		RunChatModelStructuredOutputSuite(t, factory(stubChatModel{}), fakeStreamingCaps(), StructuredOutputSuiteHooks{})
+	})
+	expectConformanceFailure(t, "structured stream hook wired but stream folds to one value", func(t *testing.T) {
+		// runnables.Func.Stream folds invoke into a single-value stream — a
+		// partner that wires NewStreamRunnable without the emit-on-change
+		// partials (transform.py:126-148) must fail the suite, not pass it
+		// silently. ToolCalling stays undeclared and the stub answers with
+		// Joke JSON so the invoke subtest passes and only the stream subtest
+		// can fail.
+		foldedHooks := StructuredOutputSuiteHooks{
+			NewStreamRunnable: func(t testing.TB, _ language.ChatModel) (runnables.Runnable[[]messages.Message, map[string]any], error) {
+				t.Helper()
+				return runnables.NewFunc(
+					func(_ context.Context, _ []messages.Message, _ ...runnables.Option) (map[string]any, error) {
+						return chatSuiteJokeArgs(), nil
+					},
+					nil, nil,
+				), nil
+			},
+		}
+		RunChatModelStructuredOutputSuite(t, factory(stubChatModel{
+			invokeMessage: messages.AI(chatSuiteJokeJSON()),
+		}), ChatModelCapabilities{StructuredOutput: true}, foldedHooks)
 	})
 	expectConformanceFailure(t, "image inputs claimed but blocks rejected", func(t *testing.T) {
 		RunChatModelMultimodalInputSuite(t, factory(blockRejectingModel{}), fakeStreamingCaps())
