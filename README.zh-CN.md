@@ -3,7 +3,7 @@
 [![CI](https://github.com/ProjAnvil/langchain-golang/actions/workflows/ci.yml/badge.svg)](https://github.com/ProjAnvil/langchain-golang/actions/workflows/ci.yml)
 [![Go Version](https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go)](https://go.dev/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-5405%20passing-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-5430%20passing-brightgreen)]()
 [![Packages](https://img.shields.io/badge/packages-86-blue)]()
 
 **语言:** [English](README.md) | 简体中文
@@ -14,16 +14,15 @@
 
 ## 最新动态
 
-**v0.21.0** —— 流式结构化输出，对齐 Python 的 `with_structured_output`：
+**v0.22.0** —— SDK 追齐（core 1.9.8、checkpoint-postgres 3.3.1、deepagents 0.7.58、langgraph-redis 0.7.0）+ Redis Store：
 
-- **流式结构化输出全面落地**：两种 method——`function_calling` 工具强制与 `json_schema` 原生——都走累积 partial 解析的流式路径：chunk 到达即渐进产出，stop reason 与 refusal 只在流末校验。覆盖 anthropic、openai、gemini、ollama，以 `language.StructuredStreamer` 为分发点，未实现的模型透明回落到普通 `Stream`。
-- **refusal 语义端到端**：`OpenAIRefusalError`（`ModelRefusalError` 子类）在 invoke、stream、include_raw 三个面、OpenAI 两套 API 上，对 refusal 与 `content_filter` 结束都会抛出。
-- **partners/anthropic**：`json_schema` method 走 `output_config`；在拒绝 forced tool_choice 的模型上三个面都正确不发强制；thinking 启用时的结构化输出与 Python 逐字一致（不发 tool_choice、警告逐字、无工具调用抛 admonition）。
-- **langchain/agents**：结构化输出解析进入 `wrap_model_call` 链（镜像 Python 的 `_handle_model_output`），中间件可捕获并重试 ToolStrategy 解析失败——Python 的结构化输出重试测试全部 port。
-- **include_raw 流式**折叠为恰一个最终 envelope，错误进 `ParsingError`；已对照 Python 实际流行为审计（登记为分歧）。
-- 覆盖率门禁扩到 26 包（全部 ≥95%，合并 96.0%），七条经审计的分歧登记进 DIVERGENCES.md。
+- **langgraph/store/redis**：纯 Redis 模型的 `store.Store`——每 item 一个 HASH、serde 类型保真值、SCAN + 进程内过滤 + brute-force 余弦语义搜索；吸收上游 0.7.0 语义（先过滤后 limit、全量读匹配、大小写敏感、TTL/读刷新），无需 RedisJSON 或 FT.\*。
+- **prune 全面 delta 感知**：依赖闭包算法从 postgres 扩到 memory/sqlite/redis，全部 saver 获得 `WithKeepLast(n)`（keep_last 优先于 strategy、0 清空、空列表报错）；sqlite/redis 补持久化 `counters_since_delta_snapshot`（resume 不再重置 delta 快照节奏）。
+- **core/messages**：消息 dict 保声明字段（上游 #42696）——dump 出的 AIMessage 连 usage 计数一起 round-trip 回来，畸形值抛 typed `*FieldValidationError`。
+- **deepagents**（→0.7.58）：CRLF 保真编辑、grep `ignore_case`（`OptionedGrep` 能力接口）、本地搜索尊重 `.gitignore`/`.git/info/exclude`/用户级 ignore、NUL 路径拒绝、工具描述去 offload 承诺并对齐上游。
+- 有据判 N/A：`BaseTool.args` 空 properties 默认（Go 访问本就 nil 安全）、httpx2 重试分类（Go `DefaultRetryOn` 为已记录分歧）、model-profile 刷新（不带的 provider）。十二条经审计分歧登记 DIVERGENCES.md。
 
-完整历史见 [CHANGELOG](CHANGELOG.md)。早期里程碑：v0.20.0 Python SDK 追齐（Opus 5.6 / Sonnet 5.6、transcript 搜索文本）、v0.19.0 主流模式（限速、全局缓存、缓存嵌入、自查询翻译器）、v0.18.0 泛型 `StateGraph` 门面、v0.15.0 deepagents MVP 移植。
+完整历史见 [CHANGELOG](CHANGELOG.md)。早期里程碑：v0.21.0 流式结构化输出、v0.20.0 Python SDK 追齐（Opus 5.6 / Sonnet 5.6、transcript 搜索文本）、v0.19.0 主流模式（限速、全局缓存、缓存嵌入、自查询翻译器）、v0.18.0 泛型 `StateGraph` 门面。
 
 ---
 
