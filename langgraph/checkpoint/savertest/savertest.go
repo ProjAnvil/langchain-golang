@@ -33,6 +33,9 @@ func Run(t *testing.T, newSaver func(t *testing.T) checkpoint.Saver) {
 	t.Run("delete_for_runs", func(t *testing.T) { testDeleteForRuns(t, newSaver) })
 	t.Run("copy_thread", func(t *testing.T) { testCopyThread(t, newSaver) })
 	t.Run("prune", func(t *testing.T) { testPrune(t, newSaver) })
+	t.Run("prune_delta_channel_thread", func(t *testing.T) { testPruneDeltaChannelThread(t, newSaver) })
+	t.Run("prune_keep_last", func(t *testing.T) { testPruneKeepLast(t, newSaver) })
+	t.Run("prune_cyclic_ancestry_safe", func(t *testing.T) { testPruneCyclicAncestrySafe(t, newSaver) })
 	t.Run("concurrent_put", func(t *testing.T) { testConcurrentPut(t, newSaver) })
 	t.Run("serde_round_trip", func(t *testing.T) { testSerdeRoundTrip(t, newSaver) })
 }

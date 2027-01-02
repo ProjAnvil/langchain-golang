@@ -33,28 +33,28 @@ const deltaSnapshotMarker = "__delta_snapshot__"
 //   - the metadata 'delta_writes_versioned' thread mark is omitted: it is
 //     written only by LangGraph.js DeltaChannel graphs (base.py:179-183).
 const (
+	// pruneHeadsSQL is the keep window: the keep_last newest checkpoints per
+	// namespace (keep_last=1 reduces to the single head the original
+	// DISTINCT ON query picked), each with the root-graph checkpoint its
+	// subgraph call started from and whether that one is saved.
 	pruneHeadsSQL = `
 SELECT
     h.checkpoint_ns,
     h.checkpoint_id AS head,
-    c.metadata -> 'parents' ->> '' AS root,
+    h.metadata -> 'parents' ->> '' AS root,
     EXISTS (
         SELECT 1 FROM checkpoints r
         WHERE r.thread_id = $1 AND r.checkpoint_ns = ''
-        AND r.checkpoint_id = c.metadata -> 'parents' ->> ''
+        AND r.checkpoint_id = h.metadata -> 'parents' ->> ''
     ) AS root_saved
 FROM (
-    SELECT DISTINCT ON (checkpoint_ns) checkpoint_ns, checkpoint_id
+    SELECT checkpoint_ns, checkpoint_id, metadata,
+           ROW_NUMBER() OVER (PARTITION BY checkpoint_ns ORDER BY checkpoint_id DESC) AS rn
     FROM checkpoints
     WHERE thread_id = $2
-    ORDER BY checkpoint_ns DESC, checkpoint_id DESC
 ) AS h
-CROSS JOIN LATERAL (
-    SELECT metadata FROM checkpoints
-    WHERE thread_id = $3
-    AND checkpoint_ns = h.checkpoint_ns
-    AND checkpoint_id = h.checkpoint_id
-) AS c`
+WHERE h.rn <= $3
+ORDER BY h.checkpoint_ns, h.checkpoint_id DESC`
 
 	// The DeltaChannels of each namespace: update counters in checkpoint
 	// metadata, or a snapshot blob behind a channel version (Python
@@ -137,6 +137,13 @@ AND NOT COALESCE(metadata -> 'counters_since_delta_snapshot', '{}') ?& $5::text[
 	pruneUnkeptSQL = `
 SELECT checkpoint_id FROM checkpoints
 WHERE thread_id = $1 AND checkpoint_ns = $2 AND checkpoint_id <> ALL($3::text[])`
+
+	// The ORIGINAL parent chain of the namespace, read before any DELETE so
+	// a kept checkpoint whose parent (or a whole evicted run of ancestors)
+	// is deleted relinks onto the nearest kept ancestor.
+	pruneAllParentsSQL = `
+SELECT checkpoint_id, parent_checkpoint_id FROM checkpoints
+WHERE thread_id = $1 AND checkpoint_ns = $2`
 
 	// A run saves a superstep's writes in the background, where they can
 	// commit before their checkpoint does, so they go by the checkpoints
@@ -313,11 +320,14 @@ func garbageBlobs(freed, referenced []blobRef) map[string][]int64 {
 // pruneKeepLatestTx ports Python _keep_latest (base.py:397-446) for one
 // thread inside its REPEATABLE READ transaction: everything reads one
 // snapshot, so what a run saves meanwhile is neither seen nor deleted,
-// whatever its checkpoint ID.
-func (s *Saver) pruneKeepLatestTx(ctx context.Context, tx pgx.Tx, threadID string) error {
-	// Per namespace: the latest checkpoint and the root-graph checkpoint its
-	// subgraph call started from, with whether that one is saved.
-	rows, err := tx.Query(ctx, pruneHeadsSQL, threadID, threadID, threadID)
+// whatever its checkpoint ID. keepLast is the per-namespace retention window
+// (keep_last; 1 reduces to the single-head shape this port shipped before
+// the keep_last wave).
+func (s *Saver) pruneKeepLatestTx(ctx context.Context, tx pgx.Tx, threadID string, keepLast int) error {
+	// Per namespace: the keep window (newest first) and, per window
+	// checkpoint, the root-graph checkpoint its subgraph call started from,
+	// with whether that one is saved.
+	rows, err := tx.Query(ctx, pruneHeadsSQL, threadID, threadID, keepLast)
 	if err != nil {
 		return fmt.Errorf("postgres saver: prune heads: %w", err)
 	}
@@ -327,6 +337,10 @@ func (s *Saver) pruneKeepLatestTx(ctx context.Context, tx pgx.Tx, threadID strin
 		root      *string
 		rootSaved bool
 	}
+	var headGroups []struct {
+		ns    string
+		heads []headRow
+	}
 	var heads []headRow
 	for rows.Next() {
 		var h headRow
@@ -334,6 +348,13 @@ func (s *Saver) pruneKeepLatestTx(ctx context.Context, tx pgx.Tx, threadID strin
 			rows.Close()
 			return fmt.Errorf("postgres saver: prune heads: %w", err)
 		}
+		if len(headGroups) == 0 || headGroups[len(headGroups)-1].ns != h.ns {
+			headGroups = append(headGroups, struct {
+				ns    string
+				heads []headRow
+			}{ns: h.ns})
+		}
+		headGroups[len(headGroups)-1].heads = append(headGroups[len(headGroups)-1].heads, h)
 		heads = append(heads, h)
 	}
 	if err := rows.Err(); err != nil {
@@ -363,9 +384,13 @@ func (s *Saver) pruneKeepLatestTx(ctx context.Context, tx pgx.Tx, threadID strin
 	}
 	rows.Close()
 
-	kept := make(map[string][]string, len(heads))
-	for _, h := range heads {
-		kept[h.ns] = []string{h.head}
+	kept := make(map[string][]string, len(headGroups))
+	for _, g := range headGroups {
+		ids := make([]string, 0, len(g.heads))
+		for _, h := range g.heads {
+			ids = append(ids, h.head)
+		}
+		kept[g.ns] = ids
 	}
 	// A subgraph call's namespace has its task ID after a ":", unlike a
 	// checkpointer=True subgraph's, whose state outlives each call. A call
@@ -374,7 +399,7 @@ func (s *Saver) pruneKeepLatestTx(ctx context.Context, tx pgx.Tx, threadID strin
 	var calls []string
 	for _, h := range heads {
 		if h.rootSaved && h.root != nil && strings.Contains(h.ns, ":") &&
-			!slices.Contains(kept[""], *h.root) {
+			!slices.Contains(kept[""], *h.root) && !slices.Contains(calls, h.ns) {
 			calls = append(calls, h.ns)
 		}
 	}
@@ -385,20 +410,32 @@ func (s *Saver) pruneKeepLatestTx(ctx context.Context, tx pgx.Tx, threadID strin
 			}
 		}
 	}
-	for _, h := range heads {
-		if slices.Contains(calls, h.ns) {
+	for _, g := range headGroups {
+		if slices.Contains(calls, g.ns) {
 			continue
 		}
-		ids := kept[h.ns]
-		if channels, ok := deltaChannels[h.ns]; ok {
-			read, err := deltaCheckpointsToKeep(ctx, tx, threadID, h.ns, h.head, channels)
-			if err != nil {
-				return err
+		ns := g.ns
+		ids := kept[ns]
+		if channels, ok := deltaChannels[ns]; ok {
+			// The history of every checkpoint in the keep window.
+			for _, head := range ids {
+				read, err := deltaCheckpointsToKeep(ctx, tx, threadID, ns, head, channels)
+				if err != nil {
+					return err
+				}
+				ids = append(ids, read...)
 			}
-			ids = dedupStrings(append(ids, read...))
+			ids = dedupStrings(ids)
+			kept[ns] = ids
 			// Stamp zero counters for every delta channel onto the oldest
 			// checkpoint kept, so the next prune still knows the names after
 			// the naming checkpoints are deleted.
+			oldest := ids[0]
+			for _, id := range ids[1:] {
+				if id < oldest {
+					oldest = id
+				}
+			}
 			zeros := make(map[string][2]int, len(channels))
 			for _, ch := range channels {
 				zeros[ch] = [2]int{0, 0}
@@ -408,48 +445,82 @@ func (s *Saver) pruneKeepLatestTx(ctx context.Context, tx pgx.Tx, threadID strin
 				return fmt.Errorf("postgres saver: prune counters: %w", err)
 			}
 			if _, err := tx.Exec(ctx, pruneCountersSQL,
-				string(zerosJSON), threadID, h.ns, ids[len(ids)-1], channels); err != nil {
+				string(zerosJSON), threadID, ns, oldest, channels); err != nil {
 				return fmt.Errorf("postgres saver: prune counters: %w", err)
 			}
 		}
-		unkept, err := scanStrings(ctx, tx, pruneUnkeptSQL, threadID, h.ns, ids)
+		// Each kept checkpoint's parent becomes the nearest kept ancestor of
+		// its original parent chain (the next one kept when the chain is
+		// contiguous); the last kept one becomes the root. Original links are
+		// read BEFORE any DELETE so relinks compress through evicted
+		// checkpoints.
+		prows, err := tx.Query(ctx, pruneAllParentsSQL, threadID, ns)
+		if err != nil {
+			return fmt.Errorf("postgres saver: prune parents: %w", err)
+		}
+		parentByID := map[string]*string{}
+		for prows.Next() {
+			var id string
+			var parent *string
+			if err := prows.Scan(&id, &parent); err != nil {
+				prows.Close()
+				return fmt.Errorf("postgres saver: prune parents: %w", err)
+			}
+			parentByID[id] = parent
+		}
+		if err := prows.Err(); err != nil {
+			prows.Close()
+			return fmt.Errorf("postgres saver: prune parents: %w", err)
+		}
+		prows.Close()
+		unkept, err := scanStrings(ctx, tx, pruneUnkeptSQL, threadID, ns, ids)
 		if err != nil {
 			return err
 		}
 		if len(unkept) > 0 {
-			if _, err := tx.Exec(ctx, pruneWritesSQL, threadID, h.ns, unkept); err != nil {
+			if _, err := tx.Exec(ctx, pruneWritesSQL, threadID, ns, unkept); err != nil {
 				return fmt.Errorf("postgres saver: prune writes: %w", err)
 			}
 		}
-		freed, err := scanBlobRefs(ctx, tx, pruneCheckpointsSQL, threadID, h.ns, ids)
+		freed, err := scanBlobRefs(ctx, tx, pruneCheckpointsSQL, threadID, ns, ids)
 		if err != nil {
 			return err
 		}
-		// Each kept checkpoint's parent becomes the next one kept; the last
-		// kept one becomes the root.
 		parents := make(map[string]any, len(ids))
-		for i, id := range ids {
-			if i+1 < len(ids) {
-				parents[id] = ids[i+1]
-			} else {
-				parents[id] = nil
+		processed := map[string]bool{}
+		for _, id := range ids {
+			var relink *string
+			processed[id] = true // self-excluded: a cyclic edge must not relink id onto itself
+			seen := map[string]bool{}
+			for p := parentByID[id]; p != nil && *p != "" && !seen[*p]; p = parentByID[*p] {
+				seen[*p] = true // a cyclic chain terminates the walk
+				// The first KEPT ancestor not yet relinked itself: skipping
+				// already-processed ones is what keeps the last kept
+				// checkpoint root-linked even when a cyclic edge points back
+				// at a kept newer one (the positional "the last kept one
+				// becomes the root" of PRUNE_PARENTS_SQL).
+				if slices.Contains(ids, *p) && !processed[*p] {
+					relink = p
+					break
+				}
 			}
+			parents[id] = relink
 		}
 		parentsJSON, err := json.Marshal(parents)
 		if err != nil {
 			return fmt.Errorf("postgres saver: prune parents: %w", err)
 		}
-		if _, err := tx.Exec(ctx, pruneParentsSQL, string(parentsJSON), threadID, h.ns); err != nil {
+		if _, err := tx.Exec(ctx, pruneParentsSQL, string(parentsJSON), threadID, ns); err != nil {
 			return fmt.Errorf("postgres saver: prune parents: %w", err)
 		}
 		if len(freed) > 0 {
-			referenced, err := scanBlobRefs(ctx, tx, pruneReferencedBlobsSQL, threadID, h.ns)
+			referenced, err := scanBlobRefs(ctx, tx, pruneReferencedBlobsSQL, threadID, ns)
 			if err != nil {
 				return err
 			}
 			garbage := garbageBlobs(freed, referenced)
 			for _, channel := range slices.Sorted(maps.Keys(garbage)) {
-				if _, err := tx.Exec(ctx, pruneBlobsSQL, threadID, h.ns, channel, garbage[channel]); err != nil {
+				if _, err := tx.Exec(ctx, pruneBlobsSQL, threadID, ns, channel, garbage[channel]); err != nil {
 					return fmt.Errorf("postgres saver: prune blobs: %w", err)
 				}
 			}

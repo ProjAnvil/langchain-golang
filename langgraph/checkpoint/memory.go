@@ -335,44 +335,201 @@ func (s *MemorySaver) CopyThread(ctx context.Context, srcThreadID, dstThreadID s
 	return nil
 }
 
-// Prune implements Saver: PruneKeepLatest keeps the highest-ID (latest)
-// checkpoint per namespace; PruneDeleteAll removes the thread. Unknown
-// threads are skipped; an unknown strategy is an error. The Saver-interface
-// DeltaChannel warning (base/__init__.py:387-413) applies: naive keep_latest
-// can sever delta-channel ancestor history — documented only, mirroring
-// Python.
-func (s *MemorySaver) Prune(ctx context.Context, threadIDs []string, strategy PruneStrategy) error {
+// Prune implements Saver: keep_latest retains, per namespace, the keep_last
+// highest-ID (latest) checkpoints plus — for DeltaChannel threads — the
+// ancestors the kept ones read their delta history from (PruneAncestorsToKeep,
+// the reference algorithm of postgres/prune.go and upstream 0.7.0 #224/#254);
+// each kept checkpoint's parent is relinked onto the next one kept and the
+// oldest one kept is stamped with zero delta-channel counters for the next
+// prune. keep_last=0 removes the thread's checkpoints and writes (writes ride
+// inside the stored records; transcripts are DeleteThread's scope, unchanged).
+// Unknown threads are skipped; an empty thread list, an unknown strategy, and
+// a negative keep_last are errors; a cyclic parent chain fails the thread's
+// prune before any of its checkpoints are deleted (#252).
+func (s *MemorySaver) Prune(ctx context.Context, threadIDs []string, strategy PruneStrategy, opts ...PruneOption) error {
+	keepLast, err := ResolvePruneKeepLast(strategy, opts)
+	if err != nil {
+		return fmt.Errorf("checkpoint: prune: %w", err)
+	}
+	if len(threadIDs) == 0 {
+		return fmt.Errorf("checkpoint: prune: thread_ids must be a non-empty sequence")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	switch strategy {
-	case PruneKeepLatest, PruneDeleteAll:
-	default:
-		return fmt.Errorf("checkpoint: unknown prune strategy %q", strategy)
-	}
 	for _, threadID := range threadIDs {
 		nss := s.threads[threadID]
 		if len(nss) == 0 {
 			continue
 		}
-		if strategy == PruneDeleteAll {
+		if keepLast == 0 {
 			delete(s.threads, threadID)
 			continue
 		}
-		for _, byID := range nss {
-			latest := ""
-			for id := range byID {
-				if id > latest {
-					latest = id
-				}
-			}
-			for id := range byID {
-				if id != latest {
-					delete(byID, id)
-				}
-			}
+		if err := s.pruneKeepLatestLocked(threadID, nss, keepLast); err != nil {
+			return err
+		}
+		if len(s.threads[threadID]) == 0 {
+			delete(s.threads, threadID)
 		}
 	}
 	return nil
+}
+
+// memoryPrunePlan is one namespace's computed prune outcome; planning all
+// namespaces before mutating any of them makes a cyclic-ancestry failure (an
+// error raised by the walk in any namespace) leave the whole thread intact.
+type memoryPrunePlan struct {
+	byID          map[string]stored
+	ids           []string // newest first
+	kept          []string // window + protected ancestors
+	deltaChannels []string // "" when the namespace has no DeltaChannels
+}
+
+// pruneKeepLatestLocked plans and applies keep_latest for one thread
+// (keepLast >= 1). Caller holds s.mu.
+func (s *MemorySaver) pruneKeepLatestLocked(threadID string, nss map[string]map[string]stored, keepLast int) error {
+	// Plan every namespace first: the delta walk can fail (cycle) and must
+	// not leave a half-pruned thread behind.
+	plans := make([]memoryPrunePlan, 0, len(nss))
+	for ns, byID := range nss {
+		ids := make([]string, 0, len(byID))
+		for id := range byID {
+			ids = append(ids, id)
+		}
+		slices.Sort(ids)
+		slices.Reverse(ids) // newest first; NewID makes ID order chronological
+		if len(ids) <= keepLast {
+			continue // the retention window covers the namespace
+		}
+		plan := memoryPrunePlan{byID: byID, ids: ids, kept: slices.Clone(ids[:keepLast])}
+		// The namespace's DeltaChannels: counters keys plus snapshot-envelope
+		// channels across all its checkpoints — the inline-model reading of
+		// PRUNE_DELTA_CHANNELS_SQL (postgres/prune.go:62-88; Python
+		// libs/checkpoint-postgres base.py:184-212).
+		for _, id := range ids {
+			st := byID[id]
+			for ch := range st.md.CountersSinceDeltaSnapshot {
+				plan.deltaChannels = append(plan.deltaChannels, ch)
+			}
+			for ch, v := range st.cp.ChannelValues {
+				if IsDeltaSnapshotEnvelope(v) {
+					plan.deltaChannels = append(plan.deltaChannels, ch)
+				}
+			}
+		}
+		slices.Sort(plan.deltaChannels)
+		plan.deltaChannels = slices.Compact(plan.deltaChannels)
+		if len(plan.deltaChannels) > 0 {
+			nodes := make(map[string]PruneNode, len(ids))
+			for _, id := range ids {
+				st := byID[id]
+				node := PruneNode{
+					NamesAll: st.md.Source == "loop" || len(st.md.CountersSinceDeltaSnapshot) > 0,
+					Inline:   slices.Sorted(maps.Keys(st.cp.ChannelValues)),
+					Counters: slices.Sorted(maps.Keys(st.md.CountersSinceDeltaSnapshot)),
+				}
+				if st.parent != nil {
+					node.Parent = st.parent.CheckpointID
+				}
+				for _, w := range st.writes {
+					node.Written = append(node.Written, w.Channel)
+				}
+				slices.Sort(node.Written)
+				nodes[id] = node
+			}
+			for _, head := range plan.kept { // every retained checkpoint's history
+				read, err := PruneAncestorsToKeep(head, plan.deltaChannels, nodes)
+				if err != nil {
+					return fmt.Errorf("checkpoint: prune thread %q (ns %q): %w", threadID, ns, err)
+				}
+				plan.kept = append(plan.kept, read...)
+			}
+			plan.kept = dedupKeepFirst(plan.kept)
+		}
+		plans = append(plans, plan)
+	}
+
+	for _, plan := range plans {
+		keptSet := make(map[string]bool, len(plan.kept))
+		for _, id := range plan.kept {
+			keptSet[id] = true
+		}
+		// Relink each kept checkpoint's parent onto the next one kept — the
+		// nearest kept ancestor of its ORIGINAL parent chain, the root for
+		// the last kept one (PRUNE_PARENTS_SQL, postgres/prune.go:162-165).
+		// Original links are captured before eviction so chains through
+		// deleted checkpoints compress.
+		origParent := make(map[string]*Config, len(plan.ids))
+		for _, id := range plan.ids {
+			origParent[id] = plan.byID[id].parent
+		}
+		processed := map[string]bool{}
+		for _, id := range plan.kept {
+			st := plan.byID[id]
+			var relinked *Config
+			processed[id] = true // self-excluded: a cyclic edge must not relink id onto itself
+			seen := map[string]bool{}
+			for p := origParent[id]; p != nil && p.CheckpointID != "" && !seen[p.CheckpointID]; p = origParent[p.CheckpointID] {
+				seen[p.CheckpointID] = true // a cyclic chain terminates the walk
+				// The first KEPT ancestor not yet relinked itself: skipping
+				// already-processed ones is what makes the last kept
+				// checkpoint root-linked even when a cyclic edge points back
+				// at a kept newer one (upstream's positional "the last kept
+				// one becomes the root", PRUNE_PARENTS_SQL,
+				// postgres/prune.go:162-165).
+				if keptSet[p.CheckpointID] && !processed[p.CheckpointID] {
+					c := *p
+					relinked = &c
+					break
+				}
+			}
+			st.parent = relinked
+			plan.byID[id] = st
+		}
+		for _, id := range plan.ids[keepLast:] {
+			if !keptSet[id] {
+				delete(plan.byID, id) // the checkpoint's writes ride inside it
+			}
+		}
+		// Stamp zero counters for every delta channel onto the oldest
+		// checkpoint kept, so the next prune still knows the names after the
+		// naming checkpoints are deleted (pruneCountersSQL,
+		// postgres/prune.go:128-135; a zero counter reads the same as a
+		// missing one).
+		if len(plan.deltaChannels) > 0 {
+			oldest := plan.kept[0]
+			for _, id := range plan.kept[1:] {
+				if id < oldest {
+					oldest = id
+				}
+			}
+			st := plan.byID[oldest]
+			counters := make(map[string][2]int, len(st.md.CountersSinceDeltaSnapshot)+len(plan.deltaChannels))
+			maps.Copy(counters, st.md.CountersSinceDeltaSnapshot)
+			for _, ch := range plan.deltaChannels {
+				if _, ok := counters[ch]; !ok {
+					counters[ch] = [2]int{0, 0}
+				}
+			}
+			st.md.CountersSinceDeltaSnapshot = counters
+			plan.byID[oldest] = st
+		}
+	}
+	return nil
+}
+
+// dedupKeepFirst keeps the first occurrence of each ID, mirroring Python's
+// list(dict.fromkeys(ids + read)).
+func dedupKeepFirst(ids []string) []string {
+	seen := make(map[string]bool, len(ids))
+	out := ids[:0]
+	for _, id := range ids {
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // lookup resolves cfg to a stored checkpoint: cfg.CheckpointID selects an
@@ -435,6 +592,10 @@ func copyCheckpoint(cp Checkpoint) Checkpoint {
 func copyMetadata(md Metadata) Metadata {
 	out := md
 	out.Parents = maps.Clone(md.Parents)
+	// Clone the counters too: prune stamps zero entries onto the oldest kept
+	// checkpoint's counters map, and the stored record must not alias a map a
+	// caller Put or a returned Tuple could still hold.
+	out.CountersSinceDeltaSnapshot = maps.Clone(md.CountersSinceDeltaSnapshot)
 	return out
 }
 

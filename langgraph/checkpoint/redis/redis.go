@@ -144,6 +144,16 @@ func (s *Saver) List(ctx context.Context, cfg checkpoint.Config, opts checkpoint
 	}
 	out := make([]checkpoint.Tuple, 0, len(ids))
 	for _, id := range ids {
+		// The Before comparison is plain lexicographic ID order. Upstream
+		// compares checkpoint_id_timestamp(checkpoint_id) — the time a
+		// Python ID encodes — as a numeric checkpoint_ts range query and
+		// DROPS IDs that encode no time (a uuid4, say) from a before-filtered
+		// listing (langgraph_redis util.py:29-54 checkpoint_id_timestamp,
+		// list at __init__.py:277-284; #206/#212). checkpoint.NewID is built
+		// so lexicographic order IS chronological order (id.go), which makes
+		// the lexicographic comparison exactly equivalent for every
+		// Go-minted ID; a foreign (non-NewID) ID degrades to string order
+		// instead of being dropped — a deliberate divergence, unchanged here.
 		if opts.Before != nil && opts.Before.CheckpointID != "" && id >= opts.Before.CheckpointID {
 			continue
 		}
@@ -390,57 +400,332 @@ func (s *Saver) CopyThread(ctx context.Context, srcThreadID, dstThreadID string)
 	return nil
 }
 
-// Prune implements checkpoint.Saver. keep_latest keeps, per namespace zset,
-// the lexicographically greatest checkpoint ID (IDs order chronologically);
-// delete removes the thread via DeleteThread. The DeltaChannel warning on
-// the Saver interface (base/__init__.py:387-413) applies: naive keep_latest
-// can sever delta-channel ancestor history — documented only, mirroring
-// Python.
-func (s *Saver) Prune(ctx context.Context, threadIDs []string, strategy checkpoint.PruneStrategy) error {
-	switch strategy {
-	case checkpoint.PruneKeepLatest, checkpoint.PruneDeleteAll:
-	default:
-		return fmt.Errorf("redis: unknown prune strategy %q", strategy)
+// Prune implements checkpoint.Saver with the reference 0.7.0 algorithm
+// (postgres/prune.go, upstream #224/#254; Python base/__init__.py:406-447):
+// per namespace zset it keeps the keep_last most-recent checkpoint IDs (IDs
+// order chronologically) plus — for DeltaChannel threads — the ancestors the
+// kept ones read their delta history from (checkpoint.PruneAncestorsToKeep
+// over each checkpoint hash's inline channel values and pending-write keys),
+// relinks each kept hash's parent field onto the next one kept, and stamps
+// zero delta-channel counters into the oldest kept hash's metadata for the
+// next prune. keep_last=0 removes the whole thread via DeleteThread.
+//
+// Planning (all reads and ancestor walks) completes for every namespace of a
+// thread before any delete of that thread runs, so a cyclic parent chain —
+// an error per langgraph-redis #252 (redis/__init__.py:1790-1795) — fails
+// the prune before any of the thread's keys are deleted. Unknown threads are
+// no-ops; an unknown strategy, a negative keep_last, and an empty thread
+// list are errors.
+func (s *Saver) Prune(ctx context.Context, threadIDs []string, strategy checkpoint.PruneStrategy, opts ...checkpoint.PruneOption) error {
+	keepLast, err := checkpoint.ResolvePruneKeepLast(strategy, opts)
+	if err != nil {
+		return fmt.Errorf("redis: prune: %w", err)
+	}
+	if len(threadIDs) == 0 {
+		return fmt.Errorf("redis: prune: thread_ids must be a non-empty sequence")
 	}
 	for _, threadID := range threadIDs {
-		if strategy == checkpoint.PruneDeleteAll {
+		if keepLast == 0 {
 			if err := s.DeleteThread(ctx, threadID); err != nil {
 				return fmt.Errorf("redis: prune(delete) thread %q: %w", threadID, err)
 			}
 			continue
 		}
-		zkeys, err := s.scanKeys(ctx, zsetScanPattern(threadID))
-		if err != nil {
-			return fmt.Errorf("redis: prune thread %q: scan namespaces: %w", threadID, err)
+		if err := s.pruneKeepLatest(ctx, threadID, keepLast); err != nil {
+			return err
 		}
-		for _, zkey := range zkeys {
-			parts, ok := parsePrefixedKey(checkpointZSetPrefix, zkey)
-			if !ok || len(parts) != 2 {
-				return fmt.Errorf("redis: prune: malformed zset key %q", zkey)
-			}
-			ns := parts[1]
-			// All members carry score 0, so ZRange returns them in
-			// lexicographic member order — the latest ID sorts last.
-			members, err := s.client.ZRange(ctx, zkey, 0, -1).Result()
+	}
+	return nil
+}
+
+// redisPruneCheckpoint is one loaded checkpoint hash of a pruned thread,
+// reduced to the fields the keep walk needs.
+type redisPruneCheckpoint struct {
+	id     string
+	parent string
+	// inline names the channels storing a value in the blob (envelope or
+	// plain — presence is the seed test, per checkpoint.PruneNode.Inline).
+	inline []string
+	// envelopes names the channels whose stored value is a delta snapshot.
+	envelopes []string
+	source    string
+	counters  []string
+	md        checkpoint.Metadata
+	// metadataBlob is the raw metadata field, kept for the counters stamp.
+	metadataBlob string
+}
+
+// redisPruneBlob is the lean projection of the checkpoint hash's blob that
+// prune reads: the inline channel-value map only (same JSON shape as the
+// sqlite saver's blob — storedCheckpoint). Values stay raw; a delta snapshot
+// is detected by its {"type": "__delta_snapshot__"} discriminator
+// (checkpoint.DeltaSnapshotMarker) without decoding the value.
+type redisPruneBlob struct {
+	ChannelValues map[string]json.RawMessage `json:"channel_values"`
+}
+
+// blobDeltaSnapshotType probes a raw stored channel value for the delta
+// snapshot envelope (the same content-marker read the postgres saver does on
+// checkpoint_blobs, postgres/prune.go deltaSnapshotMarker).
+func blobDeltaSnapshotType(raw json.RawMessage) bool {
+	var probe struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return false
+	}
+	return probe.Type == checkpoint.DeltaSnapshotMarker
+}
+
+// redisNSPrunePlan is one namespace's computed prune outcome; every
+// namespace is planned before any delete runs so a cycle in a later
+// namespace leaves the thread intact.
+type redisNSPrunePlan struct {
+	ns            string
+	zkey          string
+	ids           []string // newest first
+	cps           []redisPruneCheckpoint
+	kept          []string // window + protected ancestors, deduped
+	evicted       []string // window misses, minus protected
+	writeKeys     map[string][]string
+	deltaChannels []string
+}
+
+// pruneKeepLatest plans and applies keep_latest (keepLast >= 1) for one
+// thread.
+func (s *Saver) pruneKeepLatest(ctx context.Context, threadID string, keepLast int) error {
+	zkeys, err := s.scanKeys(ctx, zsetScanPattern(threadID))
+	if err != nil {
+		return fmt.Errorf("redis: prune thread %q: scan namespaces: %w", threadID, err)
+	}
+	slices.Sort(zkeys) // deterministic plan order under SCAN
+
+	var plans []redisNSPrunePlan
+	for _, zkey := range zkeys {
+		parts, ok := parsePrefixedKey(checkpointZSetPrefix, zkey)
+		if !ok || len(parts) != 2 {
+			return fmt.Errorf("redis: prune: malformed zset key %q", zkey)
+		}
+		ns := parts[1]
+		// All members carry score 0, so ZRange returns them in lexicographic
+		// member order — chronological, ascending; newest first when
+		// reversed.
+		members, err := s.client.ZRange(ctx, zkey, 0, -1).Result()
+		if err != nil {
+			return fmt.Errorf("redis: prune thread %q ns %q: %w", threadID, ns, err)
+		}
+		if len(members) <= keepLast {
+			continue // the retention window covers the namespace
+		}
+		slices.Reverse(members)
+		plan := redisNSPrunePlan{ns: ns, zkey: zkey, ids: members, kept: slices.Clone(members[:keepLast])}
+		retained := members[:keepLast]
+
+		// Load every checkpoint of the namespace (hash fields only — no
+		// writes read, no TTL refresh, like Python's _read_prune_checkpoints,
+		// langgraph_redis __init__.py:1674-1683).
+		cps := make([]redisPruneCheckpoint, len(plan.ids))
+		pipe := s.client.Pipeline()
+		cmds := make([]*goredis.SliceCmd, len(plan.ids))
+		for i, id := range plan.ids {
+			cmds[i] = pipe.HMGet(ctx, checkpointKey(threadID, ns, id), fieldParent, fieldCheckpoint, fieldMetadata)
+		}
+		if _, err := pipe.Exec(ctx); err != nil {
+			return fmt.Errorf("redis: prune thread %q ns %q: load checkpoints: %w", threadID, ns, err)
+		}
+		for i, cmd := range cmds {
+			vals, err := cmd.Result()
 			if err != nil {
-				return fmt.Errorf("redis: prune thread %q ns %q: %w", threadID, ns, err)
+				return fmt.Errorf("redis: prune thread %q ns %q: load checkpoint %q: %w", threadID, ns, plan.ids[i], err)
 			}
-			if len(members) == 0 {
-				continue
+			cp := redisPruneCheckpoint{id: plan.ids[i]}
+			if len(vals) != 3 {
+				return fmt.Errorf("redis: prune thread %q ns %q: checkpoint %q: short reply", threadID, ns, cp.id)
 			}
-			// members[:len-1] are the prunable checkpoints (the last member —
-			// the greatest ID — is the one keep_latest retains).
-			for _, cpID := range members[:len(members)-1] {
-				writeKeys, err := s.scanKeys(ctx, writeScanPattern(threadID, ns, cpID))
+			if s, ok := vals[0].(string); ok {
+				cp.parent = s
+			}
+			blob, _ := vals[1].(string)
+			mdBlob, _ := vals[2].(string)
+			md, err := decodeMetadata([]byte(mdBlob))
+			if err != nil {
+				return fmt.Errorf("redis: prune thread %q ns %q: decode metadata of %q: %w", threadID, ns, cp.id, err)
+			}
+			cp.metadataBlob = mdBlob
+			cp.md = md
+			cp.source = md.Source
+			for ch := range md.CountersSinceDeltaSnapshot {
+				cp.counters = append(cp.counters, ch)
+			}
+			var proj redisPruneBlob
+			if err := json.Unmarshal([]byte(blob), &proj); err != nil {
+				return fmt.Errorf("redis: prune thread %q ns %q: decode blob of %q: %w", threadID, ns, cp.id, err)
+			}
+			for ch, raw := range proj.ChannelValues {
+				cp.inline = append(cp.inline, ch)
+				if blobDeltaSnapshotType(raw) {
+					cp.envelopes = append(cp.envelopes, ch)
+				}
+			}
+			cps[i] = cp
+		}
+
+		// Pending-write channels per checkpoint (the pruneWrittenSQL
+		// reading): delta reconstruction replays ancestor write keys, so a
+		// write-only ancestor is load-bearing. The write keys carry
+		// (task, idx) but not the channel, so the values are read.
+		wkeyPattern := writeScanPattern(threadID, ns, "")
+		wkeys, err := s.scanKeys(ctx, wkeyPattern)
+		if err != nil {
+			return fmt.Errorf("redis: prune thread %q ns %q: scan writes: %w", threadID, ns, err)
+		}
+		plan.writeKeys = make(map[string][]string, len(plan.ids))
+		byCheckpoint := map[string][]string{}
+		if len(wkeys) > 0 {
+			pipe = s.client.Pipeline()
+			wcmds := make([]*goredis.StringCmd, len(wkeys))
+			owners := make([]string, len(wkeys))
+			for i, wkey := range wkeys {
+				wcmds[i] = pipe.Get(ctx, wkey)
+				if wparts, ok := parsePrefixedKey(checkpointWritePrefix, wkey); ok && len(wparts) >= 3 {
+					owners[i] = wparts[2] // thread, ns, checkpoint id, ...
+				}
+			}
+			_, _ = pipe.Exec(ctx) // per-command errors checked below
+			for i, cmd := range wcmds {
+				raw, err := cmd.Result()
+				if errors.Is(err, goredis.Nil) {
+					continue // vanished between SCAN and GET (e.g. TTL)
+				}
 				if err != nil {
-					return fmt.Errorf("redis: prune thread %q ns %q: scan writes: %w", threadID, ns, err)
+					return fmt.Errorf("redis: prune thread %q ns %q: read write key: %w", threadID, ns, err)
 				}
-				pipe := s.client.Pipeline()
-				pipe.Del(ctx, append(writeKeys, checkpointKey(threadID, ns, cpID))...)
-				pipe.ZRem(ctx, zkey, cpID)
-				if _, err := pipe.Exec(ctx); err != nil {
-					return fmt.Errorf("redis: prune thread %q ns %q checkpoint %q: %w", threadID, ns, cpID, err)
+				var sw storedWrite
+				if err := json.Unmarshal([]byte(raw), &sw); err != nil {
+					return fmt.Errorf("redis: prune thread %q ns %q: decode write: %w", threadID, ns, err)
 				}
+				byCheckpoint[owners[i]] = append(byCheckpoint[owners[i]], sw.Channel)
+				plan.writeKeys[owners[i]] = append(plan.writeKeys[owners[i]], wkeys[i])
+			}
+		}
+
+		// The namespace's DeltaChannels: counters keys plus snapshot-envelope
+		// channels across all its checkpoints (PRUNE_DELTA_CHANNELS_SQL).
+		for _, cp := range cps {
+			plan.deltaChannels = append(plan.deltaChannels, cp.counters...)
+			plan.deltaChannels = append(plan.deltaChannels, cp.envelopes...)
+		}
+		slices.Sort(plan.deltaChannels)
+		plan.deltaChannels = slices.Compact(plan.deltaChannels)
+		if len(plan.deltaChannels) > 0 {
+			nodes := make(map[string]checkpoint.PruneNode, len(cps))
+			for _, cp := range cps {
+				nodes[cp.id] = checkpoint.PruneNode{
+					Parent:   cp.parent,
+					Inline:   cp.inline,
+					Written:  byCheckpoint[cp.id],
+					Counters: cp.counters,
+					NamesAll: cp.source == "loop" || len(cp.counters) > 0,
+				}
+			}
+			for _, head := range retained {
+				read, err := checkpoint.PruneAncestorsToKeep(head, plan.deltaChannels, nodes)
+				if err != nil {
+					return fmt.Errorf("redis: prune thread %q (ns %q): %w", threadID, ns, err)
+				}
+				plan.kept = append(plan.kept, read...)
+			}
+			plan.kept = dedupKeepFirst(plan.kept)
+		}
+		keptSet := make(map[string]bool, len(plan.kept))
+		for _, id := range plan.kept {
+			keptSet[id] = true
+		}
+		for _, id := range plan.ids[keepLast:] {
+			if !keptSet[id] {
+				plan.evicted = append(plan.evicted, id)
+			}
+		}
+		plan.cps = cps
+		plans = append(plans, plan)
+	}
+
+	// Apply the plans — every walk above has succeeded, so from here on the
+	// thread's prune cannot fail on ancestry.
+	for _, plan := range plans {
+		keptSet := make(map[string]bool, len(plan.kept))
+		for _, id := range plan.kept {
+			keptSet[id] = true
+		}
+		parentByID := make(map[string]string, len(plan.cps))
+		var oldestKept string
+		mdByID := make(map[string]string, len(plan.cps))
+		for i, id := range plan.ids {
+			parentByID[id] = plan.cps[i].parent
+			mdByID[id] = plan.cps[i].metadataBlob
+			if keptSet[id] && (oldestKept == "" || id < oldestKept) {
+				oldestKept = id
+			}
+		}
+		// Relink each kept checkpoint's parent onto the next one kept — the
+		// nearest kept ancestor of its ORIGINAL parent chain, the root for
+		// the last kept one (PRUNE_PARENTS_SQL, postgres/prune.go:162-165).
+		pipe := s.client.Pipeline()
+		processed := map[string]bool{}
+		for _, id := range plan.kept {
+			relinked := ""
+			processed[id] = true // self-excluded: a cyclic edge must not relink id onto itself
+			seen := map[string]bool{}
+			for p := parentByID[id]; p != "" && !seen[p]; p = parentByID[p] {
+				seen[p] = true // a cyclic chain terminates the walk
+				// The first KEPT ancestor not yet relinked itself: skipping
+				// already-processed ones is what makes the last kept
+				// checkpoint root-linked even when a cyclic edge points back
+				// at a kept newer one (upstream's positional "the last kept
+				// one becomes the root", PRUNE_PARENTS_SQL,
+				// postgres/prune.go:162-165).
+				if keptSet[p] && !processed[p] {
+					relinked = p
+					break
+				}
+			}
+			if relinked != parentByID[id] {
+				pipe.HSet(ctx, checkpointKey(threadID, plan.ns, id), fieldParent, relinked)
+			}
+		}
+		// Delete the evicted checkpoints with their write keys and zset
+		// membership.
+		for _, id := range plan.evicted {
+			pipe.Del(ctx, append(slices.Clone(plan.writeKeys[id]), checkpointKey(threadID, plan.ns, id))...)
+			pipe.ZRem(ctx, plan.zkey, id)
+		}
+		if _, err := pipe.Exec(ctx); err != nil {
+			return fmt.Errorf("redis: prune thread %q ns %q: apply: %w", threadID, plan.ns, err)
+		}
+		// Stamp zero counters for every delta channel into the oldest kept
+		// hash's metadata, so the next prune still knows the names after the
+		// naming hashes are deleted (pruneCountersSQL,
+		// postgres/prune.go:128-135; a zero counter reads the same as a
+		// missing one).
+		if len(plan.deltaChannels) > 0 && oldestKept != "" {
+			md, err := decodeMetadata([]byte(mdByID[oldestKept]))
+			if err != nil {
+				return fmt.Errorf("redis: prune thread %q ns %q: decode metadata of %q: %w", threadID, plan.ns, oldestKept, err)
+			}
+			counters := make(map[string][2]int, len(md.CountersSinceDeltaSnapshot)+len(plan.deltaChannels))
+			maps.Copy(counters, md.CountersSinceDeltaSnapshot)
+			for _, ch := range plan.deltaChannels {
+				if _, ok := counters[ch]; !ok {
+					counters[ch] = [2]int{0, 0}
+				}
+			}
+			md.CountersSinceDeltaSnapshot = counters
+			mdBlob, err := encodeMetadata(md)
+			if err != nil {
+				return fmt.Errorf("redis: prune thread %q ns %q: encode counters stamp: %w", threadID, plan.ns, err)
+			}
+			if err := s.client.HSet(ctx, checkpointKey(threadID, plan.ns, oldestKept), fieldMetadata, mdBlob).Err(); err != nil {
+				return fmt.Errorf("redis: prune thread %q ns %q: stamp counters on %q: %w", threadID, plan.ns, oldestKept, err)
 			}
 		}
 	}
@@ -613,6 +898,20 @@ func allReserved(writes []checkpoint.Write) bool {
 		return false
 	}
 	return true
+}
+
+// dedupKeepFirst keeps the first occurrence of each ID, mirroring Python's
+// list(dict.fromkeys(ids + read)).
+func dedupKeepFirst(ids []string) []string {
+	seen := make(map[string]bool, len(ids))
+	out := ids[:0]
+	for _, id := range ids {
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // GetTranscript implements the Saver transcript API by refusing: Python has

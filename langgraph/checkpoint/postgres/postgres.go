@@ -585,33 +585,42 @@ func (s *Saver) CopyThread(ctx context.Context, srcThreadID, dstThreadID string)
 // base.py:397-446 _keep_latest — the previous naive
 // "DELETE ... NOT IN (SELECT ns, MAX(id) GROUP BY ns)" implementation
 // predated it and its "Python ships no reference prune" premise no longer
-// holds). Per namespace it keeps the latest checkpoint plus — for threads
-// using a DeltaChannel — the ancestors the latest one reads its delta
-// history from: each channel's pending writes and version-addressed stored
-// values back to the nearest snapshot blob (or inline value). A kept
-// checkpoint's parent becomes the next one kept. After an UpdateState that
-// stamped no counters (the Go update path never stamps them), every
-// checkpoint back to the last one that names all delta channels stays until
-// the next run. Blob rows a deleted checkpoint referenced and no kept one
-// does are deleted too; the oldest checkpoint kept gets zero counters for
-// every delta channel, so the next prune still knows the names. Only the
-// latest checkpoint is promised to read right: with several DeltaChannels,
-// an older one kept can miss part of a value (upstream's documented
-// limitation). Each thread is pruned in its own REPEATABLE READ transaction,
-// so what a run saves meanwhile is neither seen nor deleted; a thread that
-// fails because another transaction changed it leaves the threads before it
-// pruned, and retrying is safe. Deviations from the Python statements (Go
-// wire-format facts) are documented on the prune.go SQL constants.
+// holds). Per namespace it keeps the keep_last most-recent checkpoints
+// (checkpoint.WithKeepLast override; the default 1 is the single-head shape
+// this port shipped with) plus — for threads using a DeltaChannel — the
+// ancestors each kept one reads its delta history from: each channel's
+// pending writes and version-addressed stored values back to the nearest
+// snapshot blob (or inline value). A kept checkpoint's parent is relinked
+// onto the nearest kept ancestor of its original chain. After an
+// UpdateState that stamped no counters (the Go update path never stamps
+// them), every checkpoint back to the last one that names all delta
+// channels stays until the next run. Blob rows a deleted checkpoint
+// referenced and no kept one does are deleted too; the oldest checkpoint
+// kept gets zero counters for every delta channel, so the next prune still
+// knows the names. Only the newest checkpoint kept is promised to read
+// right: with several DeltaChannels, an older one kept can miss part of a
+// value (upstream's documented limitation). Each thread is pruned in its
+// own REPEATABLE READ transaction, so what a run saves meanwhile is neither
+// seen nor deleted; a thread that fails because another transaction
+// changed it leaves the threads before it pruned, and retrying is safe.
+// Deviations from the Python statements (Go wire-format facts) are
+// documented on the prune.go SQL constants.
 //
-// delete removes the whole thread (checkpoints, writes and blob rows) in one
-// transaction.
-func (s *Saver) Prune(ctx context.Context, threadIDs []string, strategy checkpoint.PruneStrategy) (retErr error) {
-	switch strategy {
-	case checkpoint.PruneKeepLatest, checkpoint.PruneDeleteAll:
-	default:
-		return fmt.Errorf("postgres saver: unknown prune strategy %q", strategy)
+// keep_last=0 (PruneDeleteAll's default, or WithKeepLast(0)) removes the
+// whole threads (checkpoints, writes and blob rows) in one transaction;
+// an explicit keep_last overrides the strategy per upstream
+// (_resolve_prune_keep_last, langgraph-redis redis/base.py:1222-1246). An
+// empty thread_ids list, an unknown strategy, and a negative keep_last are
+// errors (#252); unknown threads are no-ops.
+func (s *Saver) Prune(ctx context.Context, threadIDs []string, strategy checkpoint.PruneStrategy, opts ...checkpoint.PruneOption) (retErr error) {
+	keepLast, err := checkpoint.ResolvePruneKeepLast(strategy, opts)
+	if err != nil {
+		return fmt.Errorf("postgres saver: prune: %w", err)
 	}
-	if strategy == checkpoint.PruneDeleteAll {
+	if len(threadIDs) == 0 {
+		return fmt.Errorf("postgres saver: prune: thread_ids must be a non-empty sequence")
+	}
+	if keepLast == 0 {
 		tx, err := s.pool.Begin(ctx)
 		if err != nil {
 			return fmt.Errorf("postgres saver: prune: %w", err)
@@ -635,7 +644,7 @@ func (s *Saver) Prune(ctx context.Context, threadIDs []string, strategy checkpoi
 		if err != nil {
 			return fmt.Errorf("postgres saver: prune thread %q: %w", threadID, err)
 		}
-		if err := s.pruneKeepLatestTx(ctx, tx, threadID); err != nil {
+		if err := s.pruneKeepLatestTx(ctx, tx, threadID, keepLast); err != nil {
 			rollbackWithError(ctx, tx, &retErr)
 			return err
 		}

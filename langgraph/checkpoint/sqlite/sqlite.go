@@ -1,6 +1,7 @@
 package sqlite
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -411,49 +413,346 @@ func (s *Saver) CopyThread(ctx context.Context, srcThreadID, dstThreadID string)
 	return nil
 }
 
-// Prune implements checkpoint.Saver. keep_latest keeps, per namespace, the
-// row with the maximum checkpoint_id (IDs are lexicographically ordered,
-// checkpoint.NewID); delete removes the whole thread. The writes DELETE runs
-// BEFORE the checkpoints DELETE so its NOT IN subquery still sees the full
-// pre-prune table. The DeltaChannel warning on the Saver interface
-// (base/__init__.py:387-413) applies: naive keep_latest can sever
-// delta-channel ancestor history — documented only, mirroring Python.
-func (s *Saver) Prune(ctx context.Context, threadIDs []string, strategy checkpoint.PruneStrategy) (retErr error) {
-	switch strategy {
-	case checkpoint.PruneKeepLatest, checkpoint.PruneDeleteAll:
-	default:
-		return fmt.Errorf("sqlite: unknown prune strategy %q", strategy)
+// Prune implements checkpoint.Saver with the reference 0.7.0 algorithm
+// (postgres/prune.go, upstream #224/#254; Python base/__init__.py:406-447):
+// per namespace it keeps the keep_last most-recent checkpoints plus — for
+// DeltaChannel threads — the ancestors the kept ones read their delta history
+// from (checkpoint.PruneAncestorsToKeep over each row's inline channel values
+// and pending writes), relinks each kept checkpoint's parent onto the next
+// one kept, and stamps zero delta-channel counters onto the oldest one kept
+// for the next prune. keep_last=0 removes the thread's checkpoints and
+// writes. Everything runs in one transaction per call, so a failure (unknown
+// strategy, negative keep_last, empty thread list, cyclic ancestry per #252)
+// leaves every thread untouched; unknown threads are no-ops. The keep rows'
+// original parent chains are read before any DELETE so relinks compress
+// through deleted checkpoints.
+func (s *Saver) Prune(ctx context.Context, threadIDs []string, strategy checkpoint.PruneStrategy, opts ...checkpoint.PruneOption) (retErr error) {
+	keepLast, err := checkpoint.ResolvePruneKeepLast(strategy, opts)
+	if err != nil {
+		return fmt.Errorf("sqlite: prune: %w", err)
+	}
+	if len(threadIDs) == 0 {
+		return fmt.Errorf("sqlite: prune: thread_ids must be a non-empty sequence")
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("sqlite: prune: %w", err)
 	}
 	defer rollbackWithError(tx, &retErr)
-	const keepLatestPerNS = `(SELECT checkpoint_ns, MAX(checkpoint_id) FROM checkpoints WHERE thread_id = ? GROUP BY checkpoint_ns)`
 	for _, threadID := range threadIDs {
-		if strategy == checkpoint.PruneDeleteAll {
-			for _, table := range []string{"checkpoints", "writes"} {
+		if keepLast == 0 {
+			for _, table := range []string{"writes", "checkpoints"} {
 				if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE thread_id = ?`, threadID); err != nil {
 					return fmt.Errorf("sqlite: prune(delete) thread %q: %w", threadID, err)
 				}
 			}
 			continue
 		}
-		if _, err := tx.ExecContext(ctx,
-			`DELETE FROM writes WHERE thread_id = ? AND (checkpoint_ns, checkpoint_id) NOT IN `+keepLatestPerNS,
-			threadID, threadID); err != nil {
-			return fmt.Errorf("sqlite: prune writes for thread %q: %w", threadID, err)
-		}
-		if _, err := tx.ExecContext(ctx,
-			`DELETE FROM checkpoints WHERE thread_id = ? AND (checkpoint_ns, checkpoint_id) NOT IN `+keepLatestPerNS,
-			threadID, threadID); err != nil {
-			return fmt.Errorf("sqlite: prune checkpoints for thread %q: %w", threadID, err)
+		if err := s.pruneKeepLatestTx(ctx, tx, threadID, keepLast); err != nil {
+			return err
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("sqlite: prune: %w", err)
 	}
 	return nil
+}
+
+// sqlitePruneRow is one loaded checkpoints row of a pruned thread, decoded
+// down to the fields the keep walk needs.
+type sqlitePruneRow struct {
+	ns     string
+	id     string
+	parent sql.NullString
+	// inline names the channels storing a value in the blob (envelope or
+	// plain — presence is the seed test, per checkpoint.PruneNode.Inline).
+	inline []string
+	// envelopes names the channels whose stored value is a delta snapshot.
+	envelopes []string
+	source    string
+	counters  []string
+	md        checkpoint.Metadata
+}
+
+// sqlitePruneBlob is the lean projection of a stored checkpoint blob prune
+// reads: the inline channel-value map only. Values stay raw — a delta
+// snapshot is detected by its {"type": "__delta_snapshot__"} discriminator
+// (checkpoint.DeltaSnapshotMarker), not decoded.
+type sqlitePruneBlob struct {
+	ChannelValues map[string]json.RawMessage `json:"channel_values"`
+}
+
+// blobDeltaSnapshotType probes a raw stored channel value for the delta
+// snapshot envelope (the same content-marker read the postgres saver does on
+// checkpoint_blobs, postgres/prune.go deltaSnapshotMarker).
+func blobDeltaSnapshotType(raw json.RawMessage) bool {
+	var probe struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return false
+	}
+	return probe.Type == checkpoint.DeltaSnapshotMarker
+}
+
+// pruneKeepLatestTx applies keep_latest (keepLast >= 1) to one thread inside
+// the caller's transaction.
+func (s *Saver) pruneKeepLatestTx(ctx context.Context, tx *sql.Tx, threadID string, keepLast int) error {
+	rows, err := tx.QueryContext(ctx,
+		`SELECT checkpoint_ns, checkpoint_id, parent_checkpoint_id, checkpoint, metadata FROM checkpoints WHERE thread_id = ?`,
+		threadID)
+	if err != nil {
+		return fmt.Errorf("sqlite: prune thread %q: load checkpoints: %w", threadID, err)
+	}
+	var cps []sqlitePruneRow
+	for rows.Next() {
+		var r sqlitePruneRow
+		var blob []byte
+		var mdBlob []byte
+		if err := rows.Scan(&r.ns, &r.id, &r.parent, &blob, &mdBlob); err != nil {
+			return fmt.Errorf("sqlite: prune thread %q: scan checkpoint: %w", threadID, errors.Join(err, rows.Close()))
+		}
+		md, err := decodeMetadata(mdBlob)
+		if err != nil {
+			return fmt.Errorf("sqlite: prune thread %q: decode metadata of %q: %w", threadID, r.id, errors.Join(err, rows.Close()))
+		}
+		r.md = md
+		r.source = md.Source
+		for ch := range md.CountersSinceDeltaSnapshot {
+			r.counters = append(r.counters, ch)
+		}
+		var proj sqlitePruneBlob
+		if err := json.Unmarshal(blob, &proj); err != nil {
+			return fmt.Errorf("sqlite: prune thread %q: decode blob of %q: %w", threadID, r.id, errors.Join(err, rows.Close()))
+		}
+		for ch, raw := range proj.ChannelValues {
+			r.inline = append(r.inline, ch)
+			if blobDeltaSnapshotType(raw) {
+				r.envelopes = append(r.envelopes, ch)
+			}
+		}
+		cps = append(cps, r)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("sqlite: prune thread %q: load checkpoints: %w", threadID, errors.Join(err, rows.Close()))
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("sqlite: prune thread %q: load checkpoints: %w", threadID, err)
+	}
+
+	// Pending-write channels per checkpoint (the postgres pruneWrittenSQL
+	// reading, postgres/prune.go:121-123): delta reconstruction replays
+	// ancestor writes, so a write-only ancestor is load-bearing.
+	wrows, err := tx.QueryContext(ctx,
+		`SELECT DISTINCT checkpoint_ns, checkpoint_id, channel FROM writes WHERE thread_id = ?`, threadID)
+	if err != nil {
+		return fmt.Errorf("sqlite: prune thread %q: load writes: %w", threadID, err)
+	}
+	written := map[string][]string{} // ns + "\x00" + checkpoint id -> channels
+	for wrows.Next() {
+		var ns, id, channel string
+		if err := wrows.Scan(&ns, &id, &channel); err != nil {
+			return fmt.Errorf("sqlite: prune thread %q: scan write: %w", threadID, errors.Join(err, wrows.Close()))
+		}
+		key := ns + "\x00" + id
+		written[key] = append(written[key], channel)
+	}
+	if err := wrows.Err(); err != nil {
+		return fmt.Errorf("sqlite: prune thread %q: load writes: %w", threadID, errors.Join(err, wrows.Close()))
+	}
+	if err := wrows.Close(); err != nil {
+		return fmt.Errorf("sqlite: prune thread %q: load writes: %w", threadID, err)
+	}
+
+	// Group rows per namespace, newest first.
+	perNS := map[string][]sqlitePruneRow{}
+	for _, r := range cps {
+		perNS[r.ns] = append(perNS[r.ns], r)
+	}
+	type nsPlan struct {
+		ns            string
+		rows          []sqlitePruneRow
+		ids           []string // newest first
+		kept          []string
+		deltaChannels []string
+	}
+	var plans []nsPlan
+	namespaces := make([]string, 0, len(perNS))
+	for ns := range perNS {
+		namespaces = append(namespaces, ns)
+	}
+	slices.Sort(namespaces)
+	for _, ns := range namespaces {
+		rowsOfNS := perNS[ns]
+		slices.SortFunc(rowsOfNS, func(a, b sqlitePruneRow) int { return cmp.Compare(b.id, a.id) })
+		if len(rowsOfNS) <= keepLast {
+			continue // the retention window covers the namespace
+		}
+		plan := nsPlan{ns: ns, rows: rowsOfNS, ids: make([]string, len(rowsOfNS))}
+		for i, r := range rowsOfNS {
+			plan.ids[i] = r.id
+		}
+		plan.kept = slices.Clone(plan.ids[:keepLast])
+		// The namespace's DeltaChannels: counters keys plus snapshot-envelope
+		// channels across all its checkpoints (PRUNE_DELTA_CHANNELS_SQL).
+		for _, r := range rowsOfNS {
+			plan.deltaChannels = append(plan.deltaChannels, r.counters...)
+			plan.deltaChannels = append(plan.deltaChannels, r.envelopes...)
+		}
+		slices.Sort(plan.deltaChannels)
+		plan.deltaChannels = slices.Compact(plan.deltaChannels)
+		if len(plan.deltaChannels) > 0 {
+			nodes := make(map[string]checkpoint.PruneNode, len(rowsOfNS))
+			for _, r := range rowsOfNS {
+				nodes[r.id] = checkpoint.PruneNode{
+					Parent:   r.parent.String,
+					Inline:   r.inline,
+					Written:  written[ns+"\x00"+r.id],
+					Counters: r.counters,
+					NamesAll: r.source == "loop" || len(r.counters) > 0,
+				}
+			}
+			for _, head := range plan.kept {
+				read, err := checkpoint.PruneAncestorsToKeep(head, plan.deltaChannels, nodes)
+				if err != nil {
+					return fmt.Errorf("sqlite: prune thread %q (ns %q): %w", threadID, ns, err)
+				}
+				plan.kept = append(plan.kept, read...)
+			}
+			plan.kept = dedupKeepFirst(plan.kept)
+		}
+		plans = append(plans, plan)
+	}
+
+	// Apply: relink kept parents, delete the rest (writes first, like the
+	// previous shape), stamp the oldest kept's counters.
+	for _, plan := range plans {
+		keptSet := make(map[string]bool, len(plan.kept))
+		for _, id := range plan.kept {
+			keptSet[id] = true
+		}
+		parentByID := make(map[string]string, len(plan.rows))
+		for _, r := range plan.rows {
+			parentByID[r.id] = r.parent.String
+		}
+		processed := map[string]bool{}
+		for _, id := range plan.kept {
+			relinked := ""
+			processed[id] = true // self-excluded: a cyclic edge must not relink id onto itself
+			seen := map[string]bool{}
+			for p := parentByID[id]; p != "" && !seen[p]; p = parentByID[p] {
+				seen[p] = true // a cyclic chain terminates the walk
+				// The first KEPT ancestor not yet relinked itself: skipping
+				// already-processed ones is what makes the last kept
+				// checkpoint root-linked even when a cyclic edge points back
+				// at a kept newer one (upstream's positional "the last kept
+				// one becomes the root", PRUNE_PARENTS_SQL,
+				// postgres/prune.go:162-165).
+				if keptSet[p] && !processed[p] {
+					relinked = p
+					break
+				}
+			}
+			if relinked != parentByID[id] {
+				if _, err := tx.ExecContext(ctx,
+					`UPDATE checkpoints SET parent_checkpoint_id = ? WHERE thread_id = ? AND checkpoint_ns = ? AND checkpoint_id = ?`,
+					nullStringOr(relinked), threadID, plan.ns, id); err != nil {
+					return fmt.Errorf("sqlite: prune thread %q (ns %q): relink %q: %w", threadID, plan.ns, id, err)
+				}
+			}
+		}
+		evicted := make([]string, 0, len(plan.ids)-len(plan.kept))
+		for _, id := range plan.ids[keepLast:] {
+			if !keptSet[id] {
+				evicted = append(evicted, id)
+			}
+		}
+		if len(evicted) > 0 {
+			for _, table := range []string{"writes", "checkpoints"} {
+				if err := deleteRowsByIDs(ctx, tx, table, threadID, plan.ns, evicted); err != nil {
+					return err
+				}
+			}
+		}
+		if len(plan.deltaChannels) > 0 {
+			oldest := plan.kept[0]
+			for _, id := range plan.kept[1:] {
+				if id < oldest {
+					oldest = id
+				}
+			}
+			var stampRow *sqlitePruneRow
+			for i := range plan.rows {
+				if plan.rows[i].id == oldest {
+					stampRow = &plan.rows[i]
+					break
+				}
+			}
+			counters := make(map[string][2]int, len(stampRow.md.CountersSinceDeltaSnapshot)+len(plan.deltaChannels))
+			maps.Copy(counters, stampRow.md.CountersSinceDeltaSnapshot)
+			for _, ch := range plan.deltaChannels {
+				if _, ok := counters[ch]; !ok {
+					counters[ch] = [2]int{0, 0}
+				}
+			}
+			stampRow.md.CountersSinceDeltaSnapshot = counters
+			mdBlob, err := encodeMetadata(stampRow.md)
+			if err != nil {
+				return fmt.Errorf("sqlite: prune thread %q (ns %q): encode counters stamp: %w", threadID, plan.ns, err)
+			}
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE checkpoints SET metadata = ? WHERE thread_id = ? AND checkpoint_ns = ? AND checkpoint_id = ?`,
+				mdBlob, threadID, plan.ns, oldest); err != nil {
+				return fmt.Errorf("sqlite: prune thread %q (ns %q): stamp counters on %q: %w", threadID, plan.ns, oldest, err)
+			}
+		}
+	}
+	return nil
+}
+
+// deleteRowsByIDs deletes one table's rows of (threadID, ns) whose
+// checkpoint_id is in ids, chunked to stay under SQLite's variable limit.
+func deleteRowsByIDs(ctx context.Context, tx *sql.Tx, table, threadID, ns string, ids []string) error {
+	const chunk = 500
+	for start := 0; start < len(ids); start += chunk {
+		end := min(start+chunk, len(ids))
+		part := ids[start:end]
+		placeholders := strings.Repeat("?,", len(part))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, 0, len(part)+2)
+		args = append(args, threadID, ns)
+		for _, id := range part {
+			args = append(args, id)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM `+table+` WHERE thread_id = ? AND checkpoint_ns = ? AND checkpoint_id IN (`+placeholders+`)`,
+			args...); err != nil {
+			return fmt.Errorf("sqlite: prune: delete %s of thread %q (ns %q): %w", table, threadID, ns, err)
+		}
+	}
+	return nil
+}
+
+// nullStringOr converts "" to a SQL NULL parent link.
+func nullStringOr(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+// dedupKeepFirst keeps the first occurrence of each ID, mirroring Python's
+// list(dict.fromkeys(ids + read)).
+func dedupKeepFirst(ids []string) []string {
+	seen := make(map[string]bool, len(ids))
+	out := ids[:0]
+	for _, id := range ids {
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // resolveCheckpointID resolves cfg to a stored checkpoint ID — cfg's own ID,
@@ -736,26 +1035,45 @@ func (s *Saver) decodeCheckpoint(typ string, blob []byte) (checkpoint.Checkpoint
 
 // storedMetadata is the plain-JSON projection of checkpoint.Metadata persisted
 // in the `metadata` blob column, mirroring Python's `json.dumps(metadata)`.
+// CountersSinceDeltaSnapshot is persisted since the 0.7.0 prune wave: the
+// reference prune discovers a namespace's DeltaChannels from those keys
+// (PRUNE_DELTA_CHANNELS_SQL, libs/checkpoint-postgres base.py:184-212), and
+// the executor restores its snapshot cadence from the same field on resume
+// (snapshot.go deltaCounters) — rows written before the field existed decode
+// with nil counters, exactly as before.
 type storedMetadata struct {
-	Source  string            `json:"source"`
-	Step    int               `json:"step"`
-	Parents map[string]string `json:"parents,omitempty"`
-	RunID   string            `json:"run_id,omitempty"`
+	Source                     string            `json:"source"`
+	Step                       int               `json:"step"`
+	Parents                    map[string]string `json:"parents,omitempty"`
+	RunID                      string            `json:"run_id,omitempty"`
+	CountersSinceDeltaSnapshot map[string][2]int `json:"counters_since_delta_snapshot,omitempty"`
 }
 
 func encodeMetadata(md checkpoint.Metadata) ([]byte, error) {
-	return json.Marshal(storedMetadata{Source: md.Source, Step: md.Step, Parents: md.Parents, RunID: md.RunID})
+	return json.Marshal(storedMetadata{
+		Source:                     md.Source,
+		Step:                       md.Step,
+		Parents:                    md.Parents,
+		RunID:                      md.RunID,
+		CountersSinceDeltaSnapshot: md.CountersSinceDeltaSnapshot,
+	})
 }
 
 func decodeMetadata(blob []byte) (checkpoint.Metadata, error) {
-	if blob == nil {
+	if len(blob) == 0 {
 		return checkpoint.Metadata{}, nil
 	}
 	var stored storedMetadata
 	if err := json.Unmarshal(blob, &stored); err != nil {
 		return checkpoint.Metadata{}, err
 	}
-	return checkpoint.Metadata{Source: stored.Source, Step: stored.Step, Parents: stored.Parents, RunID: stored.RunID}, nil
+	return checkpoint.Metadata{
+		Source:                     stored.Source,
+		Step:                       stored.Step,
+		Parents:                    stored.Parents,
+		RunID:                      stored.RunID,
+		CountersSinceDeltaSnapshot: stored.CountersSinceDeltaSnapshot,
+	}, nil
 }
 
 // GetTranscript implements the Saver transcript API by refusing: Python's

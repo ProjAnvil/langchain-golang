@@ -376,12 +376,24 @@ func testPrune(t *testing.T, newSaver func(t *testing.T) checkpoint.Saver) {
 		}
 	})
 
-	// test_prune_empty_list_noop / _nonexistent_noop.
-	t.Run("empty_and_nonexistent_noop", func(t *testing.T) {
+	// test_prune_empty_list / _nonexistent_noop. The empty list is an ERROR
+	// since the 0.7.0 validation wave (upstream raises ValueError on
+	// thread_ids == [], langgraph-redis redis/base.py:1234-1235, #252) —
+	// previously a silent no-op. Unknown thread IDs stay no-op successes.
+	t.Run("empty_list_errors", func(t *testing.T) {
 		s := newSaver(t)
-		if err := s.Prune(ctx, nil, checkpoint.PruneKeepLatest); err != nil {
-			t.Fatalf("Prune(nil): %v", err)
+		if err := s.Prune(ctx, nil, checkpoint.PruneKeepLatest); err == nil {
+			t.Fatal("Prune(nil thread IDs) = nil error, want error")
 		}
+		if err := s.Prune(ctx, []string{}, checkpoint.PruneDeleteAll); err == nil {
+			t.Fatal("Prune(empty thread IDs) = nil error, want error")
+		}
+		if ids := listIDs(t, s, checkpoint.Config{ThreadID: "t1"}); len(ids) != 0 {
+			t.Fatalf("empty saver after failed prunes has %v", ids)
+		}
+	})
+	t.Run("nonexistent_noop", func(t *testing.T) {
+		s := newSaver(t)
 		if err := s.Prune(ctx, []string{"no-such-thread"}, checkpoint.PruneKeepLatest); err != nil {
 			t.Fatalf("Prune(nonexistent): %v", err)
 		}
