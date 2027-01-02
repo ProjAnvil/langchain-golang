@@ -215,12 +215,47 @@ type Backend interface {
 	// The middleware applies the upstream default cap (1000); this
 	// backend method itself treats 0 as "no cap", matching the reference.
 	//
+	// The local filesystem search also honors ignore files the way the
+	// reference's ripgrep engine does (deepagents/backends/filesystem.py:
+	// 1048-1054, --hidden --no-require-git): .gitignore files apply inside
+	// and outside a git repository, .git/info/exclude and the user-level
+	// excludes file join the cascade, and the .git/.hg/.svn/.jj bookkeeping
+	// directories are never searched (gitignore.go in this package).
+	//
 	// Divergence from the reference, intentional: a search path that fails
 	// normalization (e.g. `..` traversal) returns an empty result rather
 	// than an error, matching the reference's swallowed ValueError, but
 	// unreadable files are skipped silently instead of being surfaced in a
 	// partial-error field.
 	Grep(ctx context.Context, pattern string, path string, glob string, maxCount int) (GrepResult, error)
+}
+
+// GrepOptions carries the optional grep parameters beyond Backend.Grep's
+// positional signature. It is the Go stand-in for the keyword arguments the
+// Python reference forwards through _grep_call_kwargs
+// (deepagents/backends/protocol.py:1005-1021).
+type GrepOptions struct {
+	// IgnoreCase matches the literal pattern case-insensitively, mirroring
+	// the ignore_case keyword on BackendProtocol.grep
+	// (deepagents/backends/protocol.py:506, 127004a5f, 0.7.47): both the
+	// pattern and each scanned line are compared under Unicode case folding.
+	// Like upstream's ripgrep engine (simple folding), folding does not
+	// expand characters whose full case fold changes length (Python's
+	// str.casefold maps ß to ss; this port's folding does not).
+	IgnoreCase bool
+}
+
+// OptionedGrep is the optional grep capability for backends that accept the
+// parameters in GrepOptions, probed by interface assertion the way Deleter
+// is. It mirrors the reference's signature reflection: _grep_call_kwargs
+// inspects whether a backend's grep accepts ignore_case (and max_count) and
+// forwards only the accepted keywords, so backends written before the option
+// existed keep working — upstream searches those case-sensitively and logs a
+// warning (deepagents/backends/protocol.py:981-1000). Callers MUST fall back
+// to Backend.Grep — a plain case-sensitive search with the same positional
+// arguments — when the backend does not implement this interface.
+type OptionedGrep interface {
+	GrepWithOptions(ctx context.Context, pattern, path, glob string, maxCount int, opts GrepOptions) (GrepResult, error)
 }
 
 // Deleter is the optional delete capability, probed by interface assertion

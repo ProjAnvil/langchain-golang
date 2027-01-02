@@ -195,7 +195,13 @@ func (s *Saver) Put(ctx context.Context, cfg checkpoint.Config, cp checkpoint.Ch
 	if err != nil {
 		return checkpoint.Config{}, fmt.Errorf("postgres saver: encode checkpoint %q: %w", cp.ID, err)
 	}
-	mdJSON, err := json.Marshal(storedMetadata{Source: md.Source, Step: md.Step, Parents: md.Parents, RunID: md.RunID})
+	mdJSON, err := json.Marshal(storedMetadata{
+		Source:                     md.Source,
+		Step:                       md.Step,
+		Parents:                    md.Parents,
+		RunID:                      md.RunID,
+		CountersSinceDeltaSnapshot: md.CountersSinceDeltaSnapshot,
+	})
 	if err != nil {
 		return checkpoint.Config{}, fmt.Errorf("postgres saver: encode metadata for %q: %w", cp.ID, err)
 	}
@@ -390,7 +396,13 @@ func (s *Saver) assemble(ctx context.Context, threadID, ns, cpID string, parent 
 		if err := json.Unmarshal(mdJSON, &storedMd); err != nil {
 			return nil, fmt.Errorf("postgres saver: decode metadata for %q: %w", cpID, err)
 		}
-		md = checkpoint.Metadata{Source: storedMd.Source, Step: storedMd.Step, Parents: storedMd.Parents, RunID: storedMd.RunID}
+		md = checkpoint.Metadata{
+			Source:                     storedMd.Source,
+			Step:                       storedMd.Step,
+			Parents:                    storedMd.Parents,
+			RunID:                      storedMd.RunID,
+			CountersSinceDeltaSnapshot: storedMd.CountersSinceDeltaSnapshot,
+		}
 	}
 	writes, err := s.loadWrites(ctx, threadID, ns, cpID)
 	if err != nil {
@@ -566,51 +578,79 @@ func (s *Saver) CopyThread(ctx context.Context, srcThreadID, dstThreadID string)
 	return nil
 }
 
-// Prune implements checkpoint.Saver. keep_latest keeps, per namespace, the
-// row with the maximum checkpoint_id; delete removes the whole thread
-// (including its blob rows). keep_latest deliberately leaves checkpoint_blobs
-// rows in place: blob rows are keyed by (thread, ns, channel, version) and
-// may be shared with the surviving latest checkpoint, so deleting them could
-// corrupt the survivor — orphaned blobs are storage-only waste with no
-// semantic impact (documented divergence from a hypothetical storage-optimal
-// prune; Python ships no reference prune implementation to mirror). The
-// DeltaChannel warning on the Saver interface (base/__init__.py:387-413)
-// applies: naive keep_latest can sever delta-channel ancestor history —
-// documented only, mirroring Python.
-func (s *Saver) Prune(ctx context.Context, threadIDs []string, strategy checkpoint.PruneStrategy) (retErr error) {
-	switch strategy {
-	case checkpoint.PruneKeepLatest, checkpoint.PruneDeleteAll:
-	default:
-		return fmt.Errorf("postgres saver: unknown prune strategy %q", strategy)
-	}
-	tx, err := s.pool.Begin(ctx)
+// Prune implements checkpoint.Saver, mirroring Python's prune
+// (libs/checkpoint-postgres __init__.py:408-472) per strategy.
+//
+// keep_latest ports the upstream reference algorithm (#10351,
+// base.py:397-446 _keep_latest — the previous naive
+// "DELETE ... NOT IN (SELECT ns, MAX(id) GROUP BY ns)" implementation
+// predated it and its "Python ships no reference prune" premise no longer
+// holds). Per namespace it keeps the keep_last most-recent checkpoints
+// (checkpoint.WithKeepLast override; the default 1 is the single-head shape
+// this port shipped with) plus — for threads using a DeltaChannel — the
+// ancestors each kept one reads its delta history from: each channel's
+// pending writes and version-addressed stored values back to the nearest
+// snapshot blob (or inline value). A kept checkpoint's parent is relinked
+// onto the nearest kept ancestor of its original chain. After an
+// UpdateState that stamped no counters (the Go update path never stamps
+// them), every checkpoint back to the last one that names all delta
+// channels stays until the next run. Blob rows a deleted checkpoint
+// referenced and no kept one does are deleted too; the oldest checkpoint
+// kept gets zero counters for every delta channel, so the next prune still
+// knows the names. Only the newest checkpoint kept is promised to read
+// right: with several DeltaChannels, an older one kept can miss part of a
+// value (upstream's documented limitation). Each thread is pruned in its
+// own REPEATABLE READ transaction, so what a run saves meanwhile is neither
+// seen nor deleted; a thread that fails because another transaction
+// changed it leaves the threads before it pruned, and retrying is safe.
+// Deviations from the Python statements (Go wire-format facts) are
+// documented on the prune.go SQL constants.
+//
+// keep_last=0 (PruneDeleteAll's default, or WithKeepLast(0)) removes the
+// whole threads (checkpoints, writes and blob rows) in one transaction;
+// an explicit keep_last overrides the strategy per upstream
+// (_resolve_prune_keep_last, langgraph-redis redis/base.py:1222-1246). An
+// empty thread_ids list, an unknown strategy, and a negative keep_last are
+// errors (#252); unknown threads are no-ops.
+func (s *Saver) Prune(ctx context.Context, threadIDs []string, strategy checkpoint.PruneStrategy, opts ...checkpoint.PruneOption) (retErr error) {
+	keepLast, err := checkpoint.ResolvePruneKeepLast(strategy, opts)
 	if err != nil {
 		return fmt.Errorf("postgres saver: prune: %w", err)
 	}
-	defer rollbackWithError(ctx, tx, &retErr)
-	const keepLatestPerNS = `(SELECT checkpoint_ns, MAX(checkpoint_id) FROM checkpoints WHERE thread_id = $1 GROUP BY checkpoint_ns)`
-	for _, threadID := range threadIDs {
-		if strategy == checkpoint.PruneDeleteAll {
+	if len(threadIDs) == 0 {
+		return fmt.Errorf("postgres saver: prune: thread_ids must be a non-empty sequence")
+	}
+	if keepLast == 0 {
+		tx, err := s.pool.Begin(ctx)
+		if err != nil {
+			return fmt.Errorf("postgres saver: prune: %w", err)
+		}
+		defer rollbackWithError(ctx, tx, &retErr)
+		for _, threadID := range threadIDs {
 			for _, table := range []string{"checkpoints", "checkpoint_blobs", "checkpoint_writes"} {
 				if _, err := tx.Exec(ctx, `DELETE FROM `+table+` WHERE thread_id = $1`, threadID); err != nil {
 					return fmt.Errorf("postgres saver: prune(delete) thread %q: %w", threadID, err)
 				}
 			}
-			continue
 		}
-		if _, err := tx.Exec(ctx,
-			`DELETE FROM checkpoint_writes WHERE thread_id = $1 AND (checkpoint_ns, checkpoint_id) NOT IN `+keepLatestPerNS,
-			threadID); err != nil {
-			return fmt.Errorf("postgres saver: prune writes for thread %q: %w", threadID, err)
+		if err := tx.Commit(ctx); err != nil {
+			return fmt.Errorf("postgres saver: prune: %w", err)
 		}
-		if _, err := tx.Exec(ctx,
-			`DELETE FROM checkpoints WHERE thread_id = $1 AND (checkpoint_ns, checkpoint_id) NOT IN `+keepLatestPerNS,
-			threadID); err != nil {
-			return fmt.Errorf("postgres saver: prune checkpoints for thread %q: %w", threadID, err)
-		}
+		return nil
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("postgres saver: prune: %w", err)
+	// keep_latest: one transaction per thread (Python __init__.py:464-472).
+	for _, threadID := range threadIDs {
+		tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+		if err != nil {
+			return fmt.Errorf("postgres saver: prune thread %q: %w", threadID, err)
+		}
+		if err := s.pruneKeepLatestTx(ctx, tx, threadID, keepLast); err != nil {
+			rollbackWithError(ctx, tx, &retErr)
+			return err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return fmt.Errorf("postgres saver: prune thread %q: %w", threadID, err)
+		}
 	}
 	return nil
 }
@@ -694,11 +734,17 @@ type storedTask struct {
 }
 
 // storedMetadata is the plain-JSON projection of checkpoint.Metadata.
+// CountersSinceDeltaSnapshot uses Python's wire key so the prune statements
+// (prune.go) read the same metadata shape upstream's do (base.py:191,
+// 261-262); it was previously dropped on both write and read — Prune's delta
+// detection reads it from the stored rows, and resume re-seeds its cadence
+// counters from it (graph/resume.go), so it round-trips now.
 type storedMetadata struct {
-	Source  string            `json:"source"`
-	Step    int               `json:"step"`
-	Parents map[string]string `json:"parents,omitempty"`
-	RunID   string            `json:"run_id,omitempty"`
+	Source                     string            `json:"source"`
+	Step                       int               `json:"step"`
+	Parents                    map[string]string `json:"parents,omitempty"`
+	RunID                      string            `json:"run_id,omitempty"`
+	CountersSinceDeltaSnapshot map[string][2]int `json:"counters_since_delta_snapshot,omitempty"`
 }
 
 // encodeCheckpoint marshals the projection with inline channel values.

@@ -323,12 +323,13 @@ func (b *FilesystemBackend) Write(ctx context.Context, vpath string, content str
 }
 
 // Edit replaces occurrences of oldString with newString in the file at path,
-// mirroring edit() in the Python reference, deepagents/backends/filesystem.py:
-// the file content and the search strings are LF-normalized before matching
-// (the reference reads with universal newlines), replacement validation and
-// error messages come from perform_string_replacement
-// (deepagents/backends/utils.py), and the file is rewritten in place — as
-// upstream, an edit stores the whole file LF-normalized.
+// mirroring edit() in the Python reference, deepagents/backends/filesystem.py
+// (2cb1fa67a, 0.7.54): the file is read raw (the reference opens with
+// newline="", so no newline translation happens on the way in) and handed to
+// perform_string_replacement (deepagents/backends/utils.py), which matches
+// exactly first and only falls back to LF-normalized text when the raw match
+// misses and either side carries CR — a CRLF file therefore keeps its CRLF
+// line endings after an edit instead of being rewritten LF.
 func (b *FilesystemBackend) Edit(ctx context.Context, vpath string, oldString, newString string, replaceAll bool) (EditResult, error) {
 	full, err := b.resolvePath(vpath)
 	if err != nil {
@@ -354,10 +355,7 @@ func (b *FilesystemBackend) Edit(ctx context.Context, vpath string, oldString, n
 	if err != nil {
 		return EditResult{}, osError(fmt.Sprintf("Error editing file '%s'", vpath), err)
 	}
-	newContent, occurrences, err := performStringReplacement(
-		normalizeLineEndings(string(data)),
-		normalizeLineEndings(oldString), normalizeLineEndings(newString), replaceAll,
-	)
+	newContent, occurrences, err := performStringReplacement(string(data), oldString, newString, replaceAll)
 	if err != nil {
 		return EditResult{}, err
 	}
@@ -379,8 +377,13 @@ func normalizeLineEndings(s string) string {
 
 // performStringReplacement replaces oldString in content with validation and
 // the exact upstream error messages, mirroring perform_string_replacement in
-// the Python reference, deepagents/backends/utils.py. On success it returns
-// the new content and the number of occurrences replaced.
+// the Python reference, deepagents/backends/utils.py:761-802 (2cb1fa67a).
+// old_string is matched exactly first; when it is absent and either side has
+// CR line breaks, matching retries against the LF-normalized text the read
+// tools return. In a file whose every line break is CRLF (isCRLFOnly), line
+// breaks the edit inserts are written back as CRLF; a normalized match in any
+// other file keeps LF. On success it returns the new content and the number
+// of occurrences replaced.
 func performStringReplacement(content, oldString, newString string, replaceAll bool) (string, int, error) {
 	if oldString == "" {
 		return "", 0, errors.New( //nolint:staticcheck // ST1005: upstream-verbatim error literal (parity pinned by tests)
@@ -388,6 +391,41 @@ func performStringReplacement(content, oldString, newString string, replaceAll b
 		)
 	}
 
+	crlf := isCRLFOnly(content)
+	if strings.Contains(content, oldString) ||
+		(!strings.Contains(content, "\r") && !strings.Contains(oldString, "\r")) {
+		if crlf {
+			newString = strings.ReplaceAll(normalizeLineEndings(newString), "\n", "\r\n")
+		}
+		return replaceExact(content, oldString, newString, replaceAll)
+	}
+
+	newContent, occurrences, err := replaceExact(
+		normalizeLineEndings(content),
+		normalizeLineEndings(oldString),
+		normalizeLineEndings(newString),
+		replaceAll,
+	)
+	if err != nil || !crlf {
+		return newContent, occurrences, err
+	}
+	return strings.ReplaceAll(newContent, "\n", "\r\n"), occurrences, nil
+}
+
+// isCRLFOnly reports whether content has line breaks and every one of them is
+// CRLF, mirroring _is_crlf_only in the Python reference,
+// deepagents/backends/utils.py:755-758: the CRLF count is positive and equals
+// both the total LF count and the total CR count.
+func isCRLFOnly(content string) bool {
+	crlf := strings.Count(content, "\r\n")
+	return crlf > 0 && crlf == strings.Count(content, "\n") && crlf == strings.Count(content, "\r")
+}
+
+// replaceExact replaces oldString in content verbatim with occurrence
+// validation, mirroring _replace_exact in the Python reference,
+// deepagents/backends/utils.py:805-850: on a zero-count miss it detects the
+// common EOF-newline mismatch and reports the upstream hints.
+func replaceExact(content, oldString, newString string, replaceAll bool) (string, int, error) {
 	occurrences := strings.Count(content, oldString)
 	if occurrences == 0 {
 		// Detect the common EOF mismatch: old_string carries a trailing
@@ -539,8 +577,20 @@ func (b *FilesystemBackend) Glob(ctx context.Context, vpath string, pattern stri
 // at any depth while one with '/' matches the search-root-relative path
 // (compile_grep_include_glob in deepagents/backends/utils.py); maxCount
 // caps the total across files (non-positive means unlimited). Files larger
-// than 10 MB are skipped, as upstream.
+// than 10 MB are skipped, as upstream. The walk honors ignore files
+// (gitignore.go) and the search itself honors GrepOptions through
+// GrepWithOptions, mirroring the reference's ignore_case keyword.
 func (b *FilesystemBackend) Grep(ctx context.Context, pattern string, vpath string, glob string, maxCount int) (GrepResult, error) {
+	return b.GrepWithOptions(ctx, pattern, vpath, glob, maxCount, GrepOptions{})
+}
+
+// GrepWithOptions is Grep with the optional GrepOptions, mirroring the
+// reference's grep(..., ignore_case=...) keyword (BackendProtocol.grep,
+// deepagents/backends/protocol.py:506): with opts.IgnoreCase both the pattern
+// and the scanned lines fold case before the literal substring comparison
+// (_python_search's casefold path, deepagents/backends/filesystem.py:1380,
+// 1428).
+func (b *FilesystemBackend) GrepWithOptions(ctx context.Context, pattern, vpath, glob string, maxCount int, opts GrepOptions) (GrepResult, error) {
 	// Validate the include glob before resolving the search path, as
 	// upstream, so a refused pattern is reported rather than silently
 	// matching nothing.
@@ -569,19 +619,10 @@ func (b *FilesystemBackend) Grep(ctx context.Context, pattern string, vpath stri
 	var files []string
 	isDir := info.IsDir()
 	if isDir {
-		err = filepath.WalkDir(base, func(p string, d fs.DirEntry, walkErr error) error {
-			if walkErr != nil {
-				return walkErr
-			}
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if d.IsDir() || !d.Type().IsRegular() {
-				return nil
-			}
-			files = append(files, p)
-			return nil
-		})
+		// Ignore-aware walk (gitignore.go): .gitignore files apply inside
+		// and outside a git repository, as ripgrep does upstream with
+		// --no-require-git (12d8e47ab).
+		files, err = listSearchableFiles(ctx, base)
 		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return GrepResult{}, err
@@ -631,7 +672,7 @@ func (b *FilesystemBackend) Grep(ctx context.Context, pattern string, vpath stri
 		}
 		// Universal newlines, like the reference's Python-fallback search:
 		// matched line text never carries a trailing CR.
-		lines := GrepLines(normalizeLineEndings(string(data)), pattern, remaining)
+		lines := grepLinesFold(normalizeLineEndings(string(data)), pattern, remaining, opts.IgnoreCase)
 		if len(lines) == 0 {
 			continue
 		}

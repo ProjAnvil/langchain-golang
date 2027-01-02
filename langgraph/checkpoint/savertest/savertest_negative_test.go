@@ -174,8 +174,8 @@ func (f *faultySaver) CopyThread(ctx context.Context, srcThreadID, dstThreadID s
 	return f.inner.CopyThread(ctx, srcThreadID, dstThreadID)
 }
 
-func (f *faultySaver) Prune(ctx context.Context, threadIDs []string, strategy checkpoint.PruneStrategy) error {
-	return f.inner.Prune(ctx, threadIDs, strategy)
+func (f *faultySaver) Prune(ctx context.Context, threadIDs []string, strategy checkpoint.PruneStrategy, opts ...checkpoint.PruneOption) error {
+	return f.inner.Prune(ctx, threadIDs, strategy, opts...)
 }
 
 func (f *faultySaver) GetTranscript(ctx context.Context, cfg checkpoint.Config, ref checkpoint.TranscriptRef) (checkpoint.Transcript, error) {

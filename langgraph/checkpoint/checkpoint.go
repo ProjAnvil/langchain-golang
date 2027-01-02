@@ -278,23 +278,37 @@ type Saver interface {
 	// checkpoint colliding with an existing dst ID is replaced. A
 	// nonexistent source is a no-op success; the source is never modified.
 	CopyThread(ctx context.Context, srcThreadID, dstThreadID string) error
-	// Prune removes checkpoints of the listed threads per strategy,
-	// mirroring Python's prune (base/__init__.py:374): PruneKeepLatest
-	// retains only the most recent checkpoint PER NAMESPACE (plus its
-	// pending writes); PruneDeleteAll removes the threads entirely
-	// (DeleteThread semantics). Unknown threads and an empty list are no-op
-	// successes; an unknown strategy is an error.
+	// Prune removes checkpoints of the listed threads, mirroring Python's
+	// prune (base/__init__.py:406-447) as upstream 0.7.0 implements it: every
+	// shipping saver now runs the DeltaChannel-aware reference algorithm
+	// (#224/#254; the postgres saver is upstream's reference implementation,
+	// #10351, ported in postgres/prune.go). Per namespace it keeps the
+	// keep_last most-recent checkpoints (1 by default — PruneKeepLatest with
+	// no option is upstream keep_last=1) plus, for threads using a
+	// DeltaChannel, the ancestor checkpoints the kept ones read their delta
+	// history from: each channel's pending writes and stored values back to
+	// the nearest snapshot (or inline value), walked past counter-less update
+	// checkpoints; each kept checkpoint's parent is relinked onto the next
+	// one kept; and the oldest checkpoint kept is stamped with zero counters
+	// for every delta channel, so the next prune still knows the names after
+	// the naming checkpoints are deleted. keep_last is not a strict storage
+	// cap: DeltaChannel dependencies may keep more, including the whole
+	// chain. WithKeepLast supplies the keep_last override; keep_last=0
+	// removes all checkpoints and writes of the threads (it takes precedence
+	// over the strategy, including PruneDeleteAll — PruneDeleteAll with no
+	// option is keep_last=0, DeleteThread semantics).
 	//
-	// WARNING — DeltaChannel (base/__init__.py:387-413): a naive keep_latest
-	// that drops intermediate checkpoints and their writes can sever the
-	// ancestor chain DeltaChannel reconstruction walks (the kept latest is
-	// rarely a snapshot point, so delta channels would silently reconstruct
-	// as empty). Python documents safe options — preserve ancestors up to
-	// the nearest delta snapshot, force a fresh snapshot on the kept
-	// checkpoint, or skip pruning DeltaChannel threads; this port mirrors
-	// Python's naive behavior and records the warning only — documentation,
-	// no behavioral change.
-	Prune(ctx context.Context, threadIDs []string, strategy PruneStrategy) error
+	// Errors (langgraph-redis #252, _resolve_prune_keep_last,
+	// redis/base.py:1222-1246): an unknown strategy, a negative keep_last,
+	// and an EMPTY thread_ids list are errors — Python raises ValueError on
+	// the empty list (redis/base.py:1234-1235) and this port does the same
+	// instead of the previous silent no-op. Unknown thread IDs remain no-op
+	// successes. A cyclic parent chain discovered by the ancestor walk fails
+	// that thread's prune before any of its checkpoints are deleted
+	// (redis/__init__.py:1790-1795); the postgres saver instead ends the
+	// keep window silently at the loop, its upstream's pinned behavior
+	// (libs/checkpoint-postgres test_prune.py:442).
+	Prune(ctx context.Context, threadIDs []string, strategy PruneStrategy, opts ...PruneOption) error
 	// GetTranscript reads a transcript up to ref.Head in the thread and
 	// namespace of cfg — the beta transcript API of Python's
 	// BaseCheckpointSaver.get_transcript (base/__init__.py:616, #10089).
@@ -316,9 +330,12 @@ type Saver interface {
 type PruneStrategy string
 
 const (
-	// PruneKeepLatest retains only the most recent checkpoint per namespace.
+	// PruneKeepLatest retains the most recent checkpoint per namespace plus
+	// what it reads its DeltaChannel history from (see Saver.Prune); exactly
+	// upstream's keep_latest with the default keep_last=1.
 	PruneKeepLatest PruneStrategy = "keep_latest"
-	// PruneDeleteAll removes all checkpoints and writes of the thread.
+	// PruneDeleteAll removes all checkpoints and writes of the thread
+	// (DeleteThread semantics) — upstream's keep_last=0 default for delete.
 	PruneDeleteAll PruneStrategy = "delete"
 )
 

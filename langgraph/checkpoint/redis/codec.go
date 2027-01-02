@@ -58,11 +58,18 @@ type storedTask struct {
 
 // storedMetadata is the plain-JSON projection of checkpoint.Metadata
 // persisted in the checkpoint hash's `metadata` field.
+// CountersSinceDeltaSnapshot is persisted since the 0.7.0 prune wave: the
+// reference prune discovers a namespace's DeltaChannels from those keys
+// (PRUNE_DELTA_CHANNELS_SQL, libs/checkpoint-postgres base.py:184-212) and
+// the executor restores its snapshot cadence from the same field on resume
+// (snapshot.go deltaCounters) — hashes written before the field existed
+// decode with nil counters, exactly as before.
 type storedMetadata struct {
-	Source  string            `json:"source"`
-	Step    int               `json:"step"`
-	Parents map[string]string `json:"parents,omitempty"`
-	RunID   string            `json:"run_id,omitempty"`
+	Source                     string            `json:"source"`
+	Step                       int               `json:"step"`
+	Parents                    map[string]string `json:"parents,omitempty"`
+	RunID                      string            `json:"run_id,omitempty"`
+	CountersSinceDeltaSnapshot map[string][2]int `json:"counters_since_delta_snapshot,omitempty"`
 }
 
 // storedWrite is the JSON projection of one pending write persisted in a
@@ -178,7 +185,13 @@ func (s *Saver) decodeCheckpoint(typ string, blob []byte) (checkpoint.Checkpoint
 }
 
 func encodeMetadata(md checkpoint.Metadata) ([]byte, error) {
-	return json.Marshal(storedMetadata{Source: md.Source, Step: md.Step, Parents: md.Parents, RunID: md.RunID})
+	return json.Marshal(storedMetadata{
+		Source:                     md.Source,
+		Step:                       md.Step,
+		Parents:                    md.Parents,
+		RunID:                      md.RunID,
+		CountersSinceDeltaSnapshot: md.CountersSinceDeltaSnapshot,
+	})
 }
 
 func decodeMetadata(blob []byte) (checkpoint.Metadata, error) {
@@ -189,5 +202,11 @@ func decodeMetadata(blob []byte) (checkpoint.Metadata, error) {
 	if err := json.Unmarshal(blob, &stored); err != nil {
 		return checkpoint.Metadata{}, err
 	}
-	return checkpoint.Metadata{Source: stored.Source, Step: stored.Step, Parents: stored.Parents, RunID: stored.RunID}, nil
+	return checkpoint.Metadata{
+		Source:                     stored.Source,
+		Step:                       stored.Step,
+		Parents:                    stored.Parents,
+		RunID:                      stored.RunID,
+		CountersSinceDeltaSnapshot: stored.CountersSinceDeltaSnapshot,
+	}, nil
 }

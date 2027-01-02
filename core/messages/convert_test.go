@@ -1,7 +1,9 @@
 package messages
 
 import (
+	"errors"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -432,4 +434,408 @@ func TestConvertToOpenAIMessagesToolUseSynthesis(t *testing.T) {
 	if len(blocks) != 1 || blocks[0]["text"] != "then this" {
 		t.Fatalf("remaining blocks = %#v", rest["content"])
 	}
+}
+
+// The tests below port the #42696 additions to Python's test_utils.py
+// (test_convert_to_messages_ai_message_round_trip and the model_dump
+// round-trip / unknown-keys / assistant-role cases that follow it): dumped
+// messages carry their declared fields (usage_metadata, invalid_tool_calls)
+// at the dict top level, and convert_to_messages must put them back on the
+// struct instead of stranding them in additional_kwargs.
+
+func TestConvertToMessagesAIMessageDumpRoundTrip(t *testing.T) {
+	// Ports test_convert_to_messages_ai_message_round_trip
+	// (libs/core/tests/unit_tests/messages/test_utils.py:950-970).
+	original := Message{Role: RoleAI, Content: "hi", ID: "1"}
+	original.UsageMetadata = UsageMetadata{InputTokens: 1, OutputTokens: 2, TotalTokens: 3}
+	original.InvalidToolCalls = []InvalidToolCall{{
+		Name: "search", Args: "{", ID: "call_1", Err: "bad JSON",
+	}}
+	original.AdditionalKwargs = map[string]any{"foo": "bar"}
+	original.ResponseMetadata = map[string]any{"model_name": "fake"}
+
+	dumped, err := MessagesToDict([]Message{original})
+	if err != nil {
+		t.Fatalf("MessagesToDict: %v", err)
+	}
+	msgs, err := ConvertToMessages([]any{dumped[0]})
+	if err != nil {
+		t.Fatalf("ConvertToMessages: %v", err)
+	}
+	if len(msgs) != 1 {
+		t.Fatalf("len = %d, want 1", len(msgs))
+	}
+	if !reflect.DeepEqual(msgs[0], original) {
+		t.Fatalf("round trip changed the message:\n got %#v\nwant %#v", msgs[0], original)
+	}
+	if msgs[0].UsageMetadata.TotalTokens != 3 {
+		t.Fatalf("usage_metadata = %+v, want the dumped counts", msgs[0].UsageMetadata)
+	}
+	if len(msgs[0].AdditionalKwargs) != 1 || msgs[0].AdditionalKwargs["foo"] != "bar" {
+		t.Fatalf("additional_kwargs polluted: %#v", msgs[0].AdditionalKwargs)
+	}
+}
+
+// TestConvertToMessagesModelDumpRoundTrip ports the parametrized
+// test_convert_to_messages_model_dump_round_trip
+// (libs/core/tests/unit_tests/messages/test_utils.py:972-990). The upstream
+// FunctionMessage and RemoveMessage cases have no Go counterpart here: Go's
+// Role enum has no "function" member and RemoveMessage is a separate struct
+// outside the Message conversion path.
+func TestConvertToMessagesModelDumpRoundTrip(t *testing.T) {
+	human := Message{Role: RoleHuman, Content: "hi", ID: "1"}
+	human.AdditionalKwargs = map[string]any{"example": true} // Python: HumanMessage.example constructor field
+	human.ResponseMetadata = map[string]any{"a": float64(1)} // JSON decode turns numbers into float64
+
+	ai := Message{Role: RoleAI, Content: "hi", ID: "1"}
+	ai.AdditionalKwargs = map[string]any{"example": true} // Python: AIMessage.example constructor field
+
+	sys := Message{Role: RoleSystem, Content: "hi", ID: "1", Name: "sys"}
+
+	tool := Message{Role: RoleTool, Content: "hi", ID: "1", ToolCallID: "call_1"}
+	tool.AdditionalKwargs = map[string]any{"status": "error"} // Python: ToolMessage.status constructor field
+	tool.Artifact = map[string]any{"x": float64(1)}
+
+	for name, message := range map[string]Message{"human": human, "ai": ai, "system": sys, "tool": tool} {
+		dumped, err := MessagesToDict([]Message{message})
+		if err != nil {
+			t.Fatalf("%s: MessagesToDict: %v", name, err)
+		}
+		msgs, err := ConvertToMessages([]any{dumped[0]})
+		if err != nil {
+			t.Fatalf("%s: ConvertToMessages: %v", name, err)
+		}
+		if !reflect.DeepEqual(msgs[0], message) {
+			t.Fatalf("%s round trip changed the message:\n got %#v\nwant %#v", name, msgs[0], message)
+		}
+	}
+}
+
+func TestConvertToMessagesAssistantRoleDictUsageMetadata(t *testing.T) {
+	// Ports test_convert_to_messages_assistant_role_dict
+	// (libs/core/tests/unit_tests/messages/test_utils.py:992-1000).
+	usage := map[string]any{"input_tokens": 1, "output_tokens": 2, "total_tokens": 3}
+	msgs, err := ConvertToMessages([]any{map[string]any{
+		"role": "assistant", "content": "hi", "usage_metadata": usage,
+	}})
+	if err != nil {
+		t.Fatalf("ConvertToMessages: %v", err)
+	}
+	want := Message{Role: RoleAI, Content: "hi"}
+	want.UsageMetadata = UsageMetadata{InputTokens: 1, OutputTokens: 2, TotalTokens: 3}
+	if !reflect.DeepEqual(msgs[0], want) {
+		t.Fatalf("message = %#v, want %#v", msgs[0], want)
+	}
+	if len(msgs[0].AdditionalKwargs) != 0 {
+		t.Fatalf("additional_kwargs = %#v, want empty (no usage_metadata pollution)", msgs[0].AdditionalKwargs)
+	}
+}
+
+func TestConvertToMessagesUnknownKeysGoToAdditionalKwargs(t *testing.T) {
+	// Ports test_convert_to_messages_unknown_keys_go_to_additional_kwargs
+	// (libs/core/tests/unit_tests/messages/test_utils.py:1002-1016): the
+	// unknown "refusal" key merges with the dict's nested additional_kwargs,
+	// and the legacy nested usage_metadata stays nested — no hoisting.
+	msgs, err := ConvertToMessages([]any{map[string]any{
+		"role":    "assistant",
+		"content": "hi",
+		"refusal": "no",
+		"additional_kwargs": map[string]any{
+			"foo":            "bar",
+			"usage_metadata": map[string]any{"x": 1},
+		},
+	}})
+	if err != nil {
+		t.Fatalf("ConvertToMessages: %v", err)
+	}
+	want := Message{Role: RoleAI, Content: "hi"}
+	want.AdditionalKwargs = map[string]any{
+		"refusal":        "no",
+		"foo":            "bar",
+		"usage_metadata": map[string]any{"x": 1},
+	}
+	if !reflect.DeepEqual(msgs[0], want) {
+		t.Fatalf("message = %#v, want %#v", msgs[0], want)
+	}
+	if msgs[0].UsageMetadata != (UsageMetadata{}) {
+		t.Fatalf("nested usage_metadata was hoisted: %+v", msgs[0].UsageMetadata)
+	}
+}
+
+// TestConvertToMessagesNestedAdditionalKwargsMerge pins the merge order of
+// Python's extra.update(nested_additional_kwargs)
+// (libs/core/langchain_core/messages/utils.py:712): nested keys win on
+// conflicts with top-level unknown keys.
+func TestConvertToMessagesNestedAdditionalKwargsMerge(t *testing.T) {
+	msgs, err := ConvertToMessages([]any{map[string]any{
+		"role": "human", "content": "x", "foo": "top",
+		"additional_kwargs": map[string]any{"foo": "nested"},
+	}})
+	if err != nil {
+		t.Fatalf("ConvertToMessages: %v", err)
+	}
+	if msgs[0].AdditionalKwargs["foo"] != "nested" {
+		t.Fatalf("nested additional_kwargs lost the conflict: %#v", msgs[0].AdditionalKwargs)
+	}
+}
+
+func TestConvertToMessagesDeveloperRoleMarker(t *testing.T) {
+	// Python stamps __openai_role__=developer on the developer dict's
+	// additional_kwargs (libs/core/langchain_core/messages/utils.py:713-714).
+	msgs, err := ConvertToMessages([]any{map[string]any{
+		"role": "developer", "content": "instructions",
+	}})
+	if err != nil {
+		t.Fatalf("ConvertToMessages: %v", err)
+	}
+	if msgs[0].Role != RoleSystem {
+		t.Fatalf("role = %q, want system (developer alias)", msgs[0].Role)
+	}
+	if msgs[0].AdditionalKwargs["__openai_role__"] != "developer" {
+		t.Fatalf("additional_kwargs = %#v, want the __openai_role__ marker", msgs[0].AdditionalKwargs)
+	}
+}
+
+// TestConvertToMessagesExampleKeyLandsInAdditionalKwargs pins the example
+// divergence: Python special-cases "example" into the message constructor
+// (utils.py:707 `or key == "example"` — an extra="allow" attribute on
+// HumanMessage/AIMessage), while the Go Message struct has no Example field,
+// so the key rides in AdditionalKwargs.
+func TestConvertToMessagesExampleKeyLandsInAdditionalKwargs(t *testing.T) {
+	msgs, err := ConvertToMessages([]any{map[string]any{
+		"role": "user", "content": "hi", "example": true,
+	}})
+	if err != nil {
+		t.Fatalf("ConvertToMessages: %v", err)
+	}
+	if msgs[0].AdditionalKwargs["example"] != true {
+		t.Fatalf("example = %#v, want the key in additional_kwargs", msgs[0].AdditionalKwargs)
+	}
+}
+
+func TestConvertToMessagesPartialUsageMetadataErrors(t *testing.T) {
+	// Python raises ValidationError for a partial usage_metadata dict, the
+	// same as its constructor (#42696 behavior change); Go returns the typed
+	// *FieldValidationError naming the field and the missing required keys
+	// (ai.py:138-144 makes input_tokens/output_tokens/total_tokens required).
+	_, err := ConvertToMessages([]any{map[string]any{
+		"role": "assistant", "content": "hi",
+		"usage_metadata": map[string]any{"total_tokens": 3},
+	}})
+	var fieldErr *FieldValidationError
+	if !errors.As(err, &fieldErr) {
+		t.Fatalf("error = %v (%T), want *FieldValidationError", err, err)
+	}
+	if fieldErr.Field != "usage_metadata" {
+		t.Fatalf("field = %q, want usage_metadata", fieldErr.Field)
+	}
+	for _, key := range []string{"input_tokens", "output_tokens"} {
+		if !strings.Contains(err.Error(), key) {
+			t.Fatalf("error text %q does not name the missing key %q", err, key)
+		}
+	}
+
+	// A non-object usage_metadata errors too.
+	if _, err := ConvertToMessages([]any{map[string]any{
+		"role": "assistant", "content": "hi", "usage_metadata": "1/2/3",
+	}}); !errors.As(err, &fieldErr) {
+		t.Fatalf("string usage_metadata error = %v (%T), want *FieldValidationError", err, err)
+	}
+
+	// The all-zero counts Go dumps for usage-less messages stay valid.
+	msgs, err := ConvertToMessages([]any{map[string]any{
+		"role": "assistant", "content": "hi",
+		"usage_metadata": map[string]any{
+			"input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
+		},
+	}})
+	if err != nil {
+		t.Fatalf("zero-count usage_metadata: %v", err)
+	}
+	if msgs[0].UsageMetadata != (UsageMetadata{}) {
+		t.Fatalf("usage = %+v, want the zero struct", msgs[0].UsageMetadata)
+	}
+}
+
+func TestConvertToMessagesInvalidToolCallsShapes(t *testing.T) {
+	// A well-formed list decodes with the raw args string preserved.
+	msgs, err := ConvertToMessages([]any{map[string]any{
+		"role": "ai", "content": "",
+		"invalid_tool_calls": []any{map[string]any{
+			"type": "invalid_tool_call", "id": "call_1",
+			"name": "search", "args": "{", "error": "bad JSON",
+		}},
+	}})
+	if err != nil {
+		t.Fatalf("ConvertToMessages: %v", err)
+	}
+	want := []InvalidToolCall{{Name: "search", Args: "{", ID: "call_1", Err: "bad JSON"}}
+	if !reflect.DeepEqual(msgs[0].InvalidToolCalls, want) {
+		t.Fatalf("invalid_tool_calls = %#v, want %#v", msgs[0].InvalidToolCalls, want)
+	}
+
+	// Malformed entries raise the typed error, not a panic.
+	if _, err := ConvertToMessages([]any{map[string]any{
+		"role": "ai", "content": "", "invalid_tool_calls": []any{"not-a-map"},
+	}}); !errors.As(err, new(*FieldValidationError)) {
+		t.Fatalf("non-map entry error = %v (%T), want *FieldValidationError", err, err)
+	}
+	if _, err := ConvertToMessages([]any{map[string]any{
+		"role": "ai", "content": "",
+		"invalid_tool_calls": []any{map[string]any{
+			"name": "search", "args": map[string]any{"q": "x"},
+		}},
+	}}); !errors.As(err, new(*FieldValidationError)) {
+		t.Fatalf("non-string args error = %v (%T), want *FieldValidationError", err, err)
+	}
+
+	// A non-list invalid_tool_calls errors as well.
+	if _, err := ConvertToMessages([]any{map[string]any{
+		"role": "ai", "content": "", "invalid_tool_calls": "nope",
+	}}); !errors.As(err, new(*FieldValidationError)) {
+		t.Fatalf("non-list error = %v (%T), want *FieldValidationError", err, err)
+	}
+}
+
+func TestMessageFromDictFieldRoutingEdgePaths(t *testing.T) {
+	t.Run("unconsumed role/type key lands in additional kwargs", func(t *testing.T) {
+		msg, err := messageFromDict(map[string]any{
+			"role": "ai", "type": "assistant", "content": "",
+		})
+		if err != nil {
+			t.Fatalf("messageFromDict: %v", err)
+		}
+		if got := msg.AdditionalKwargs["type"]; got != "assistant" {
+			t.Fatalf("AdditionalKwargs[type] = %v, want assistant", got)
+		}
+	})
+
+	t.Run("provider native event routes when it is a map", func(t *testing.T) {
+		msg, err := messageFromDict(map[string]any{
+			"role": "ai", "content": "",
+			"provider_native_event": map[string]any{"kind": "ping"},
+		})
+		if err != nil {
+			t.Fatalf("messageFromDict: %v", err)
+		}
+		if !reflect.DeepEqual(msg.ProviderNativeEvent, map[string]any{"kind": "ping"}) {
+			t.Fatalf("ProviderNativeEvent = %#v", msg.ProviderNativeEvent)
+		}
+		// A non-map value is skipped, like the other typed keys.
+		msg, err = messageFromDict(map[string]any{
+			"role": "ai", "content": "", "provider_native_event": "ping",
+		})
+		if err != nil {
+			t.Fatalf("messageFromDict(non-map event): %v", err)
+		}
+		if msg.ProviderNativeEvent != nil {
+			t.Fatalf("ProviderNativeEvent = %#v, want nil", msg.ProviderNativeEvent)
+		}
+	})
+
+	t.Run("content_blocks field routes into the struct", func(t *testing.T) {
+		msg, err := messageFromDict(map[string]any{
+			"role": "ai", "content": "",
+			"content_blocks": []any{map[string]any{"type": "text", "text": "hi"}},
+		})
+		if err != nil {
+			t.Fatalf("messageFromDict: %v", err)
+		}
+		blocks, ok := msg.ContentBlocks[0].(TextBlock)
+		if !ok || blocks.Text != "hi" {
+			t.Fatalf("ContentBlocks = %#v, want one text block", msg.ContentBlocks)
+		}
+		// nil is absent; a non-list is the typed error.
+		if _, err := messageFromDict(map[string]any{
+			"role": "ai", "content": "", "content_blocks": nil,
+		}); err != nil {
+			t.Fatalf("nil content_blocks: %v", err)
+		}
+		if _, err := messageFromDict(map[string]any{
+			"role": "ai", "content": "", "content_blocks": "nope",
+		}); !errors.As(err, new(*FieldValidationError)) {
+			t.Fatalf("non-list content_blocks error = %v (%T), want *FieldValidationError", err, err)
+		}
+		if _, err := messageFromDict(map[string]any{
+			"role": "ai", "content": "", "content_blocks": []any{42},
+		}); err == nil {
+			t.Fatal("bad block entry error = nil, want an error")
+		}
+	})
+
+	t.Run("non-object additional kwargs raises the typed error", func(t *testing.T) {
+		if _, err := messageFromDict(map[string]any{
+			"role": "ai", "content": "", "additional_kwargs": "nope",
+		}); !errors.As(err, new(*FieldValidationError)) {
+			t.Fatalf("non-map additional_kwargs error = %v (%T), want *FieldValidationError", err, err)
+		}
+	})
+
+	t.Run("usage metadata accepts already-typed values", func(t *testing.T) {
+		typed := UsageMetadata{InputTokens: 1, OutputTokens: 2, TotalTokens: 3}
+		for name, value := range map[string]any{
+			"value":   typed,
+			"pointer": &typed,
+		} {
+			msg, err := messageFromDict(map[string]any{
+				"role": "ai", "content": "", "usage_metadata": value,
+			})
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			if msg.UsageMetadata != typed {
+				t.Fatalf("%s: UsageMetadata = %#v, want %#v", name, msg.UsageMetadata, typed)
+			}
+		}
+		var nilPtr *UsageMetadata
+		if _, err := parseUsageMetadata(nilPtr); err != nil {
+			t.Fatalf("nil pointer usage_metadata: %v", err)
+		}
+		if _, err := parseUsageMetadata(map[string]any{
+			"input_tokens": "5", "output_tokens": 1, "total_tokens": 6,
+		}); !errors.As(err, new(*FieldValidationError)) {
+			t.Fatalf("string token count error = %v (%T), want *FieldValidationError", err, err)
+		}
+	})
+
+	t.Run("invalid tool calls accept already-typed values", func(t *testing.T) {
+		typed := []InvalidToolCall{{Name: "search", Args: "{", ID: "call_1", Err: "bad JSON"}}
+		msg, err := messageFromDict(map[string]any{
+			"role": "ai", "content": "", "invalid_tool_calls": typed,
+		})
+		if err != nil {
+			t.Fatalf("messageFromDict: %v", err)
+		}
+		if !reflect.DeepEqual(msg.InvalidToolCalls, typed) {
+			t.Fatalf("InvalidToolCalls = %#v, want %#v", msg.InvalidToolCalls, typed)
+		}
+		mixed := []any{typed[0]}
+		msg, err = messageFromDict(map[string]any{
+			"role": "ai", "content": "", "invalid_tool_calls": mixed,
+		})
+		if err != nil {
+			t.Fatalf("messageFromDict(mixed): %v", err)
+		}
+		if !reflect.DeepEqual(msg.InvalidToolCalls, typed) {
+			t.Fatalf("mixed InvalidToolCalls = %#v, want %#v", msg.InvalidToolCalls, typed)
+		}
+		if _, err := messageFromDict(map[string]any{
+			"role": "ai", "content": "",
+			"invalid_tool_calls": []any{map[string]any{"name": 42}},
+		}); !errors.As(err, new(*FieldValidationError)) {
+			t.Fatalf("non-string name error = %v (%T), want *FieldValidationError", err, err)
+		}
+		if _, err := messageFromDict(map[string]any{
+			"role": "ai", "content": "", "invalid_tool_calls": nil,
+		}); err != nil {
+			t.Fatalf("nil invalid_tool_calls: %v", err)
+		}
+	})
+
+	t.Run("field validation error renders without a value", func(t *testing.T) {
+		err := &FieldValidationError{Field: "usage_metadata", Reason: "missing"}
+		if got := err.Error(); !strings.Contains(got, "usage_metadata") || strings.Contains(got, "got") {
+			t.Fatalf("Error() = %q, want the no-value form", got)
+		}
+	})
 }

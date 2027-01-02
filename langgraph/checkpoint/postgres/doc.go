@@ -27,8 +27,9 @@
 //     dropped: Python's _dump_blobs iterates new_versions only and silently
 //     loses such values; Go preserves them (savertest contract: Put never
 //     loses channel data).
-//   - checkpoint.Metadata is a closed struct (Source/Step/Parents), so
-//     ListOptions.Filter keys are limited to those three.
+//   - checkpoint.Metadata is a closed struct (Source/Step/Parents/RunID/
+//     CountersSinceDeltaSnapshot), so ListOptions.Filter keys are limited to
+//     those fields.
 //   - Null bytes in strings: Python silently strips \u0000 from metadata
 //     strings before writing (langgraph/checkpoint/base/__init__.py's
 //     get_checkpoint_metadata, lines 762 and 772); Go fails loudly instead —

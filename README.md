@@ -3,7 +3,7 @@
 [![CI](https://github.com/ProjAnvil/langchain-golang/actions/workflows/ci.yml/badge.svg)](https://github.com/ProjAnvil/langchain-golang/actions/workflows/ci.yml)
 [![Go Version](https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go)](https://go.dev/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-5405%20passing-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-5430%20passing-brightgreen)]()
 [![Packages](https://img.shields.io/badge/packages-86-blue)]()
 
 **Languages:** English | [简体中文](README.zh-CN.md)
@@ -14,16 +14,15 @@ A community **Go port** of [LangChain](https://github.com/langchain-ai/langchain
 
 ## What's New
 
-**v0.21.0** — streaming structured output, aligned with Python's `with_structured_output`:
+**v0.22.0** — SDK catch-up (core 1.9.8, checkpoint-postgres 3.3.1, deepagents 0.7.58, langgraph-redis 0.7.0) plus a Redis store:
 
-- **Streaming structured output everywhere**: both methods — `function_calling` tool forcing and `json_schema` native — stream with cumulative partial parsing: progressive values as chunks arrive, stop reasons and refusals checked at stream end. Covers anthropic, openai, gemini and ollama, with `language.StructuredStreamer` as the dispatch point and a transparent fallback to plain `Stream`.
-- **Refusal semantics end to end**: `OpenAIRefusalError` (a `ModelRefusalError`) is raised from the invoke, stream and include_raw faces on refusals and `content_filter` finishes, on both OpenAI APIs.
-- **partners/anthropic**: the `json_schema` method via `output_config`; forced tool_choice withheld on the models that reject it, on every face; thinking-enabled structured output matches Python wire-for-wire (no tool_choice, verbatim warnings, the admonition on missing tool calls).
-- **langchain/agents**: structured output parsing runs inside the `wrap_model_call` chain (Python's `_handle_model_output` mirrored), so middleware can capture and retry ToolStrategy parse failures — Python's structured-output retry tests ported in full.
-- **include_raw streaming** folds to exactly one final envelope with errors in `ParsingError`, audited against Python's actual stream behavior (a registered divergence).
-- The coverage gate widens to 26 packages (all ≥95%, merged total 96.0%), and seven audited divergences are registered in DIVERGENCES.md.
+- **langgraph/store/redis**: a `store.Store` on plain Redis — one HASH per item, serde-typed values, SCAN plus in-process filtering and brute-force cosine semantic search; upstream 0.7.0 semantics absorbed (filter-before-limit, full-read matching, case-sensitive reads, TTL with refresh), no RedisJSON or FT.\* required.
+- **Prune everywhere, delta-aware**: the dependency-closure algorithm now backs memory, sqlite and redis (not just postgres), and every saver gains `WithKeepLast(n)` — keep_last overrides strategy, 0 clears, empty thread lists error. sqlite/redis also persist `counters_since_delta_snapshot` (resume no longer restarts delta snapshot cadence).
+- **core/messages**: message dicts keep their declared fields (upstream #42696) — a dumped AIMessage round-trips with its usage counts instead of losing them to dropped keys, with malformed values raising a typed `*FieldValidationError`.
+- **deepagents** (→ 0.7.58): CRLF-faithful editing, grep `ignore_case` via the `OptionedGrep` capability interface, local search honoring `.gitignore`/`.git/info/exclude`/user-level ignore files, NUL-path rejection, and tool descriptions de-offloaded and aligned upstream.
+- Judged N/A with evidence: `BaseTool.args` empty-properties default (Go access is nil-safe), httpx2 retry classification (Go's `DefaultRetryOn` is a documented divergence), model-profile refreshes (providers not carried). Twelve audited divergences registered in DIVERGENCES.md.
 
-See the [CHANGELOG](CHANGELOG.md) for the full history. Earlier milestones: v0.20.0 Python SDK catch-up (Opus 5.6 / Sonnet 5.6, transcript search text), v0.19.0 mainstream patterns (rate limiting, global cache, cached embeddings, self-query translators), v0.18.0 typed `StateGraph` facade, v0.15.0 deepagents MVP port.
+See the [CHANGELOG](CHANGELOG.md) for the full history. Earlier milestones: v0.21.0 streaming structured output, v0.20.0 Python SDK catch-up (Opus 5.6 / Sonnet 5.6, transcript search text), v0.19.0 mainstream patterns (rate limiting, global cache, cached embeddings, self-query translators), v0.18.0 typed `StateGraph` facade.
 
 ---
 

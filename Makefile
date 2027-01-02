@@ -1,4 +1,4 @@
-.PHONY: test test-sqlite test-postgres test-redis test-integration vet-integration check-dep-alignment fmt-check coverage coverage-html docs-validate examples-validate examples-clean examples/validate examples/clean
+.PHONY: test test-sqlite test-postgres test-redis test-store-redis test-integration vet-integration check-dep-alignment fmt-check coverage coverage-html docs-validate examples-validate examples-clean examples/validate examples/clean
 
 ## Statement-coverage gate for the 2026-09 parity catch-up packages.
 ## COVERAGE_THRESHOLD is the per-package red line in percent (>= passes).
@@ -98,6 +98,12 @@ test-postgres:
 test-redis:
 	cd langgraph/checkpoint/redis && go test ./...
 
+## Run the nested Redis store module's tests (its own go.mod; the Store twin
+## of test-redis). Fully offline: tests run against miniredis, no Redis
+## server needed.
+test-store-redis:
+	cd langgraph/store/redis && go test ./...
+
 ## Run integration tests against real providers.
 ## Requires a .env file (copy .env.example) with at least one *_ENABLED=1.
 test-integration:
@@ -135,7 +141,8 @@ check-dep-alignment:
 	@set -e; \
 	for pair in \
 		"langgraph/checkpoint/postgres/go.mod github.com/jackc/pgx/v5" \
-		"langgraph/checkpoint/redis/go.mod github.com/redis/go-redis/v9"; do \
+		"langgraph/checkpoint/redis/go.mod github.com/redis/go-redis/v9" \
+		"langgraph/store/redis/go.mod github.com/redis/go-redis/v9"; do \
 		set -- $$pair; nested=$$1; dep=$$2; \
 		root_ver=$$(awk -v d="$$dep" '$$1==d {print $$2}' go.mod); \
 		nested_ver=$$(awk -v d="$$dep" '$$1==d {print $$2}' $$nested); \

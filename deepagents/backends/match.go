@@ -95,9 +95,30 @@ type GrepLine struct {
 // does not match the line "abc". A maxCount of zero or less is treated as
 // unlimited; a positive maxCount stops the scan after that many matches.
 func GrepLines(content, pattern string, maxCount int) []GrepLine {
+	return grepLinesFold(content, pattern, maxCount, false)
+}
+
+// grepLinesFold is GrepLines with the ignore_case switch of
+// grep_matches_from_files in the Python reference, deepagents/backends/
+// utils.py:1228-1235 (127004a5f): with ignoreCase both the pattern and every
+// scanned line fold case before the containment check. Folding lowers both
+// sides with Go's Unicode simple mapping — the same simple-folding family
+// upstream's ripgrep engine uses, which (unlike Python's str.casefold) does
+// not expand characters such as ß to ss; the divergence is the one upstream
+// already tolerates between its two engines (deepagents/backends/
+// filesystem.py:741-743).
+func grepLinesFold(content, pattern string, maxCount int, ignoreCase bool) []GrepLine {
+	needle := pattern
+	if ignoreCase {
+		needle = strings.ToLower(pattern)
+	}
 	var matches []GrepLine
 	for i, line := range strings.Split(content, "\n") {
-		if !strings.Contains(line, pattern) {
+		haystack := line
+		if ignoreCase {
+			haystack = strings.ToLower(line)
+		}
+		if !strings.Contains(haystack, needle) {
 			continue
 		}
 		matches = append(matches, GrepLine{LineNumber: i + 1, Text: line})
