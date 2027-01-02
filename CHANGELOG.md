@@ -4,6 +4,39 @@ All notable changes to this project. Format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [0.22.0] - 2027-01-02
+
+The SDK catch-up wave: langchain-core 1.9.6 → 1.9.8, langgraph's
+checkpoint-postgres 3.3.1, deepagents 0.7.45 → 0.7.58, and langgraph-redis
+0.5.2 → 0.7.0. Each upstream delta was audited against this port and the
+portable fixes and features landed; three changes were judged N/A with
+evidence (the `BaseTool.args` empty-properties default — Go's property
+access is comma-ok nil-safe with no `.args` accessor; the httpx2 retry
+classification — Go's `DefaultRetryOn` is a documented retry-everything
+divergence; the model-profile data refreshes — providers this port carries
+no profile data for). Plus one new surface of this port's own: a Redis
+store on the plain-Redis model. Twelve audited divergences registered.
+
+### Added
+
+- langgraph/store/redis: a `store.Store` implementation on plain Redis — one HASH per item (`store:{ns}:{key}`) with serde-typed values and per-field vectors, SCAN plus in-process filtering and ranking, no RedisJSON or FT.\* commands (runs on any Redis-compatible server, miniredis included). Upstream 0.7.0 semantics absorbed: filter operators apply before ranking and limit, list_namespaces and search read every candidate then match, matching is byte-exact and case-sensitive, TTL is native EXPIRE with refresh-on-read and rows expiring mid-scan are skipped, and semantic search brute-force cosine-ranks field vectors with scoreless items padding the tail (documented bound ~10⁴–10⁵ items per prefix; the upgrade path is a RediSearch-backed implementation of the same interface). Wired into the storetest conformance suites.
+- langgraph/checkpoint: delta-aware prune with `keep_last` on every saver — a shared dependency-closure walk (the postgres reference algorithm from #10351) now backs memory, sqlite and redis instead of naive keep-latest-per-namespace, keeping each delta channel's rebuild chain back to its last snapshot, re-parenting kept checkpoints idempotently and stamping zero counters on the oldest kept for the next prune's name discovery. `Saver.Prune` gains a variadic `PruneOption` with `WithKeepLast(n)` on all four savers (upstream langgraph-redis only), following `_resolve_prune_keep_last`: keep_last overrides strategy, 0 clears, negative errors.
+- deepagents: grep `ignore_case` (upstream 127004a5f) through the `OptionedGrep` capability interface — probed by type assertion like `Deleter`, both built-in backends implement it, and the tool schema exposes the parameter only when the backend supports it (older backends silently stay case-sensitive, as upstream's signature probe does); local search honors ignore files (12d8e47ab's `--no-require-git` semantics) through a self-built cascade — per-directory `.gitignore`, `.git/info/exclude`, the user-level ignore file, VCS directories skipped unconditionally, gitignore-standard pattern subset; `NormalizePath` rejects NUL bytes (2d5ed5e74).
+
+### Fixed
+
+- core/messages: message dicts keep their declared fields (upstream #42696, core 1.9.8). `messageFromDict` now routes the Message struct's declared fields (usage_metadata, invalid_tool_calls, artifact, provider_native_event, content_blocks) into the struct instead of silently dropping unknown keys — a dumped AIMessage round-trips with its usage counts. Everything else lands in additional_kwargs, merged with the dict's nested additional_kwargs without hoisting; developer dicts carry the `__openai_role__` marker; the unconsumed role/type key stays in additional_kwargs; malformed field values raise the new typed `*FieldValidationError` instead of zero-filling.
+- langgraph/checkpoint/postgres: prune supports DeltaChannel threads (upstream #10351, checkpoint-postgres 3.3.1) — channel names come from the counters-since-delta-snapshot metadata keys and `__delta_snapshot__` blob markers, the retention window keeps what the head checkpoint reads back to each channel's last snapshot, kept checkpoints are re-parented idempotently and freed blobs collected. The saver also persists `Metadata.CountersSinceDeltaSnapshot`, which the resume path reads to restore cadence — previously dropped on both write and read. sqlite and redis gain the same persistence in this wave.
+- deepagents: CRLF-faithful editing (upstream 2cb1fa67a) — `performStringReplacement` retries on LF-normalized text and writes inserted newlines back as CRLF for CRLF-only files, instead of rewriting the whole file LF; StateBackend grep normalizes stored content so line text no longer carries trailing `\r`.
+- deepagents: tool descriptions no longer promise offload (read_file/grep dropped the large-tool-result sentences for the deferred offload face) and align to upstream wording — ls collapses to "Lists the entries in a directory.".
+
+### Changed
+
+- langgraph/checkpoint: prune validation follows upstream 0.7.0 — an empty thread_ids list or an unknown strategy now errors instead of silently no-op'ing, and cyclic checkpoint ancestry raises on memory/sqlite/redis (postgres keeps its upstream stop-at-the-cycle window; the shared contract pins the head-rebuild safety property either way).
+- deepagents: the ignore-case folding uses `strings.ToLower` rather than `str.casefold` (matching the ripgrep engine upstream declares primary), and the ignore-file awareness is a self-built gitignore subset — both registered in DIVERGENCES.md with their boundaries.
+- DIVERGENCES.md: twelve audited entries from this wave (ignore-case mechanism and folding, the gitignore subset, de-offloaded descriptions, NUL-path quoting, the unportable clip; the cyclic-ancestry split, the newly persisted counters field and its upgrade caveat, per-wire delta-name discovery, lexicographic `before=`, keep_last unified across four savers, transcripts left to DeleteThread; and the Redis store's plain-Redis model with nine pinned consequences).
+- Makefile: `test-store-redis` runs the new store module; `check-dep-alignment` covers it.
+
 ## [0.21.0] - 2027-01-01
 
 The streaming structured output wave. Python's `with_structured_output`
