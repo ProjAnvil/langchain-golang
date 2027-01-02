@@ -457,10 +457,11 @@ func (b *StateBackend) Write(ctx context.Context, vpath string, content string) 
 // files refuse text edits, replacement validation and error messages come
 // from perform_string_replacement (deepagents/backends/utils.py), and a
 // successful edit preserves the creation timestamp while restamping the
-// modification time. Unlike FilesystemBackend.Edit, content and search
-// strings are matched verbatim without newline normalization — the reference
-// edits the in-memory string as stored, and there is no disk read to
-// universal-newline.
+// modification time. Content is the in-memory string as stored and is passed
+// to the shared two-stage matcher verbatim — like the reference's state
+// backend, there is no disk read to universal-newline, but an old_string that
+// only matches after LF normalization still edits CRLF/CR content in place
+// while preserving the stored line endings.
 func (b *StateBackend) Edit(ctx context.Context, vpath string, oldString, newString string, replaceAll bool) (EditResult, error) {
 	v, err := b.view(ctx)
 	if err != nil {
@@ -582,7 +583,7 @@ func (b *StateBackend) Glob(ctx context.Context, vpath string, pattern string) (
 
 // Grep searches for pattern as a literal substring in stored files under
 // path, mirroring grep() in the Python reference, deepagents/backends/
-// state.py:280-290, which routes through grep_matches_from_files
+// state.py:280-291, which routes through grep_matches_from_files
 // (deepagents/backends/utils.py): the search root scopes by subtree or exact
 // file key, the include glob filters by the shared include-glob contract (the
 // same includeGlobMatches helper as FilesystemBackend.Grep — see Glob),
@@ -595,6 +596,15 @@ func (b *StateBackend) Glob(ctx context.Context, vpath string, pattern string) (
 // unnormalizable search path is swallowed to empty matches, matching the
 // reference's swallowed ValueError.
 func (b *StateBackend) Grep(ctx context.Context, pattern string, vpath string, glob string, maxCount int) (GrepResult, error) {
+	return b.GrepWithOptions(ctx, pattern, vpath, glob, maxCount, GrepOptions{})
+}
+
+// GrepWithOptions is Grep with the optional GrepOptions, mirroring the
+// ignore_case keyword the reference forwards into grep_matches_from_files
+// (deepagents/backends/utils.py:1198, 1228): with opts.IgnoreCase the
+// pattern and the scanned lines fold case before the literal containment
+// check.
+func (b *StateBackend) GrepWithOptions(ctx context.Context, pattern, vpath, glob string, maxCount int, opts GrepOptions) (GrepResult, error) {
 	v, err := b.view(ctx)
 	if err != nil {
 		return GrepResult{}, err
@@ -627,7 +637,12 @@ func (b *StateBackend) Grep(ctx context.Context, pattern string, vpath string, g
 				break
 			}
 		}
-		lines := GrepLines(meta.Content, pattern, remaining)
+		// Line endings are normalized before the line scan, mirroring
+		// grep_matches_from_files (2cb1fa67a, deepagents/backends/utils.py:
+		// 1233) splitting on "\n" after _normalize_newlines: matched line
+		// text never carries a trailing CR even though state may store CRLF
+		// or CR content verbatim.
+		lines := grepLinesFold(normalizeLineEndings(meta.Content), pattern, remaining, opts.IgnoreCase)
 		if len(lines) == 0 {
 			continue
 		}

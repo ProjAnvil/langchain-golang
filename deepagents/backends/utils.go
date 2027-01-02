@@ -17,6 +17,9 @@ import (
 //     traversal, even when it would resolve inside the root (so "/a/../b" is
 //     rejected, not resolved to "/b") — matching the upstream security
 //     semantics; substrings like the ".." in "foo..bar.txt" are fine
+//   - a path containing a NUL character is rejected (2d5ed5e74, 0.7.54:
+//     upstream's os calls would raise "embedded null character" mid-run
+//     otherwise)
 //   - Windows absolute paths such as "C:/..." or "C:\\..." are rejected
 //   - '.' and duplicate-slash segments are resolved, and relative results
 //     are rooted with a leading '/' (so "." and "" normalize to "/.")
@@ -25,8 +28,16 @@ import (
 // os.path.normpath preserves exactly two leading slashes ("//a" stays "//a"),
 // while this port collapses duplicate leading slashes ("//a" -> "/a"), which
 // is more robust against malformed tool input. Errors carry the upstream
-// invalid_path code and the upstream ValueError wording.
+// invalid_path code and the upstream ValueError wording, except that the
+// NUL-case renders the offending path with Go's %q (double quotes) instead
+// of Python's repr (single quotes).
 func NormalizePath(p string) (string, error) {
+	if strings.IndexByte(p, 0) >= 0 {
+		return "", &Error{
+			Code:    ErrInvalidPath,
+			Message: fmt.Sprintf("Path contains a null character: %q", p),
+		}
+	}
 	posix := strings.ReplaceAll(p, "\\", "/")
 	if strings.HasPrefix(p, "~") || hasDotDotComponent(posix) {
 		return "", &Error{

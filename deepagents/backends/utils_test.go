@@ -31,6 +31,9 @@ func TestNormalizePath(t *testing.T) {
 		{"tilde prefix rejected", "~/secret.txt", "", true},
 		{"windows drive rejected", "D:/data/file.txt", "", true},
 		{"windows drive with backslashes rejected", "C:\\Users\\file.txt", "", true},
+		// 2d5ed5e74 (0.7.54): a NUL byte is refused outright instead of
+		// reaching the OS layer ("embedded null character in path").
+		{"null character rejected", "/src/a\x00b.ts", "", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -56,6 +59,106 @@ func TestNormalizePath(t *testing.T) {
 			}
 			if got != tt.want {
 				t.Errorf("NormalizePath(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestNormalizePathNullCharacterMessage pins the upstream refusal wording for
+// the NUL case ("null character"), from the parametrized case
+// ("/src/a\x00b.ts", "null character") in libs/deepagents/tests/unit_tests/
+// backends/test_utils.py (2d5ed5e74). The path renders with Go's %q (double
+// quotes) rather than Python's repr (single quotes).
+func TestNormalizePathNullCharacterMessage(t *testing.T) {
+	_, err := NormalizePath("/src/a\x00b.ts")
+	if err == nil {
+		t.Fatal("NormalizePath with NUL byte: want error, got nil")
+	}
+	if !strings.Contains(err.Error(), "null character") {
+		t.Errorf("error %q does not mention %q", err.Error(), "null character")
+	}
+}
+
+// TestPerformStringReplacementCRLF ports the CRLF-fidelity cases added to
+// TestPerformStringReplacement by 2cb1fa67a (libs/deepagents/tests/
+// unit_tests/backends/test_utils.py:531-553).
+func TestPerformStringReplacementCRLF(t *testing.T) {
+	tests := []struct {
+		name            string
+		content         string
+		oldString       string
+		newString       string
+		replaceAll      bool
+		wantContent     string
+		wantOccurrences int
+		wantErrContains string
+	}{
+		{
+			// test_crlf_content_matches_lf_old_string_and_keeps_crlf:
+			// old_string copied from an LF-normalized read edits a CRLF
+			// file in place, keeping its line endings.
+			name:            "crlf content matches lf old string and keeps crlf",
+			content:         "a\r\nb\r\nc\r\n",
+			oldString:       "a\nb\n",
+			newString:       "a\nB\nnew\n",
+			wantContent:     "a\r\nB\r\nnew\r\nc\r\n",
+			wantOccurrences: 1,
+		},
+		{
+			// test_mixed_line_endings_match_and_become_lf
+			name:            "mixed line endings match and become lf",
+			content:         "a\r\nb\nc\rd",
+			oldString:       "b\nc\n",
+			newString:       "X\n",
+			wantContent:     "a\nX\nd",
+			wantOccurrences: 1,
+		},
+		{
+			// test_exact_match_keeps_mixed_line_endings: an edit that
+			// matches the raw text leaves untouched lines as they were.
+			name:            "exact match keeps mixed line endings",
+			content:         "a\r\nb\nc\rd\n",
+			oldString:       "d",
+			newString:       "D",
+			wantContent:     "a\r\nb\nc\rD\n",
+			wantOccurrences: 1,
+		},
+		{
+			// test_exact_match_in_crlf_file_inserts_crlf
+			name:            "exact match in crlf file inserts crlf",
+			content:         "a\r\nb\r\n",
+			oldString:       "b",
+			newString:       "b\nc",
+			wantContent:     "a\r\nb\r\nc\r\n",
+			wantOccurrences: 1,
+		},
+		{
+			// test_crlf_duplicates_count_as_ambiguous
+			name:            "crlf duplicates count as ambiguous",
+			content:         "x\r\ny\r\nx\r\ny\r\n",
+			oldString:       "x\ny",
+			newString:       "z",
+			wantErrContains: "appears 2 times",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gotContent, occurrences, err := performStringReplacement(tt.content, tt.oldString, tt.newString, tt.replaceAll)
+			if tt.wantErrContains != "" {
+				if err == nil {
+					t.Fatalf("performStringReplacement = (%q, %d), want error containing %q", gotContent, occurrences, tt.wantErrContains)
+				}
+				if !strings.Contains(err.Error(), tt.wantErrContains) {
+					t.Errorf("error %q does not contain %q", err.Error(), tt.wantErrContains)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("performStringReplacement unexpected error: %v", err)
+			}
+			if gotContent != tt.wantContent || occurrences != tt.wantOccurrences {
+				t.Errorf("performStringReplacement = (%q, %d), want (%q, %d)",
+					gotContent, occurrences, tt.wantContent, tt.wantOccurrences)
 			}
 		})
 	}

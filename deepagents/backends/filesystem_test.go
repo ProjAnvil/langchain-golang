@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -13,10 +15,13 @@ import (
 )
 
 // Compile-time checks: FilesystemBackend implements Backend and Deleter
-// (upstream FilesystemBackend satisfies BackendProtocol and supports delete).
+// (upstream FilesystemBackend satisfies BackendProtocol and supports delete),
+// plus the optional OptionedGrep capability (the reference's grep accepting
+// the ignore_case keyword).
 var (
-	_ Backend = (*FilesystemBackend)(nil)
-	_ Deleter = (*FilesystemBackend)(nil)
+	_ Backend      = (*FilesystemBackend)(nil)
+	_ Deleter      = (*FilesystemBackend)(nil)
+	_ OptionedGrep = (*FilesystemBackend)(nil)
 )
 
 // newTestBackend returns a FilesystemBackend over a fresh temp directory.
@@ -540,7 +545,11 @@ func TestFilesystemBackendCRLFNormalization(t *testing.T) {
 		}
 	})
 
-	t.Run("edit matches lf pattern in crlf file and stores lf", func(t *testing.T) {
+	// Port of test_edit_preserves_crlf_line_endings (2cb1fa67a, libs/
+	// deepagents/tests/unit_tests/backends/test_filesystem_backend.py):
+	// a one-line edit driven by the LF text `read` returns must not
+	// rewrite every line of a CRLF file to LF.
+	t.Run("edit matches lf pattern in crlf file and keeps crlf", func(t *testing.T) {
 		b, root := newTestBackend(t)
 		mustWriteFile(t, root, "f.txt", "one\r\ntwo\r\n")
 		res, err := b.Edit(ctx, "/f.txt", "one\ntwo", "ONE\nTWO", false)
@@ -551,20 +560,23 @@ func TestFilesystemBackendCRLFNormalization(t *testing.T) {
 			t.Errorf("Replaced = %d, want 1", res.Replaced)
 		}
 		got, _ := os.ReadFile(filepath.Join(root, "f.txt"))
-		if string(got) != "ONE\nTWO\n" {
-			t.Errorf("on-disk content = %q, want %q", got, "ONE\nTWO\n")
+		if string(got) != "ONE\r\nTWO\r\n" {
+			t.Errorf("on-disk content = %q, want %q", got, "ONE\r\nTWO\r\n")
 		}
 	})
 
-	t.Run("edit rewrites whole file as lf", func(t *testing.T) {
+	// The former "edit rewrites whole file as lf" expectation is gone with
+	// 2cb1fa67a: an exact, newline-free replacement leaves untouched CRLF
+	// lines as they were.
+	t.Run("edit keeps crlf endings when replacing one line", func(t *testing.T) {
 		b, root := newTestBackend(t)
 		mustWriteFile(t, root, "f.txt", "keep\r\nswap\r\n")
 		if _, err := b.Edit(ctx, "/f.txt", "swap", "X", false); err != nil {
 			t.Fatalf("Edit: %v", err)
 		}
 		got, _ := os.ReadFile(filepath.Join(root, "f.txt"))
-		if string(got) != "keep\nX\n" {
-			t.Errorf("on-disk content = %q, want %q", got, "keep\nX\n")
+		if string(got) != "keep\r\nX\r\n" {
+			t.Errorf("on-disk content = %q, want %q", got, "keep\r\nX\r\n")
 		}
 	})
 
@@ -600,6 +612,10 @@ func TestFilesystemBackendCRLFNormalization(t *testing.T) {
 }
 
 func TestFilesystemBackendGrep(t *testing.T) {
+	// The grep walk now consults ignore files (gitignore.go); point the
+	// global layer at an empty config dir so the user's own excludes file
+	// cannot perturb these expectations.
+	isolateIgnoreEnv(t)
 	b, root := newTestBackend(t)
 	mustWriteFile(t, root, ".github/h.txt", "needle gh\n")
 	mustWriteFile(t, root, ".hid.txt", "needle hidden\n")
@@ -761,4 +777,200 @@ func TestFilesystemBackendStoresLoneSurrogatesAsReplacementCharacters(t *testing
 			t.Errorf("on-disk content of %s is not valid UTF-8", path)
 		}
 	}
+}
+
+// isolateIgnoreEnv points the walk's global ignore surface at a fresh empty
+// config dir, so the user's real ~/.config/git/ignore cannot perturb the
+// results.
+func isolateIgnoreEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+}
+
+// TestFilesystemBackendGrepIgnoreCase ports
+// test_grep_ignore_case_python_fallback (127004a5f, libs/deepagents/tests/
+// unit_tests/backends/test_filesystem_backend.py:908-920): ignore_case finds
+// every capitalization; the default search stays case-sensitive.
+func TestFilesystemBackendGrepIgnoreCase(t *testing.T) {
+	isolateIgnoreEnv(t)
+	ctx := context.Background()
+	b, root := newTestBackend(t)
+	mustWriteFile(t, root, "doc.txt", "break costs\nBreak Costs\nBREAK COSTS\nunrelated\n")
+
+	sensitive, err := b.Grep(ctx, "BREAK COSTS", "/", "", 0)
+	if err != nil {
+		t.Fatalf("Grep: %v", err)
+	}
+	if len(sensitive.Matches) != 1 || sensitive.Matches[0].Lines[0].Text != "BREAK COSTS" {
+		t.Errorf("case-sensitive matches = %+v, want [BREAK COSTS]", sensitive.Matches)
+	}
+
+	folded, err := b.GrepWithOptions(ctx, "BREAK COSTS", "/", "", 0, GrepOptions{IgnoreCase: true})
+	if err != nil {
+		t.Fatalf("GrepWithOptions: %v", err)
+	}
+	var texts []string
+	for _, fm := range folded.Matches {
+		for _, l := range fm.Lines {
+			texts = append(texts, l.Text)
+		}
+	}
+	sort.Strings(texts)
+	want := []string{"BREAK COSTS", "Break Costs", "break costs"}
+	if !slices.Equal(texts, want) {
+		t.Errorf("folded texts = %v, want %v", texts, want)
+	}
+}
+
+// TestFilesystemGrepHonorsIgnoreFiles pins the ignore-file cascade of the
+// local search walk, the port's stand-in for ripgrep's --hidden
+// --no-require-git ignore handling (12d8e47ab, deepagents/backends/
+// filesystem.py:1048-1054).
+func TestFilesystemGrepHonorsIgnoreFiles(t *testing.T) {
+	isolateIgnoreEnv(t)
+	ctx := context.Background()
+
+	grepPaths := func(t *testing.T, b *FilesystemBackend) []string {
+		t.Helper()
+		res, err := b.Grep(ctx, "needle", "/", "", 0)
+		if err != nil {
+			t.Fatalf("Grep: %v", err)
+		}
+		paths := make([]string, 0, len(res.Matches))
+		for _, fm := range res.Matches {
+			paths = append(paths, fm.Path)
+		}
+		sort.Strings(paths)
+		return paths
+	}
+
+	t.Run("self-ignoring venv outside a git repository", func(t *testing.T) {
+		// Port of test_ripgrep_honors_gitignore_outside_a_git_repository
+		// (12d8e47ab, libs/deepagents/tests/unit_tests/backends/
+		// test_filesystem_backend.py:1089-1104): a .venv/ that ignores
+		// itself with its own .gitignore stays out of the results where
+		// there is no repository, while dot-directories are searched.
+		b, root := newTestBackend(t)
+		mustWriteFile(t, root, "src/app.py", "needle\n")
+		mustWriteFile(t, root, ".github/workflows/ci.yml", "needle\n")
+		mustWriteFile(t, root, ".venv/.gitignore", "*\n")
+		mustWriteFile(t, root, ".venv/lib/site-packages/pkg/mod.py", "needle\n")
+
+		if got := grepPaths(t, b); !slices.Equal(got, []string{"/.github/workflows/ci.yml", "/src/app.py"}) {
+			t.Errorf("paths = %v, want [/.github/workflows/ci.yml /src/app.py]", got)
+		}
+	})
+
+	t.Run("negation re-includes within one file", func(t *testing.T) {
+		b, root := newTestBackend(t)
+		mustWriteFile(t, root, ".gitignore", "*.log\n!keep.log\n")
+		mustWriteFile(t, root, "drop.log", "needle\n")
+		mustWriteFile(t, root, "keep.log", "needle\n")
+
+		if got := grepPaths(t, b); !slices.Equal(got, []string{"/keep.log"}) {
+			t.Errorf("paths = %v, want [/keep.log]", got)
+		}
+	})
+
+	t.Run("directory-only pattern prunes directories but not namesake files", func(t *testing.T) {
+		// "build/" matches only directories, at any depth: the build/
+		// directories are pruned while plain files named build are still
+		// searched.
+		b, root := newTestBackend(t)
+		mustWriteFile(t, root, ".gitignore", "build/\n")
+		mustWriteFile(t, root, "build/inside.txt", "needle\n")
+		mustWriteFile(t, root, "a/build", "needle\n")
+		mustWriteFile(t, root, "a/other.txt", "needle\n")
+
+		if got := grepPaths(t, b); !slices.Equal(got, []string{"/a/build", "/a/other.txt"}) {
+			t.Errorf("paths = %v, want [/a/build /a/other.txt]", got)
+		}
+	})
+
+	t.Run("anchored pattern matches only at the ignore file's directory", func(t *testing.T) {
+		b, root := newTestBackend(t)
+		mustWriteFile(t, root, ".gitignore", "/top.log\n")
+		mustWriteFile(t, root, "top.log", "needle\n")
+		mustWriteFile(t, root, "sub/top.log", "needle\n")
+
+		if got := grepPaths(t, b); !slices.Equal(got, []string{"/sub/top.log"}) {
+			t.Errorf("paths = %v, want [/sub/top.log]", got)
+		}
+	})
+
+	t.Run("deeper gitignore overrides a shallower ignore", func(t *testing.T) {
+		b, root := newTestBackend(t)
+		mustWriteFile(t, root, ".gitignore", "*.log\n")
+		mustWriteFile(t, root, "sub/.gitignore", "!keep.log\n")
+		mustWriteFile(t, root, "sub/keep.log", "needle\n")
+		mustWriteFile(t, root, "sub/drop.log", "needle\n")
+
+		if got := grepPaths(t, b); !slices.Equal(got, []string{"/sub/keep.log"}) {
+			t.Errorf("paths = %v, want [/sub/keep.log]", got)
+		}
+	})
+
+	t.Run("repository exclude file applies below the .git directory", func(t *testing.T) {
+		b, root := newTestBackend(t)
+		mustWriteFile(t, root, ".git/info/exclude", "excluded.txt\n")
+		mustWriteFile(t, root, "excluded.txt", "needle\n")
+		mustWriteFile(t, root, "included.txt", "needle\n")
+
+		if got := grepPaths(t, b); !slices.Equal(got, []string{"/included.txt"}) {
+			t.Errorf("paths = %v, want [/included.txt]", got)
+		}
+	})
+
+	t.Run("version-control directories are never searched", func(t *testing.T) {
+		// Mirrors the !.git family of globs upstream passes to ripgrep
+		// (_RIPGREP_EXCLUDED_DIRS, deepagents/backends/filesystem.py:68).
+		b, root := newTestBackend(t)
+		mustWriteFile(t, root, ".git/config", "needle\n")
+		mustWriteFile(t, root, ".hg/store", "needle\n")
+		mustWriteFile(t, root, ".svn/entries", "needle\n")
+		mustWriteFile(t, root, ".jj/workspace", "needle\n")
+		mustWriteFile(t, root, "real.txt", "needle\n")
+
+		if got := grepPaths(t, b); !slices.Equal(got, []string{"/real.txt"}) {
+			t.Errorf("paths = %v, want [/real.txt]", got)
+		}
+	})
+
+	t.Run("user-level excludes file applies as the lowest layer", func(t *testing.T) {
+		xdg := t.TempDir()
+		t.Setenv("XDG_CONFIG_HOME", xdg)
+		t.Setenv("HOME", t.TempDir())
+		if err := os.MkdirAll(filepath.Join(xdg, "git"), 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(xdg, "git", "ignore"), []byte("globalskip.txt\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+
+		b, root := newTestBackend(t)
+		mustWriteFile(t, root, "globalskip.txt", "needle\n")
+		mustWriteFile(t, root, "kept.txt", "needle\n")
+
+		res, err := b.Grep(ctx, "needle", "/", "", 0)
+		if err != nil {
+			t.Fatalf("Grep: %v", err)
+		}
+		if len(res.Matches) != 1 || res.Matches[0].Path != "/kept.txt" {
+			t.Errorf("matches = %+v, want only /kept.txt", res.Matches)
+		}
+	})
+
+	t.Run("ignored directory blocks re-inclusion below it", func(t *testing.T) {
+		// git semantics: no negation can re-include a file whose parent
+		// directory is excluded (the walk never descends into it).
+		b, root := newTestBackend(t)
+		mustWriteFile(t, root, ".gitignore", "cache/\n!cache/keep.txt\n")
+		mustWriteFile(t, root, "cache/keep.txt", "needle\n")
+		mustWriteFile(t, root, "other.txt", "needle\n")
+
+		if got := grepPaths(t, b); !slices.Equal(got, []string{"/other.txt"}) {
+			t.Errorf("paths = %v, want [/other.txt]", got)
+		}
+	})
 }

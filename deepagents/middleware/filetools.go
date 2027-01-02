@@ -27,17 +27,23 @@ import (
 // Tool descriptions, verbatim from the Python reference constants in
 // deepagents/middleware/filesystem.py:1569-1670. The read_file description is
 // the text-only variant of _READ_FILE_TOOL_DESCRIPTION_TEMPLATE (first_line
-// "By default, it reads up to 1000 lines...", #8081); the port has no video
-// support. The edit_file description drops the incorrect "this tool errors
-// otherwise" claim (#7823).
-// The grep description is the without-execute variant
+// "By default, it reads up to 1000 lines...", #8081; the "page through large
+// files" guidance sentence is dropped per 910eca491, 0.7.45); the port has no
+// video support. The edit_file description drops the incorrect "this tool
+// errors otherwise" claim (#7823). The ls description drops the "almost
+// ALWAYS use this tool first" pressure sentence and the read_file
+// description drops the large-tool-result offload bullet: this port has no
+// offload surface (upstream defers it behind D4), so the tool text must not
+// promise one. The grep description is the without-execute variant
 // (_GREP_TOOL_DESCRIPTION_WITHOUT_EXECUTE): the port has no execute tool to
 // point regex users at, so the fallback bullet is dropped, exactly as the
-// reference drops it when execute is unavailable.
+// reference drops it when execute is unavailable — and its closing sentence
+// about offloaded results under `/large_tool_results/` is dropped for the
+// same no-offload reason.
 const (
-	lsToolDescription = "Lists all files in a directory.\n\nThis is useful for exploring the filesystem and finding the right file to read or edit.\nYou should almost ALWAYS use this tool before using the read_file or edit_file tools."
+	lsToolDescription = "Lists the entries in a directory."
 
-	readFileToolDescription = "Reads a file from the filesystem. Assume any path the user provides is valid; reading a missing file returns an error.\n\nUsage:\n- By default, it reads up to 1000 lines starting from the beginning of the file. Use `offset`/`limit` to page through large files instead of reading them whole.\n- A status header, `@@ field | field | ... @@`, sits above the file content, and every line after it is verbatim file content. When content is truncated, there may be an explanation before the header. Never include the header when editing.\n- Speculatively batch multiple `read_file` calls in one response when several files may be useful.\n- An empty file returns a system-reminder warning in place of contents.\n- Large tool results may be offloaded to a file; the tool message gives the path. Read that path here, paging with `offset`/`limit`.\n- Images (`.png`, `.jpg`, etc.), audio, video, and PDFs return multimodal content blocks (https://docs.langchain.com/oss/python/langchain/messages#multimodal).\n- For images and PDFs, pagination via `offset`/`limit` is text-only - supply `file_path` only\n- Always read a file before editing it."
+	readFileToolDescription = "Reads a file from the filesystem. Assume any path the user provides is valid; reading a missing file returns an error.\n\nUsage:\n- By default, it reads up to 1000 lines starting from the beginning of the file.\n- A status header, `@@ field | field | ... @@`, sits above the file content, and every line after it is verbatim file content. When content is truncated, there may be an explanation before the header. Never include the header when editing.\n- Speculatively batch multiple `read_file` calls in one response when several files may be useful.\n- An empty file returns a system-reminder warning in place of contents.\n- Images (`.png`, `.jpg`, etc.), audio, video, and PDFs return multimodal content blocks (https://docs.langchain.com/oss/python/langchain/messages#multimodal).\n- For images and PDFs, pagination via `offset`/`limit` is text-only - supply `file_path` only\n- Always read a file before editing it."
 
 	writeFileToolDescription = "Writes content to a file. Creates the file if it does not exist; replaces it entirely if it does.\n\nUsage:\n- Use this tool when you intend to create a new file or replace the whole file. You do not need to read the file first.\n- Prefer to edit existing files (with the edit_file tool) over creating new ones when possible.\n"
 
@@ -45,9 +51,13 @@ const (
 
 	deleteToolDescription = "Deletes a file or directory from the filesystem.\n\nUsage:\n- Permanently removes the file or directory at the given absolute path.\n- Deleting a directory removes it and everything inside it, recursively. Prefer\n  deleting a directory in one call over deleting each file individually.\n- This cannot be undone, so only delete paths you are sure are no longer needed.\n"
 
-	globToolDescription = "Find files matching a glob pattern, returning absolute paths.\n\nSupports `*` (any characters within a path segment), `**` (any directories), `?` (single character), `[abc]` (one character from a set), and `{a,b}` (alternatives), e.g. `*.py`, `src/**/*.py`, `*.{yml,yaml}`.\n\nA pattern without `/` matches the file name at any depth under the search root (`*.py` matches `src/app/main.py`). A pattern containing `/` matches the search-root-relative path (`src/**/*.py`). A leading `/` anchors to search root (`/*.py` matches only top-level Python files).\n\nLeading-dot names are only matched when the pattern segment itself starts with `.` (use `.env`, or `.github/**/*.yml`). Because `**` will not descend into dot-directories, the bare form `*.yml` is *broader* than `**/*.yml` and is usually what you want."
+	// globToolDescription aligns its leading-dot paragraph with the final
+	// GLOB_TOOL_DESCRIPTION wording (bcfceb14c and successor, deepagents/
+	// middleware/filesystem.py:1719-1725); the semantics it describes match
+	// this port's glob engine (MatchGlob).
+	globToolDescription = "Find files matching a glob pattern, returning absolute paths.\n\nSupports `*` (any characters within a path segment), `**` (any directories), `?` (single character), `[abc]` (one character from a set), and `{a,b}` (alternatives), e.g. `*.py`, `src/**/*.py`, `*.{yml,yaml}`.\n\nA pattern without `/` matches the file name at any depth under the search root (`*.py` matches `src/app/main.py`). A pattern containing `/` matches the search-root-relative path (`src/**/*.py`). A leading `/` anchors to search root (`/*.py` matches only top-level Python files).\n\nTo match a leading dot, start the pattern segment with a literal dot. Use `.env` or `.*env` to find `.env`; `*.env` only finds names like `prod.env`. Because `**` will not descend into dot-directories, the bare form `*.yml` is *broader* than `**/*.yml` and is usually what you want. Use `.github/**/*.yml` to search explicitly inside `.github`."
 
-	grepToolDescription = "Search for a LITERAL text pattern across files (NOT regex).\n\nThe pattern is matched verbatim: regex metacharacters are ordinary characters, not operators. To match any of several strings, run a separate grep for each; `grep(pattern=\"foo|bar\")` searches for the literal text \"foo|bar\", and `.*` or `\\.` match those characters literally.\n\nReturns matching files or content per `output_mode`. Offloaded large tool results live under the artifacts root (`/large_tool_results/` by default); grep that directory to search them when you do not know the exact path."
+	grepToolDescription = "Search for a LITERAL text pattern across files (NOT regex).\n\nThe pattern is matched verbatim: regex metacharacters are ordinary characters, not operators. To match any of several strings, run a separate grep for each; `grep(pattern=\"foo|bar\")` searches for the literal text \"foo|bar\", and `.*` or `\\.` match those characters literally.\n\nReturns matching files or content per `output_mode`."
 )
 
 // Schema field descriptions, verbatim from the Field(description=...) values
@@ -71,7 +81,7 @@ const (
 
 	deleteFilePathArgDescription = "Absolute path to the file to delete. Must be absolute, not relative."
 
-	globPatternArgDescription = "Glob pattern to match files (e.g., '*.py', '**/*.py', '/subdir/**/*.md'). A pattern without '/' matches the file name at any depth; a pattern containing '/' matches the search-root-relative path; a leading '/' anchors to the search root ('/*.py' matches only top-level files). Leading-dot names are excluded unless the pattern segment starts with '.', so prefer the bare form '*.py' over '**/*.py' -- '**' will not descend into dot-directories like '.github'."
+	globPatternArgDescription = "Glob pattern to match files (e.g., '*.py', '**/*.py', '/subdir/**/*.md'). A pattern without '/' matches the file name at any depth; a pattern containing '/' matches the search-root-relative path; a leading '/' anchors to the search root ('/*.py' matches only top-level files). Wildcards never match a leading dot, so write the dot to reach such names ('.env', '.github/**/*.yml'), and prefer the bare form '*.py' over '**/*.py' -- '**' will not descend into dot-directories like '.github'."
 	globPathArgDescription    = "Base directory to search from. Defaults to the backend's default root."
 
 	grepPatternArgDescription    = "Text pattern to search for (literal string, not regex)."
@@ -79,6 +89,11 @@ const (
 	grepGlobArgDescription       = "Glob pattern (NOT regex) limiting which files are searched (e.g. '*.py', '*.ts'). A pattern without '/' matches the file name at any depth; a pattern containing '/' matches the search-root-relative path (e.g. 'src/**/*.py'). This is an in-tool file filter, not a call to the separate glob tool. Brace expansion (e.g. '*.{ts,tsx}') is not supported on all backends; run a separate search per extension for reliable results."
 	grepOutputModeArgDescription = "Shape of the returned text. 'files_with_matches' (default): newline-separated matching file paths. 'content': matching lines grouped by file under a '<path>:' header, each line indented and formatted '<line_number>: <line text>' (only the matched line, no surrounding context). 'count': one '<path>: <match_count>' line per file."
 	grepMaxCountArgDescription   = "Optional cap on the total number of matches returned across all files. Leave unset to use the configured default. When the cap is hit, results are truncated and a note says so; narrow the pattern or path to see the rest."
+
+	// grepIgnoreCaseArgDescription mirrors the ignore_case field on
+	// GrepSchema (127004a5f, deepagents/middleware/filesystem.py:1638-1644).
+	grepIgnoreCaseArgDescription = "Match the pattern case-insensitively. Use it when you don't know how the text " +
+		"is capitalized, such as terms in prose or documents you haven't read."
 )
 
 // Read-window defaults, mirroring DEFAULT_READ_OFFSET/DEFAULT_READ_LIMIT,
@@ -863,17 +878,29 @@ func (m *FilesystemMiddleware) newGlobTool() (coretools.Func, error) {
 // output mode (_filter_grep_matches_by_permission, filesystem.py:818-833),
 // and format what remains per output_mode. An unrecognized output_mode falls
 // back to the default files_with_matches.
+//
+// The ignore_case argument is only exposed (schema) and forwarded (call)
+// when the backend implements backends.OptionedGrep, mirroring the
+// reference's GrepSchema-vs-_CaseSensitiveGrepSchema selection by
+// _method_accepts_ignore_case (127004a5f, filesystem.py:3095): backends
+// without the capability are searched case-sensitively through plain
+// Backend.Grep, exactly as upstream.
 func (m *FilesystemMiddleware) newGrepTool() (coretools.Func, error) {
+	optioned, backendTakesIgnoreCase := m.Backend.(backends.OptionedGrep)
+	args := map[string]schema.Schema{
+		"pattern":     schema.String(grepPatternArgDescription),
+		"path":        schema.String(grepPathArgDescription),
+		"glob":        schema.String(grepGlobArgDescription),
+		"output_mode": schema.Schema{"type": "string", "enum": []string{"files_with_matches", "content", "count"}, "description": grepOutputModeArgDescription},
+		"max_count":   schema.Integer(grepMaxCountArgDescription),
+	}
+	if backendTakesIgnoreCase {
+		args["ignore_case"] = schema.Boolean(grepIgnoreCaseArgDescription)
+	}
 	return coretools.NewFunc(
 		"grep",
 		grepToolDescription,
-		schema.Object(map[string]schema.Schema{
-			"pattern":     schema.String(grepPatternArgDescription),
-			"path":        schema.String(grepPathArgDescription),
-			"glob":        schema.String(grepGlobArgDescription),
-			"output_mode": schema.Schema{"type": "string", "enum": []string{"files_with_matches", "content", "count"}, "description": grepOutputModeArgDescription},
-			"max_count":   schema.Integer(grepMaxCountArgDescription),
-		}, "pattern"),
+		schema.Object(args, "pattern"),
 		func(ctx context.Context, input map[string]any) (coretools.Result, error) {
 			norm, err := normalizeToolPath(argString(input, "path"))
 			if err != nil {
@@ -895,10 +922,19 @@ func (m *FilesystemMiddleware) newGrepTool() (coretools.Func, error) {
 			}
 			searchCtx, cancel := context.WithTimeout(ctx, fsGrepTimeout)
 			defer cancel()
-			res, err := m.Backend.Grep(searchCtx,
-				argString(input, "pattern"), norm,
-				argString(input, "glob"),
-				maxCount)
+			var res backends.GrepResult
+			if backendTakesIgnoreCase {
+				res, err = optioned.GrepWithOptions(searchCtx,
+					argString(input, "pattern"), norm,
+					argString(input, "glob"),
+					maxCount,
+					backends.GrepOptions{IgnoreCase: argBool(input, "ignore_case", false)})
+			} else {
+				res, err = m.Backend.Grep(searchCtx,
+					argString(input, "pattern"), norm,
+					argString(input, "glob"),
+					maxCount)
+			}
 			if err != nil {
 				if errors.Is(err, context.DeadlineExceeded) {
 					return fsErrorResult(grepTimeoutMessage(fsGrepTimeout))

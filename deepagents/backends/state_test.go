@@ -967,3 +967,85 @@ func TestStateBackendStoresLoneSurrogatesAsReplacementCharacters(t *testing.T) {
 		t.Errorf("Read content = %q, want %q", res.Content, "\ufffd hi")
 	}
 }
+
+// TestStateBackendEditAcceptsReadTextOnCRLFFile ports
+// test_store_backend_edit_accepts_read_text_on_crlf_file (2cb1fa67a,
+// libs/deepagents/tests/unit_tests/backends/test_store_backend.py:814-825):
+// the LF text `read` returns edits a CRLF file, which keeps its line endings.
+func TestStateBackendEditAcceptsReadTextOnCRLFFile(t *testing.T) {
+	ctx, view, b := newStateCtx(nil)
+	if _, err := b.Write(ctx, "/main.py", "def main():\r\n    print('hi')\r\n    return 0\r\n"); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	shown, err := b.Read(ctx, "/main.py", 0, 100)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+
+	res, err := b.Edit(ctx, "/main.py", shown.Content, strings.ReplaceAll(shown.Content, "hi", "bye"), false)
+	if err != nil {
+		t.Fatalf("Edit: %v", err)
+	}
+	if res.Replaced != 1 {
+		t.Errorf("Replaced = %d, want 1", res.Replaced)
+	}
+	if got := view.Files()["/main.py"].Content; got != "def main():\r\n    print('bye')\r\n    return 0\r\n" {
+		t.Errorf("stored content = %q, want %q", got, "def main():\r\n    print('bye')\r\n    return 0\r\n")
+	}
+}
+
+// TestStateBackendGrepMatchesReadOnCRLFAndCRFiles ports
+// test_store_backend_grep_matches_read_on_crlf_and_cr_files (2cb1fa67a,
+// libs/deepagents/tests/unit_tests/backends/test_store_backend.py:828-839):
+// grep sees the LF-normalized line text the read tools show.
+func TestStateBackendGrepMatchesReadOnCRLFAndCRFiles(t *testing.T) {
+	ctx, _, b := newStateCtx(nil)
+	if _, err := b.Write(ctx, "/crlf.txt", "before\r\nneedle\r\n"); err != nil {
+		t.Fatalf("Write(/crlf.txt): %v", err)
+	}
+	if _, err := b.Write(ctx, "/cr.txt", "before\rneedle\r"); err != nil {
+		t.Fatalf("Write(/cr.txt): %v", err)
+	}
+
+	res, err := b.Grep(ctx, "needle", "/", "", 0)
+	if err != nil {
+		t.Fatalf("Grep: %v", err)
+	}
+	want := []GrepFileMatches{
+		{Path: "/cr.txt", Lines: []GrepLine{{LineNumber: 2, Text: "needle"}}},
+		{Path: "/crlf.txt", Lines: []GrepLine{{LineNumber: 2, Text: "needle"}}},
+	}
+	if !reflect.DeepEqual(res.Matches, want) {
+		t.Errorf("matches = %+v, want %+v", res.Matches, want)
+	}
+}
+
+// TestStateBackendGrepWithOptionsFold pins the ignore_case path of
+// grep_matches_from_files (127004a5f, deepagents/backends/utils.py:1228-1235)
+// that StateBackend exposes through GrepWithOptions.
+func TestStateBackendGrepWithOptionsFold(t *testing.T) {
+	ctx, _, b := newStateCtx(map[string]FileMeta{
+		"/terms.txt": {Content: "break costs\nBreak Costs\nBREAK COSTS\n", Encoding: "utf-8"},
+	})
+
+	sensitive, err := b.Grep(ctx, "BREAK COSTS", "/", "", 0)
+	if err != nil {
+		t.Fatalf("Grep: %v", err)
+	}
+	if len(sensitive.Matches) != 1 || sensitive.Matches[0].Lines[0].Text != "BREAK COSTS" {
+		t.Errorf("case-sensitive matches = %+v, want only the exact line", sensitive.Matches)
+	}
+
+	folded, err := b.GrepWithOptions(ctx, "BREAK COSTS", "/", "", 0, GrepOptions{IgnoreCase: true})
+	if err != nil {
+		t.Fatalf("GrepWithOptions: %v", err)
+	}
+	if len(folded.Matches) != 1 || len(folded.Matches[0].Lines) != 3 {
+		t.Fatalf("folded matches = %+v, want all three capitalizations", folded.Matches)
+	}
+	for i, want := range []string{"break costs", "Break Costs", "BREAK COSTS"} {
+		if folded.Matches[0].Lines[i].Text != want {
+			t.Errorf("line %d = %q, want %q", i+1, folded.Matches[0].Lines[i].Text, want)
+		}
+	}
+}

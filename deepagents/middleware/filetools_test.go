@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/projanvil/langchain-golang/core/schema"
 	coretools "github.com/projanvil/langchain-golang/core/tools"
 	"github.com/projanvil/langchain-golang/deepagents/backends"
 	"github.com/projanvil/langchain-golang/langgraph/channels"
@@ -1262,6 +1263,37 @@ func TestToolDescriptionsUpstreamParity(t *testing.T) {
 	if strings.Contains(editFileToolDescription, "this tool errors otherwise") {
 		t.Errorf("editFileToolDescription still makes the incorrect error claim")
 	}
+	// 910eca491 (0.7.45): the redundant pagination sentence is gone.
+	if strings.Contains(readFileToolDescription, "page through large files") {
+		t.Errorf("readFileToolDescription still carries the dropped pagination guidance (910eca491)")
+	}
+	// This port has no large-tool-result offload surface, so the tool text
+	// must not promise one: the read_file offload bullet and the grep
+	// /large_tool_results/ sentence are dropped.
+	if strings.Contains(readFileToolDescription, "offloaded") {
+		t.Errorf("readFileToolDescription still promises offload this port does not implement")
+	}
+	if strings.Contains(grepToolDescription, "large_tool_results") {
+		t.Errorf("grepToolDescription still points at the /large_tool_results/ artifacts root")
+	}
+	// The "almost ALWAYS use" pressure sentence is gone from ls.
+	if strings.Contains(lsToolDescription, "almost ALWAYS") {
+		t.Errorf("lsToolDescription still carries the pressure sentence")
+	}
+	// The glob dot wording matches the final upstream phrasing (bcfceb14c
+	// and successor, middleware/filesystem.py:1725 / GlobSchema.pattern).
+	for _, desc := range []string{globToolDescription, globPatternArgDescription} {
+		if strings.Contains(desc, "Leading-dot names are only matched") ||
+			strings.Contains(desc, "Leading-dot names are excluded") {
+			t.Errorf("glob description still uses the outdated dot wording: %q", desc[:60])
+		}
+	}
+	if !strings.Contains(globToolDescription, "To match a leading dot, start the pattern segment with a literal dot.") {
+		t.Errorf("globToolDescription lacks the final leading-dot wording")
+	}
+	if !strings.Contains(globPatternArgDescription, "Wildcards never match a leading dot") {
+		t.Errorf("globPatternArgDescription lacks the final leading-dot wording")
+	}
 }
 
 // TestHiddenPathPermissionTools mirrors TestHiddenPathPermissions in
@@ -1348,4 +1380,101 @@ func TestHiddenPathPermissionTools(t *testing.T) {
 			t.Fatalf("deleteDenyPatterns(/data/.hidden) = %v, want [/data/*]", patterns)
 		}
 	})
+}
+
+// grepToolProperties returns the grep tool's exposed argument properties.
+func grepToolProperties(t *testing.T, m *FilesystemMiddleware) map[string]schema.Schema {
+	t.Helper()
+	tool := fileToolByName(t, m, "grep")
+	props, ok := tool.ArgsSchema()["properties"].(map[string]any)
+	if !ok {
+		t.Fatalf("grep schema properties = %#v, want a map", tool.ArgsSchema()["properties"])
+	}
+	out := make(map[string]schema.Schema, len(props))
+	for name, prop := range props {
+		out[name] = prop.(schema.Schema)
+	}
+	return out
+}
+
+// TestGrepToolIgnoreCase ports test_grep_tool_ignore_case_matches_any_
+// capitalization (127004a5f, libs/deepagents/tests/unit_tests/
+// test_middleware.py:875-890): the model can request a case-insensitive
+// search through the tool.
+func TestGrepToolIgnoreCase(t *testing.T) {
+	content := "break costs\nBreak Costs\nBREAK COSTS"
+	m := mustNewFilesystemMiddleware(t, backends.NewStateBackend())
+	ctx := stateCtx(map[string]backends.FileMeta{"/terms.txt": meta(content)})
+	args := map[string]any{"pattern": "Break Costs", "output_mode": "content"}
+
+	exact := invokeFileTool(t, ctx, m, "grep", args)
+	if strings.Contains(exact.Content, "BREAK COSTS") {
+		t.Fatalf("exact Content = %q, want no case-folded match", exact.Content)
+	}
+
+	folded := invokeFileTool(t, ctx, m, "grep", map[string]any{
+		"pattern": "Break Costs", "output_mode": "content", "ignore_case": true,
+	})
+	for _, want := range []string{"break costs", "Break Costs", "BREAK COSTS"} {
+		if !strings.Contains(folded.Content, want) {
+			t.Errorf("folded Content = %q, want it to contain %q", folded.Content, want)
+		}
+	}
+}
+
+// TestGrepToolOffersIgnoreCaseOnlyWhenBackendSupportsIt ports
+// test_grep_tool_offers_ignore_case_only_when_backend_supports_it
+// (127004a5f, libs/deepagents/tests/unit_tests/test_middleware.py:910-921):
+// the model only sees ignore_case when the backend implements the optional
+// capability; a legacy backend is still searched, case-sensitively, with its
+// cap intact.
+func TestGrepToolOffersIgnoreCaseOnlyWhenBackendSupportsIt(t *testing.T) {
+	grepProps := func(t *testing.T, backend backends.Backend) map[string]schema.Schema {
+		t.Helper()
+		m := mustNewFilesystemMiddleware(t, backend)
+		return grepToolProperties(t, m)
+	}
+
+	capableProps := grepProps(t, backends.NewStateBackend())
+	if _, ok := capableProps["ignore_case"]; !ok {
+		t.Error("StateBackend-backed grep schema lacks ignore_case")
+	}
+	if _, ok := capableProps["max_count"]; !ok {
+		t.Error("StateBackend-backed grep schema lacks max_count")
+	}
+
+	// recordingBackend implements only the plain Backend.Grep — the Go
+	// analog of the upstream LegacyBackend whose grep predates ignore_case.
+	legacyProps := grepProps(t, newRecordingBackend(backends.NewStateBackend()))
+	if _, ok := legacyProps["ignore_case"]; ok {
+		t.Error("legacy-backend grep schema exposes ignore_case")
+	}
+	if _, ok := legacyProps["max_count"]; !ok {
+		t.Error("legacy-backend grep schema lacks max_count")
+	}
+
+	// A legacy backend is searched case-sensitively, and a stray
+	// ignore_case argument never reaches it: the schema layer rejects the
+	// unknown field outright (the pydantic analog of _CaseSensitiveGrepSchema
+	// refusing the flag), so plain Backend.Grep cannot observe it.
+	m := mustNewFilesystemMiddleware(t, newRecordingBackend(backends.NewStateBackend()))
+	ctx := stateCtx(map[string]backends.FileMeta{
+		"/one.py": meta("needle\nNEEDLE\n"),
+	})
+	res := invokeFileTool(t, ctx, m, "grep", map[string]any{
+		"pattern": "NEEDLE", "output_mode": "content",
+	})
+	if strings.Contains(res.Content, "1: needle") {
+		t.Errorf("legacy grep Content = %q, want case-sensitive match only", res.Content)
+	}
+	if !strings.Contains(res.Content, "NEEDLE") {
+		t.Errorf("legacy grep Content = %q, want the exact-case match", res.Content)
+	}
+
+	stray := invokeFileTool(t, ctx, m, "grep", map[string]any{
+		"pattern": "NEEDLE", "output_mode": "content", "ignore_case": true,
+	})
+	if !strings.Contains(stray.Content, "ignore_case") {
+		t.Errorf("stray ignore_case Content = %q, want a schema rejection naming the field", stray.Content)
+	}
 }
