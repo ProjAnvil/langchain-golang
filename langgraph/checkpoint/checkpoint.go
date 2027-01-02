@@ -279,21 +279,23 @@ type Saver interface {
 	// nonexistent source is a no-op success; the source is never modified.
 	CopyThread(ctx context.Context, srcThreadID, dstThreadID string) error
 	// Prune removes checkpoints of the listed threads per strategy,
-	// mirroring Python's prune (base/__init__.py:374): PruneKeepLatest
-	// retains only the most recent checkpoint PER NAMESPACE (plus its
-	// pending writes); PruneDeleteAll removes the threads entirely
-	// (DeleteThread semantics). Unknown threads and an empty list are no-op
-	// successes; an unknown strategy is an error.
+	// mirroring Python's prune (base/__init__.py:374). PruneKeepLatest
+	// retains, per namespace, the checkpoints the latest one reads its state
+	// from; PruneDeleteAll removes the threads entirely (DeleteThread
+	// semantics). Unknown threads and an empty list are no-op successes; an
+	// unknown strategy is an error.
 	//
-	// WARNING — DeltaChannel (base/__init__.py:387-413): a naive keep_latest
-	// that drops intermediate checkpoints and their writes can sever the
-	// ancestor chain DeltaChannel reconstruction walks (the kept latest is
-	// rarely a snapshot point, so delta channels would silently reconstruct
-	// as empty). Python documents safe options — preserve ancestors up to
-	// the nearest delta snapshot, force a fresh snapshot on the kept
-	// checkpoint, or skip pruning DeltaChannel threads; this port mirrors
-	// Python's naive behavior and records the warning only — documentation,
-	// no behavioral change.
+	// DeltaChannel (base/__init__.py:387-413, #10351): upstream's
+	// langgraph-checkpoint-postgres implements the reference keep_latest —
+	// it also keeps the ancestor checkpoints the latest one reads its delta
+	// history from (each delta channel's pending writes back to the nearest
+	// snapshot), and relinks the kept checkpoints' parent chain — and this
+	// port's postgres saver mirrors that algorithm. The other savers
+	// (memory, sqlite, redis) still keep only the most recent checkpoint per
+	// namespace, Python's own shape (only the postgres package ships a prune
+	// upstream): on those, a DeltaChannel thread's kept latest reconstructs
+	// its delta channels EMPTY, because the ancestor writes the
+	// reconstruction walks rely on were dropped.
 	Prune(ctx context.Context, threadIDs []string, strategy PruneStrategy) error
 	// GetTranscript reads a transcript up to ref.Head in the thread and
 	// namespace of cfg — the beta transcript API of Python's
