@@ -3,6 +3,8 @@ package messages
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
+	"strings"
 )
 
 // This file mirrors langchain_core/messages/utils.py's convert_to_messages and
@@ -18,10 +20,15 @@ import (
 //   - a string (wrapped as a human-role Message whose Content is that string); or
 //   - a map[string]any with "role" and "content" keys, where "content" is either a
 //     string or a list of content-block maps parsed via ParseContentBlock. String
-//     elements inside a content list are treated as text blocks.
+//     elements inside a content list are treated as text blocks. Top-level keys
+//     that are declared Message fields (usage_metadata, invalid_tool_calls,
+//     tool_calls, response_metadata, artifact, ...) populate the struct; every
+//     other key lands in AdditionalKwargs, merged with the dict's nested
+//     "additional_kwargs" (#42696 semantics — see messageFromDict).
 //
 // It mirrors Python's convert_to_messages and raises a typed error (the Go analog
-// of Python's ValueError) on unsupported inputs.
+// of Python's ValueError) on unsupported inputs and malformed declared-field
+// values (*FieldValidationError, the analog of the constructor's ValidationError).
 func ConvertToMessages(inputs []any) ([]Message, error) {
 	out := make([]Message, 0, len(inputs))
 	for i, input := range inputs {
@@ -52,14 +59,47 @@ func convertToMessage(input any) (Message, error) {
 	}
 }
 
+// FieldValidationError is the Go analog of the pydantic ValidationError that
+// Python's message constructors raise when a declared field's value has the
+// wrong shape. #42696 made convert_to_messages validate declared-field values
+// like the constructor does (libs/core/langchain_core/messages/utils.py:707-710)
+// instead of silently coercing or dropping them; Field names the offending
+// message-dict key (with an index suffix for list entries), Reason states the
+// problem, and Value carries the rejected value. Callers can errors.As into it.
+type FieldValidationError struct {
+	Field  string
+	Reason string
+	Value  any
+}
+
+func (e *FieldValidationError) Error() string {
+	if e.Value == nil {
+		return fmt.Sprintf("invalid message field %q: %s", e.Field, e.Reason)
+	}
+	return fmt.Sprintf("invalid message field %q: %s (got %v)", e.Field, e.Reason, e.Value)
+}
+
 // messageFromDict builds a Message from a {"role", "content"} map. It mirrors
-// Python's _create_message_from_message_type: "role" is preferred over "type",
-// and content may be a string or a list of block maps (or strings, which become
-// text blocks).
+// Python's _create_message_from_message_type after #42696
+// (libs/core/langchain_core/messages/utils.py:650-742): "role" is preferred
+// over "type", content may be a string or a list of block maps (or strings,
+// which become text blocks), and top-level keys are split — keys that are
+// declared fields of the message class go to the constructor (here: the Go
+// Message struct's own fields), everything else lands in AdditionalKwargs,
+// merged with the dict's nested "additional_kwargs" (utils.py:704-716).
+//
+// Python routes by the resolved message class's model_fields (so artifact
+// reaches ToolMessage.artifact but usage_metadata on a system dict would stay
+// in additional_kwargs); the Go Message is a single struct carrying every
+// role's fields at once, so declared-field routing is role-independent — the
+// residual per-key divergences (example, status, tool_call_chunks) are listed
+// in DIVERGENCES.md.
 func messageFromDict(m map[string]any) (Message, error) {
 	roleValue, ok := m["role"]
+	consumedRoleKey := "role"
 	if !ok {
 		roleValue, ok = m["type"]
+		consumedRoleKey = "type"
 	}
 	if !ok {
 		return Message{}, fmt.Errorf("message dict must contain 'role' and 'content' keys, got %v", m)
@@ -95,25 +135,274 @@ func messageFromDict(m map[string]any) (Message, error) {
 		return Message{}, fmt.Errorf("unsupported message content type %T", contentValue)
 	}
 
-	if name, ok := m["name"].(string); ok {
-		msg.Name = name
+	// Python collects unknown keys into `extra` and merges the dict's own
+	// nested additional_kwargs over them (utils.py:704-712): nested keys stay
+	// nested — including legacy additional_kwargs.usage_metadata — and win on
+	// conflict, since nested additional_kwargs is a declared field that Python
+	// passes through whole.
+	extra := map[string]any{}
+
+	// Python resolves declared fields against message_cls.model_fields
+	// (utils.py:707). The Go Message struct's json tags are the equivalent
+	// declaration; only the keys below route to the struct.
+	for key, value := range m {
+		switch key {
+		case consumedRoleKey, "content":
+			// Already consumed above.
+		case "role", "type":
+			// Python pops only the consumed key and leaves the other one in
+			// additional_kwargs (utils.py:707 keeps "type" out of the
+			// constructor); mirror that.
+			extra[key] = value
+		case "name":
+			if name, ok := value.(string); ok {
+				msg.Name = name
+			}
+		case "id":
+			if id, ok := value.(string); ok {
+				msg.ID = id
+			}
+		case "tool_call_id":
+			if toolCallID, ok := value.(string); ok {
+				msg.ToolCallID = toolCallID
+			}
+		case "tool_calls":
+			if toolCalls, ok := value.([]any); ok {
+				msg.ToolCalls = parseToolCalls(toolCalls)
+			}
+		case "response_metadata":
+			if responseMetadata, ok := value.(map[string]any); ok {
+				msg.ResponseMetadata = responseMetadata
+			}
+		case "additional_kwargs":
+			// Handled after the loop: merged into extra without hoisting.
+		case "usage_metadata":
+			usage, err := parseUsageMetadata(value)
+			if err != nil {
+				return Message{}, err
+			}
+			msg.UsageMetadata = usage
+		case "invalid_tool_calls":
+			invalid, err := parseInvalidToolCalls(value)
+			if err != nil {
+				return Message{}, err
+			}
+			msg.InvalidToolCalls = invalid
+		case "artifact":
+			// Go Message carries ToolMessage.artifact end-to-end
+			// (messages.go Artifact field).
+			if value != nil {
+				msg.Artifact = value
+			}
+		case "provider_native_event":
+			if event, ok := value.(map[string]any); ok {
+				msg.ProviderNativeEvent = event
+			}
+		case "content_blocks":
+			// Go dump shape: structured blocks serialized at the top level
+			// (Message.MarshalJSON). Python has no such key — its block
+			// content arrives under "content" — so this only fires on
+			// Go-produced dicts. Blocks parse like a content list.
+			blocks, err := parseContentBlocksField(value)
+			if err != nil {
+				return Message{}, err
+			}
+			msg.ContentBlocks = append(msg.ContentBlocks, blocks...)
+		default:
+			// Unknown key → additional_kwargs (utils.py:711). Notably this
+			// covers "example", which Python special-cases into the
+			// constructor (utils.py:707 `or key == "example"`, an extra="allow"
+			// model attribute on HumanMessage/AIMessage): the Go Message struct
+			// has no Example field, so it stays nested here — see
+			// DIVERGENCES.md. Also covers Python-declared fields with no Go
+			// counterpart (status, tool_call_chunks, refusal) and legacy
+			// payloads whose keys used to be silently dropped.
+			extra[key] = value
+		}
 	}
-	if id, ok := m["id"].(string); ok {
-		msg.ID = id
+
+	if nested, ok := m["additional_kwargs"]; ok && nested != nil {
+		nestedMap, ok := nested.(map[string]any)
+		if !ok {
+			return Message{}, &FieldValidationError{
+				Field:  "additional_kwargs",
+				Reason: "expected an object",
+				Value:  nested,
+			}
+		}
+		maps.Copy(extra, nestedMap)
 	}
-	if toolCallID, ok := m["tool_call_id"].(string); ok {
-		msg.ToolCallID = toolCallID
+	if roleStr == "developer" {
+		// Python stamps SystemMessage.additional_kwargs.__openai_role__ for
+		// developer dicts (utils.py:713-714); after the nested merge, so the
+		// marker wins over a nested value. The Go Role enum has no developer
+		// member — the marker plus RoleSystem is the round-trip carrier.
+		extra["__openai_role__"] = "developer"
 	}
-	if toolCalls, ok := m["tool_calls"].([]any); ok {
-		msg.ToolCalls = parseToolCalls(toolCalls)
-	}
-	if responseMetadata, ok := m["response_metadata"].(map[string]any); ok {
-		msg.ResponseMetadata = responseMetadata
-	}
-	if additionalKwargs, ok := m["additional_kwargs"].(map[string]any); ok {
-		msg.AdditionalKwargs = additionalKwargs
+	if len(extra) > 0 {
+		msg.AdditionalKwargs = extra
 	}
 	return msg, nil
+}
+
+// parseContentBlocksField parses a "content_blocks" dict field: a list of
+// block maps (strings are not Go-produced but are accepted like a content
+// list). A nil value is treated as absent, mirroring Python's None-value
+// declared fields being skipped (utils.py:708-710).
+func parseContentBlocksField(value any) ([]ContentBlock, error) {
+	if value == nil {
+		return nil, nil
+	}
+	list, ok := value.([]any)
+	if !ok {
+		return nil, &FieldValidationError{
+			Field:  "content_blocks",
+			Reason: "expected a list of content blocks",
+			Value:  value,
+		}
+	}
+	return parseContentBlocks(list)
+}
+
+// parseUsageMetadata decodes a message dict's usage_metadata into the
+// UsageMetadata struct. Python validates the field like its constructor
+// (#42696): UsageMetadata requires input_tokens, output_tokens and
+// total_tokens (ai.py:138-144), so a partial dict such as {"total_tokens": 3}
+// raises ValidationError — mirrored here as a typed *FieldValidationError
+// naming the missing keys instead of a zero-filled struct. A nil value is
+// absent (utils.py:708-710 skips None declared fields).
+func parseUsageMetadata(value any) (UsageMetadata, error) {
+	if value == nil {
+		return UsageMetadata{}, nil
+	}
+	switch typed := value.(type) {
+	case UsageMetadata:
+		return typed, nil
+	case *UsageMetadata:
+		if typed == nil {
+			return UsageMetadata{}, nil
+		}
+		return *typed, nil
+	case map[string]any:
+		var missing []string
+		for _, key := range []string{"input_tokens", "output_tokens", "total_tokens"} {
+			if _, ok := typed[key]; !ok {
+				missing = append(missing, key)
+			}
+		}
+		if len(missing) > 0 {
+			return UsageMetadata{}, &FieldValidationError{
+				Field:  "usage_metadata",
+				Reason: "missing required field(s) " + strings.Join(missing, ", ") + " (input_tokens, output_tokens and total_tokens are required)",
+				Value:  value,
+			}
+		}
+		// Round-trip through JSON so the decode follows the UsageMetadata
+		// struct's declared shape (including the token-details sub-structs);
+		// non-numeric or fractional counts surface as decode failures wrapped
+		// in the same typed error.
+		data, err := json.Marshal(typed)
+		if err != nil {
+			return UsageMetadata{}, &FieldValidationError{
+				Field:  "usage_metadata",
+				Reason: "not a valid usage metadata object",
+				Value:  value,
+			}
+		}
+		var usage UsageMetadata
+		if err := json.Unmarshal(data, &usage); err != nil {
+			return UsageMetadata{}, &FieldValidationError{
+				Field:  "usage_metadata",
+				Reason: "token counts must be integers (" + err.Error() + ")",
+				Value:  value,
+			}
+		}
+		return usage, nil
+	default:
+		return UsageMetadata{}, &FieldValidationError{
+			Field:  "usage_metadata",
+			Reason: "expected an object with input_tokens, output_tokens and total_tokens",
+			Value:  value,
+		}
+	}
+}
+
+// parseInvalidToolCalls decodes a message dict's invalid_tool_calls list into
+// []InvalidToolCall. Entries keep the raw args STRING (Python InvalidToolCall,
+// content.py:337-363: args is the unparsed argument text and error the parse
+// failure); a non-object entry or a non-string name/args/id/error raises the
+// same typed error the constructor-side validation now produces (#42696).
+// Python entry keys without a Go field ("type", "index", "extras") are
+// ignored, like pydantic's TypedDict extra-key handling, so Go and Python
+// dumps both decode.
+func parseInvalidToolCalls(value any) ([]InvalidToolCall, error) {
+	if value == nil {
+		return nil, nil
+	}
+	switch typed := value.(type) {
+	case []InvalidToolCall:
+		return append([]InvalidToolCall(nil), typed...), nil
+	case []any:
+		out := make([]InvalidToolCall, 0, len(typed))
+		for i, entry := range typed {
+			switch call := entry.(type) {
+			case InvalidToolCall:
+				out = append(out, call)
+			case map[string]any:
+				invalid, err := invalidToolCallFromMap(call)
+				if err != nil {
+					return nil, &FieldValidationError{
+						Field:  fmt.Sprintf("invalid_tool_calls[%d]", i),
+						Reason: err.Field + ": " + err.Reason,
+						Value:  err.Value,
+					}
+				}
+				out = append(out, invalid)
+			default:
+				return nil, &FieldValidationError{
+					Field:  fmt.Sprintf("invalid_tool_calls[%d]", i),
+					Reason: "expected an object with name, args (raw string), id and error",
+					Value:  entry,
+				}
+			}
+		}
+		return out, nil
+	default:
+		return nil, &FieldValidationError{
+			Field:  "invalid_tool_calls",
+			Reason: "expected a list of invalid tool call objects",
+			Value:  value,
+		}
+	}
+}
+
+func invalidToolCallFromMap(call map[string]any) (InvalidToolCall, *FieldValidationError) {
+	var invalid InvalidToolCall
+	for _, key := range []string{"name", "args", "id", "error"} {
+		value, ok := call[key]
+		if !ok || value == nil {
+			continue
+		}
+		str, ok := value.(string)
+		if !ok {
+			return InvalidToolCall{}, &FieldValidationError{
+				Field:  key,
+				Reason: "expected a string (args carries the raw argument text)",
+				Value:  value,
+			}
+		}
+		switch key {
+		case "name":
+			invalid.Name = str
+		case "args":
+			invalid.Args = str
+		case "id":
+			invalid.ID = str
+		case "error":
+			invalid.Err = str
+		}
+	}
+	return invalid, nil
 }
 
 // roleFromString maps a wire role string to a Role. It accepts the same aliases
